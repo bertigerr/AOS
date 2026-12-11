@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from typing import TextIO
 
 from agentos.config import init_agentos_home
-from agentos.daemon import KernelRuntime
+from agentos.daemon import KernelRuntime, RuntimeBusyError
 from agentos.llm import LLMClient, LLMError
 from agentos.telegram import TelegramPoller
 
@@ -55,7 +55,13 @@ def run_chat_cli(
     is_interactive = stdin.isatty() or input_fn is not None
     piped_text = "" if is_interactive else stdin.read().strip()
 
-    with KernelRuntime.open(home, llm=llm) as rt:
+    try:
+        rt_ctx = KernelRuntime.open(home, llm=llm, owner="cli:chat")
+    except (RuntimeBusyError, FileNotFoundError, ValueError) as exc:
+        stderr.write(f"Error: {exc}\n")
+        return 1
+
+    with rt_ctx as rt:
         if prompt_arg or piped_text or not is_interactive:
             combined = (
                 f"{prompt_arg}\n\n<stdin>\n{piped_text}\n</stdin>"
@@ -93,7 +99,7 @@ def run_chat_cli(
                 stdout.write(f"{rt.mmu.format_telemetry_footer()}\n")
                 continue
             if line == "/rotate" or line.startswith("/rotate "):
-                note = line.removeprefix("/rotate").strip() or "manual CLI hot-rotate"
+                note = rt.scrubber.scrub(line.removeprefix("/rotate").strip() or "manual CLI hot-rotate")
                 rt.db.enqueue_inbox(
                     priority=0,
                     source="cli",
@@ -116,7 +122,13 @@ def run_chat_cli(
 
 
 def _cmd_telegram(home: str | None, *, stdout: TextIO, stderr: TextIO) -> int:
-    with KernelRuntime.open(home) as rt:
+    try:
+        rt_ctx = KernelRuntime.open(home, owner="daemon:telegram")
+    except (RuntimeBusyError, FileNotFoundError, ValueError) as exc:
+        stderr.write(f"Error: {exc}\n")
+        return 1
+
+    with rt_ctx as rt:
         if not rt.config.telegram.enabled:
             stderr.write("Error: channels.telegram.enabled is false in kernel.toml.\n")
             return 1

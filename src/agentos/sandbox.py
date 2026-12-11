@@ -1,4 +1,4 @@
-"""Secret Scrubber, environment sanitizer, and Stage 1 sandboxed bash runner (ARCHITECTURE.md Section 9)."""
+"""Secret Scrubber, safe read-only FS inspectors, and OS/opt-in bash runner (ARCHITECTURE.md Section 9)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import base64
 import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -16,7 +18,8 @@ from urllib.parse import quote, quote_plus
 REDACTED = "***REDACTED***"
 MIN_SECRET_LEN = 6
 MIN_B64_SLICE_LEN = 8
-MAX_BASH_OUTPUT_CHARS = 16_000
+MAX_OUTPUT_CHARS = 16_000
+MAX_READ_FILE_BYTES = 262_144
 SENSITIVE_ENV_TOKENS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY")
 SAFE_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "LOGNAME")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(.+)$")
@@ -24,7 +27,7 @@ QUOTED_SECRET_RE = re.compile(r"""['"]([^'"\n]{8,})['"]""")
 
 
 class SandboxViolationError(PermissionError):
-    """Raised when a command or path violates AgentOS sandbox boundaries."""
+    """Raised when a command or path violates AgentOS security boundaries."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +136,89 @@ def resolve_workbench_secrets_dir(workbench_root: Path) -> Path:
     return default_dir if resolved == wb_resolved else resolved
 
 
+def _verify_safe_read_target(base_dir: Path, rel_path: str, excluded_dirs: Iterable[Path]) -> Path:
+    base_resolved = base_dir.resolve()
+    raw = (base_resolved / (rel_path.strip() or ".")).resolve()
+    ensure_within_directory(raw, base_resolved)
+    excluded_resolved = tuple(p.resolve() for p in excluded_dirs)
+    for ex in excluded_resolved:
+        if raw == ex or raw.is_relative_to(ex):
+            raise SandboxViolationError(f"Access to protected directory is forbidden: {rel_path!r}")
+    if ".creds" in raw.relative_to(base_resolved).parts:
+        raise SandboxViolationError("Access to .creds is forbidden.")
+    return raw
+
+
+def safe_list_dir(
+    base_dir: Path,
+    rel_path: str = ".",
+    *,
+    excluded_dirs: Iterable[Path] = (),
+    scrubber: SecretScrubber,
+) -> str:
+    excluded = tuple(p.resolve() for p in excluded_dirs)
+    target = _verify_safe_read_target(base_dir, rel_path, excluded)
+    if not target.is_dir():
+        raise ValueError(f"Not a directory: {rel_path!r}")
+    base_resolved = base_dir.resolve()
+    rows: list[str] = []
+    for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name)):
+        if entry.name == ".creds":
+            continue
+        try:
+            resolved_entry = entry.resolve()
+        except OSError:
+            continue
+        if not resolved_entry.is_relative_to(base_resolved):
+            continue
+        if any(resolved_entry == ex or resolved_entry.is_relative_to(ex) for ex in excluded):
+            continue
+        if resolved_entry.is_dir():
+            rows.append(f"{entry.name}/")
+        elif resolved_entry.is_file():
+            rows.append(f"{entry.name} ({resolved_entry.stat().st_size} B)")
+        if len(rows) >= 200:
+            rows.append("...[truncated at 200 entries]")
+            break
+    return scrubber.scrub("\n".join(rows) if rows else "(empty directory)")
+
+
+def safe_read_file(
+    base_dir: Path,
+    rel_path: str,
+    *,
+    excluded_dirs: Iterable[Path] = (),
+    scrubber: SecretScrubber,
+    start_line: int = 1,
+    max_lines: int = 200,
+) -> str:
+    if not rel_path.strip():
+        raise ValueError("fs_read requires a non-empty file path")
+    target = _verify_safe_read_target(base_dir, rel_path, excluded_dirs)
+    try:
+        st = target.stat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"File not found: {rel_path!r}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise SandboxViolationError(f"Not a regular file: {rel_path!r}")
+
+    fd = os.open(target, os.O_RDONLY)
+    try:
+        raw_bytes = os.read(fd, MAX_READ_FILE_BYTES)
+    finally:
+        os.close(fd)
+    text = raw_bytes.decode("utf-8", errors="replace")
+    all_lines = text.splitlines()
+    s_idx = max(1, int(start_line))
+    count = max(1, min(int(max_lines), 400))
+    window = all_lines[s_idx - 1 : s_idx - 1 + count]
+    numbered = "\n".join(f"{s_idx + idx}: {line}" for idx, line in enumerate(window))
+    scrubbed = scrubber.scrub(numbered)
+    if len(scrubbed) > MAX_OUTPUT_CHARS:
+        scrubbed = scrubbed[:MAX_OUTPUT_CHARS] + "\n...[truncated by kernel]"
+    return scrubbed or "(empty file)"
+
+
 def build_sanitized_env(scratch_home: Path, *, environ: Mapping[str, str] | None = None) -> dict[str, str]:
     source = os.environ if environ is None else environ
     clean = {k: source[k] for k in SAFE_ENV_PASSTHROUGH if source.get(k)}
@@ -154,27 +240,115 @@ def _check_command_excludes_secrets_dirs(cmd: str, forbidden_names: Iterable[str
             raise SandboxViolationError(f"Direct access to secrets directory '{name}' is forbidden in bash syscall.")
 
 
-def run_sandboxed_bash(
+def _build_bwrap_argv(
     cmd: str,
     *,
+    bash_bin: str,
     cwd: Path,
     scratch_home: Path,
+    agentos_home: Path,
+    hidden_dirs: Iterable[Path],
+) -> list[str]:
+    bwrap_bin = shutil.which("bwrap")
+    if bwrap_bin is None:
+        raise SandboxViolationError("bwrap binary is not installed; refusing to fall back to unsandboxed bash.")
+    home_resolved = agentos_home.resolve()
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    sandbox_scratch = f"{tmp_root}/aos-scratch"
+    argv = [
+        bwrap_bin,
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        str(tmp_root),
+        "--dir",
+        sandbox_scratch,
+        "--tmpfs",
+        str(home_resolved),
+    ]
+    seen = {tmp_root, home_resolved}
+    for h_dir in hidden_dirs:
+        resolved = h_dir.resolve()
+        if resolved not in seen and resolved.is_dir():
+            argv.extend(["--tmpfs", str(resolved)])
+            seen.add(resolved)
+    cwd_resolved = cwd.resolve()
+    target_chdir = (
+        sandbox_scratch
+        if (cwd_resolved == scratch_home.resolve() or cwd_resolved.is_relative_to(home_resolved))
+        else str(cwd_resolved)
+    )
+    argv.extend(
+        [
+            "--setenv",
+            "HOME",
+            sandbox_scratch,
+            "--setenv",
+            "TMPDIR",
+            sandbox_scratch,
+            "--unshare-all",
+            "--die-with-parent",
+            "--chdir",
+            target_chdir,
+            "--",
+            bash_bin,
+            "-c",
+            cmd,
+        ]
+    )
+    return argv
+
+
+def run_configured_bash(
+    cmd: str,
+    *,
+    mode: str,
+    cwd: Path,
+    scratch_home: Path,
+    agentos_home: Path,
     scrubber: SecretScrubber,
+    hidden_secret_dirs: Iterable[Path] = (),
     secrets_dir_name: str = ".creds",
     extra_forbidden_dirs: Iterable[str] = (),
     timeout_sec: int = 30,
 ) -> BashResult:
+    if mode == "disabled":
+        raise SandboxViolationError(
+            "bash syscall is disabled (security.bash_mode='disabled'); use fs_list/fs_read instead."
+        )
+    if mode not in {"bwrap", "host_unsandboxed"}:
+        raise SandboxViolationError(f"Unsupported bash_mode: {mode!r}")
     if not cmd.strip():
         raise ValueError("bash command must be non-empty")
-    _check_command_excludes_secrets_dirs(cmd, (secrets_dir_name, *extra_forbidden_dirs))
+
+    forbidden_names = {secrets_dir_name, *extra_forbidden_dirs, *(p.name for p in hidden_secret_dirs)}
+    _check_command_excludes_secrets_dirs(cmd, forbidden_names)
 
     cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
     scratch_home.mkdir(parents=True, exist_ok=True, mode=0o700)
     clamped = max(1, min(int(timeout_sec), 120))
     bash_bin = shutil.which("bash") or "/bin/bash"
+
+    if mode == "bwrap":
+        argv = _build_bwrap_argv(
+            cmd,
+            bash_bin=bash_bin,
+            cwd=cwd,
+            scratch_home=scratch_home,
+            agentos_home=agentos_home,
+            hidden_dirs=hidden_secret_dirs,
+        )
+    else:
+        argv = [bash_bin, "-c", cmd]
+
     try:
         proc = subprocess.run(
-            [bash_bin, "-c", cmd],
+            argv,
             cwd=str(cwd),
             env=build_sanitized_env(scratch_home),
             stdin=subprocess.DEVNULL,
@@ -187,9 +361,13 @@ def run_sandboxed_bash(
         p_out = exc.stdout if isinstance(exc.stdout, str) else ""
         p_err = exc.stderr if isinstance(exc.stderr, str) else ""
         out = f"{p_out}\n{p_err}".strip()
-        return BashResult(124, f"[timeout after {clamped}s]\n{scrubber.scrub(out)}".strip()[:MAX_BASH_OUTPUT_CHARS])
+        return BashResult(124, f"[timeout after {clamped}s]\n{scrubber.scrub(out)}".strip()[:MAX_OUTPUT_CHARS])
+
+    if mode == "bwrap" and proc.returncode != 0 and (proc.stderr or "").lstrip().startswith("bwrap:"):
+        err_msg = scrubber.scrub(proc.stderr.strip().splitlines()[0])
+        raise SandboxViolationError(f"OS bwrap sandbox unavailable ({err_msg}); refusing unsandboxed fallback.")
 
     combined = scrubber.scrub("\n".join(p for p in (proc.stdout, proc.stderr) if p).strip())
-    if len(combined) > MAX_BASH_OUTPUT_CHARS:
-        combined = combined[:MAX_BASH_OUTPUT_CHARS] + "\n...[truncated by kernel]"
+    if len(combined) > MAX_OUTPUT_CHARS:
+        combined = combined[:MAX_OUTPUT_CHARS] + "\n...[truncated by kernel]"
     return BashResult(proc.returncode, combined)

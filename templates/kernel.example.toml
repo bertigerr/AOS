@@ -25,6 +25,13 @@ ui_tail_messages = 8
 max_concurrent_workers = 5
 max_spawn_depth = 1
 
+[security]
+# ROOT shell policy:
+# - "disabled" (default): no arbitrary shell; uses read-only fs_list / fs_read syscalls
+# - "bwrap": OS-enforced Linux bubblewrap read-only mount + empty tmpfs over .creds & home
+# - "host_unsandboxed": explicit trusted opt-in; runs bash with operator filesystem permissions
+bash_mode = "disabled"
+
 [harnesses.pi]
 enabled = true
 cmd = ["pi", "--print", "--json", "{prompt}"]

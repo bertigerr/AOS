@@ -14,6 +14,7 @@ from typing import Any
 from agentos.db import KernelDB
 
 SUPPORTED_ROOT_PROVIDERS = frozenset({"anthropic", "openai_compat", "gemini"})
+SUPPORTED_BASH_MODES = frozenset({"disabled", "bwrap", "host_unsandboxed"})
 DEFAULT_TG_ENV_REF = "env://AGENTOS_TG_TOKEN"
 KNOWN_WORKER_BINARIES: tuple[tuple[str, str], ...] = (
     ("pi", "pi"),
@@ -61,6 +62,11 @@ class SupervisorConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class SecurityConfig:
+    bash_mode: str = "disabled"
+
+
+@dataclass(frozen=True, slots=True)
 class HarnessConfig:
     name: str
     enabled: bool
@@ -88,6 +94,7 @@ class KernelConfig:
     harnesses: dict[str, HarnessConfig]
     profiles: dict[str, ProfileConfig]
     mounts: dict[str, Path]
+    security: SecurityConfig = SecurityConfig()
 
     @classmethod
     def load(cls, home: Path | str | None = None) -> KernelConfig:
@@ -103,6 +110,11 @@ class KernelConfig:
         tg_tb = _as_table(_as_table(raw.get("channels")).get("telegram"))
         root_tb = _as_table(raw.get("root"))
         sup_tb = _as_table(raw.get("supervisor"))
+        sec_tb = _as_table(raw.get("security"))
+
+        bash_mode = str(sec_tb.get("bash_mode", "disabled"))
+        if bash_mode not in SUPPORTED_BASH_MODES:
+            raise ValueError(f"Unsupported security.bash_mode={bash_mode!r}; expected {sorted(SUPPORTED_BASH_MODES)}")
 
         provider = str(root_tb.get("provider", "anthropic"))
         if provider not in SUPPORTED_ROOT_PROVIDERS:
@@ -165,6 +177,7 @@ class KernelConfig:
             harnesses=harnesses,
             profiles=profiles,
             mounts=mounts,
+            security=SecurityConfig(bash_mode=bash_mode),
         )
 
 

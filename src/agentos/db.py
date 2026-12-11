@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -80,14 +80,27 @@ class InboxEvent:
 class KernelDB:
     """Deterministic SQLite WAL store. Commits every write transaction immediately before I/O."""
 
-    def __init__(self, db_path: Path, ui_log_jsonl_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        ui_log_jsonl_path: Path | None = None,
+        *,
+        scrub_fn: Callable[[str], str] | None = None,
+    ) -> None:
         self.db_path, self.ui_log_jsonl_path = db_path, ui_log_jsonl_path
+        self.scrub_fn = scrub_fn
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         self.conn.row_factory = sqlite3.Row
         if self.db_path.exists():
             os.chmod(self.db_path, 0o600)
-        for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "foreign_keys=ON", "busy_timeout=5000"):
+        for pragma in (
+            "journal_mode=WAL",
+            "synchronous=NORMAL",
+            "foreign_keys=ON",
+            "busy_timeout=5000",
+            "secure_delete=ON",
+        ):
             self.conn.execute(f"PRAGMA {pragma};")
         self.conn.executescript(SCHEMA_SQL)
         self.conn.execute("INSERT OR IGNORE INTO kernel_meta(key, value) VALUES (?, ?)", ("current_epoch_id", "1"))
@@ -101,6 +114,12 @@ class KernelDB:
         self.close()
 
     def close(self) -> None:
+        try:
+            if self.conn.in_transaction:
+                self.conn.commit()
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except sqlite3.Error:
+            pass
         self.conn.close()
 
     def journal_mode(self) -> str:
@@ -130,13 +149,14 @@ class KernelDB:
     def append_ui_log(
         self, *, sender: str, channel: str, epoch_id: int, content: str, ts: str | None = None
     ) -> UILogEntry:
+        clean_content = self.scrub_fn(content) if self.scrub_fn is not None else content
         stamp = ts or utc_now_iso()
         cur = self.conn.execute(
             "INSERT INTO ui_log(ts, sender, channel, epoch_id, content) VALUES (?, ?, ?, ?, ?)",
-            (stamp, sender, channel, epoch_id, content),
+            (stamp, sender, channel, epoch_id, clean_content),
         )
         self.conn.commit()
-        entry = UILogEntry(int(cur.lastrowid or 0), stamp, sender, channel, epoch_id, content)
+        entry = UILogEntry(int(cur.lastrowid or 0), stamp, sender, channel, epoch_id, clean_content)
         if self.ui_log_jsonl_path is not None:
             self.ui_log_jsonl_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             with self.ui_log_jsonl_path.open("a", encoding="utf-8") as fh:
@@ -160,10 +180,11 @@ class KernelDB:
     ) -> int:
         if not 0 <= priority <= 3:
             raise ValueError(f"Inbox priority must be in 0..3, got {priority}")
+        clean_payload = self.scrub_fn(payload) if self.scrub_fn is not None else payload
         cur = self.conn.execute(
             "INSERT INTO inbox_queue(priority, source, event_type, payload, status, created_at) "
             "VALUES (?, ?, ?, ?, 'PENDING', ?)",
-            (priority, source, event_type, payload, created_at or utc_now_iso()),
+            (priority, source, event_type, clean_payload, created_at or utc_now_iso()),
         )
         self.conn.commit()
         return int(cur.lastrowid or 0)
@@ -194,7 +215,10 @@ class KernelDB:
 
     def complete_inbox(self, event_ids: Sequence[int]) -> None:
         if event_ids:
-            self.conn.executemany("UPDATE inbox_queue SET status = 'DONE' WHERE id = ?", [(eid,) for eid in event_ids])
+            self.conn.executemany(
+                "UPDATE inbox_queue SET status = 'DONE', payload = '' WHERE id = ?",
+                [(eid,) for eid in event_ids],
+            )
             self.conn.commit()
 
     def running_process_summaries(self) -> list[str]:

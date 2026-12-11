@@ -23,8 +23,9 @@ You are ROOT, the supervisor process of an AgentOS node. Operate under these sys
    recent ui_log tail) are frozen byte-for-byte for the entire epoch.
 2. Two-Tier State: global/state.md (< 120 lines) updates ONLY via session_rotate. Local <workbench>/state.md
    never enters Zone A/B; read on demand in Zone C and write via state_update(workbench, new_state_md).
-3. Syscalls: bash(cmd, workbench?, timeout?), state_update(workbench, new_state_md),
-   session_rotate(new_global_state_md, note?).
+3. Syscalls: fs_list(workbench?, path?), fs_read(path, workbench?, start_line?, max_lines?),
+   state_update(workbench, new_state_md), session_rotate(new_global_state_md, note?), plus bash only when
+   explicitly enabled in security.bash_mode ('bwrap' OS read-only namespace or 'host_unsandboxed' opt-in).
 4. Rotation: Watch [kernel: epoch=N | ctx=X% | kv_hit=Y% | running=...]. Rotate at logical pause when
    ctx >= 65%, and immediately when ctx >= 90% (hard OOM)."""
 
@@ -110,6 +111,11 @@ class EpochMMU:
         self._zone_c.append(ChatMessage(role="tool", tool_results=synthetic))
         self._persist_active_epoch()
         return True
+
+    def rollback_unanswered_user_turn(self, checkpoint_len: int) -> None:
+        if len(self._zone_c) == checkpoint_len + 1 and self._zone_c[-1].role == "user":
+            self._zone_c.pop()
+            self._persist_active_epoch()
 
     def _assemble_zone_a(self) -> str:
         soul_p = self.config.home / "identity" / "SOUL.md"

@@ -19,7 +19,7 @@ from agentos.sandbox import (
     SandboxViolationError,
     SecretScrubber,
     resolve_workbench_secrets_dir,
-    run_sandboxed_bash,
+    run_configured_bash,
 )
 from agentos.telegram import TelegramError, TelegramPoller
 
@@ -58,7 +58,14 @@ def test_unaligned_base64_scrubbing_padded_tokens_and_redirection_denial(tmp_pat
     # Shell redirection without spaces (`base64<.creds/api.env`) and wildcards (`cat .cred*/*`) must be denied
     for bad_cmd in ("base64<.creds/api.env", "cat .cred*/*"):
         try:
-            run_sandboxed_bash(bad_cmd, cwd=wb, scratch_home=tmp_path / "scratch", scrubber=scrubber)
+            run_configured_bash(
+                bad_cmd,
+                mode="host_unsandboxed",
+                cwd=wb,
+                scratch_home=tmp_path / "scratch",
+                agentos_home=tmp_path / "home",
+                scrubber=scrubber,
+            )
             raise AssertionError(f"Expected SandboxViolationError for {bad_cmd!r}")
         except SandboxViolationError:
             pass
@@ -243,8 +250,11 @@ def test_dangling_tool_call_healing_gemini_adjacent_users_and_telegram_resilienc
             poll_timeout_sec=0,
             transport=tg_tx,
         )
-        rt = KernelRuntime(cfg, db, FailingLLM())
-        assert poller.poll_once(rt) == 1
+        rt = KernelRuntime(cfg, db, FailingLLM(), _owns_db=False)
+        try:
+            assert poller.poll_once(rt) == 1
+        finally:
+            rt.close()
         assert db.get_meta("telegram_update_offset") == "501"
         assert "temporary LLM error" in sent[0]
 

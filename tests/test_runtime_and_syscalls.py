@@ -35,9 +35,10 @@ def _setup_node_with_workbench(tmp_path: Path) -> tuple[Path, Path]:
     (wb / "README.md").write_text("ACME workbench docs\n", encoding="utf-8")
     init_agentos_home(home)
 
-    # Mount workbench in kernel.toml
+    # Mount workbench and explicitly opt into host_unsandboxed mode to test bash defense-in-depth
     cfg_path = home / "kernel.toml"
     raw_toml = cfg_path.read_text(encoding="utf-8")
+    raw_toml = raw_toml.replace('bash_mode = "disabled"', 'bash_mode = "host_unsandboxed"')
     raw_toml = raw_toml.replace("[mounts]\n", f'[mounts]\n"acme-corp" = "{wb}"\n')
     atomic_write_text(cfg_path, raw_toml, mode=0o600)
     return home, wb

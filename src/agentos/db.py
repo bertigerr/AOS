@@ -91,6 +91,7 @@ class KernelDB:
             self.conn.execute(f"PRAGMA {pragma};")
         self.conn.executescript(SCHEMA_SQL)
         self.conn.execute("INSERT OR IGNORE INTO kernel_meta(key, value) VALUES (?, ?)", ("current_epoch_id", "1"))
+        self.conn.execute("UPDATE inbox_queue SET status = 'PENDING' WHERE status = 'PROCESSING'")
         self.conn.commit()
 
     def __enter__(self) -> KernelDB:
@@ -168,17 +169,28 @@ class KernelDB:
         return int(cur.lastrowid or 0)
 
     def claim_pending_inbox(self, *, min_priority: int = 0, max_priority: int = 3, limit: int = 32) -> list[InboxEvent]:
-        rows = self.conn.execute(
-            "SELECT id, priority, source, event_type, payload, 'PROCESSING' AS status, created_at FROM inbox_queue "
-            "WHERE status = 'PENDING' AND priority >= ? AND priority <= ? ORDER BY priority ASC, id ASC LIMIT ?",
-            (min_priority, max_priority, limit),
-        ).fetchall()
-        if not rows:
-            return []
-        events = [InboxEvent(*r) for r in rows]
-        self.conn.executemany("UPDATE inbox_queue SET status = 'PROCESSING' WHERE id = ?", [(e.id,) for e in events])
-        self.conn.commit()
-        return events
+        if self.conn.in_transaction:
+            self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self.conn.execute(
+                "SELECT id, priority, source, event_type, payload, 'PROCESSING' AS status, created_at FROM inbox_queue "
+                "WHERE status = 'PENDING' AND priority >= ? AND priority <= ? ORDER BY priority ASC, id ASC LIMIT ?",
+                (min_priority, max_priority, limit),
+            ).fetchall()
+            if not rows:
+                self.conn.commit()
+                return []
+            events = [InboxEvent(*r) for r in rows]
+            self.conn.executemany(
+                "UPDATE inbox_queue SET status = 'PROCESSING' WHERE id = ? AND status = 'PENDING'",
+                [(e.id,) for e in events],
+            )
+            self.conn.commit()
+            return events
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def complete_inbox(self, event_ids: Sequence[int]) -> None:
         if event_ids:

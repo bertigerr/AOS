@@ -25,11 +25,7 @@ BASH_TOOL = ToolSpec(
     description="Execute a fast read/diagnostic command in the sandbox without access to .creds/.",
     input_schema={
         "type": "object",
-        "properties": {
-            "cmd": {"type": "string"},
-            "workbench": {"type": "string"},
-            "timeout": {"type": "integer"},
-        },
+        "properties": {"cmd": {"type": "string"}, "workbench": {"type": "string"}, "timeout": {"type": "integer"}},
         "required": ["cmd"],
     },
 )
@@ -164,51 +160,66 @@ class KernelRuntime:
         if not events:
             return None
 
-        reply_channel, combined_prompt = self._coalesce_and_log_inputs(events)
-        self.mmu.append_user_turn(combined_prompt)
-        was_hard_oom = self.mmu.hard_oom_active
-        total_tools, rotated_to, final_reply, last_clean = 0, None, "", ""
+        try:
+            # Roll over expired idle epochs BEFORE logging the new turn to ui_log (avoids duplicating prompt in Zone B)
+            self.mmu.check_idle_ttl_rollover()
+            reply_channel, combined_prompt = self._coalesce_and_log_inputs(events)
+            self.mmu.append_user_turn(combined_prompt)
+            oom_triggered = self.mmu.hard_oom_active
+            total_tools, rotated_to, final_reply, last_clean, reply_logged = 0, None, "", "", False
 
-        for _step in range(self.max_tool_steps):
-            self.process_p0_interrupts()
-            self._release_wal_before_io()
-            resp = self.llm.complete(self.mmu.build_request(STAGE1_TOOLS, session_rotate_tool=SESSION_ROTATE_TOOL))
-            last_clean = self.scrubber.scrub(resp.text).strip()
-            self.mmu.append_assistant_turn(last_clean, resp.tool_calls, resp.usage)
-
-            if not resp.tool_calls:
-                if was_hard_oom and rotated_to is None:
-                    rec = self._emergency_oom_rotate()
-                    rotated_to = rec.new_epoch_id
-                    notice = f"[Kernel OOM guard rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}]"
-                    final_reply = f"{last_clean}\n{notice}".strip()
-                else:
-                    final_reply = last_clean
-                break
-
-            step_results: list[ToolResult] = []
-            for tc in resp.tool_calls:
+            for _step in range(self.max_tool_steps):
+                self.process_p0_interrupts()
                 self._release_wal_before_io()
-                tr, rot = self._execute_syscall(tc)
-                total_tools += 1
-                if rot is not None:
-                    rotated_to = rot.new_epoch_id
-                    final_reply = last_clean or f"[Session rotated: epoch {rot.closed_epoch_id} -> {rot.new_epoch_id}]"
-                    break
-                step_results.append(tr)
-            if rotated_to is not None:
-                break
-            self.mmu.append_tool_results(step_results)
-        else:
-            final_reply = last_clean or "[kernel: max syscall steps reached for this turn]"
+                resp = self.llm.complete(self.mmu.build_request(STAGE1_TOOLS, session_rotate_tool=SESSION_ROTATE_TOOL))
+                last_clean = self.scrubber.scrub(resp.text).strip()
+                self.mmu.append_assistant_turn(last_clean, resp.tool_calls, resp.usage)
+                oom_triggered = oom_triggered or self.mmu.hard_oom_active
 
-        self.db.append_ui_log(
-            sender="assistant", channel=reply_channel, epoch_id=self.mmu.epoch_id, content=final_reply
-        )
-        self.db.complete_inbox([ev.id for ev in events])
-        return TurnResult(
-            final_reply, self.mmu.epoch_id, self.mmu.last_ctx_pct, self.mmu.last_kv_hit_pct, total_tools, rotated_to
-        )
+                if not resp.tool_calls:
+                    final_reply = last_clean
+                    break
+
+                step_results: list[ToolResult] = []
+                for tc in resp.tool_calls:
+                    self._release_wal_before_io()
+                    tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=last_clean)
+                    total_tools += 1
+                    if rot is not None:
+                        rotated_to = rot.new_epoch_id
+                        final_reply = (
+                            last_clean or f"[Session rotated: epoch {rot.closed_epoch_id} -> {rot.new_epoch_id}]"
+                        )
+                        reply_logged = True
+                        break
+                    step_results.append(tr)
+                if rotated_to is not None:
+                    break
+                self.mmu.append_tool_results(step_results)
+            else:
+                final_reply = last_clean or "[kernel: max syscall steps reached for this turn]"
+
+            if (oom_triggered or self.mmu.hard_oom_active) and rotated_to is None:
+                closing_epoch = self.mmu.epoch_id
+                notice = f"[Kernel OOM guard rotated epoch {closing_epoch} -> {closing_epoch + 1}]"
+                final_reply = f"{final_reply}\n{notice}".strip()
+                self.db.append_ui_log(
+                    sender="assistant", channel=reply_channel, epoch_id=closing_epoch, content=final_reply
+                )
+                reply_logged = True
+                rec = self._emergency_oom_rotate()
+                rotated_to = rec.new_epoch_id
+
+            if not reply_logged:
+                self.db.append_ui_log(
+                    sender="assistant", channel=reply_channel, epoch_id=self.mmu.epoch_id, content=final_reply
+                )
+            return TurnResult(
+                final_reply, self.mmu.epoch_id, self.mmu.last_ctx_pct, self.mmu.last_kv_hit_pct, total_tools, rotated_to
+            )
+        finally:
+            self.mmu.heal_dangling_tool_calls()
+            self.db.complete_inbox([ev.id for ev in events])
 
     def _coalesce_and_log_inputs(self, events: list[InboxEvent]) -> tuple[str, str]:
         reply_channel = "cli"
@@ -240,7 +251,9 @@ class KernelRuntime:
             existing, note="Emergency OOM fallback", reason="hard_oom_fallback", allow_emergency_clamp=True
         )
 
-    def _execute_syscall(self, tc: ToolCall) -> tuple[ToolResult, RotationRecord | None]:
+    def _execute_syscall(
+        self, tc: ToolCall, *, reply_channel: str, closing_text: str
+    ) -> tuple[ToolResult, RotationRecord | None]:
         try:
             if tc.name == "bash":
                 out, is_err = self._syscall_bash(tc.arguments)
@@ -248,10 +261,9 @@ class KernelRuntime:
             if tc.name == "state_update":
                 return ToolResult(tc.call_id, tc.name, self._syscall_state_update(tc.arguments), False), None
             if tc.name == "session_rotate":
-                rec = self._syscall_session_rotate(tc.arguments)
-                return ToolResult(
-                    tc.call_id, tc.name, f"Rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}", False
-                ), rec
+                rec = self._syscall_session_rotate(tc.arguments, reply_channel=reply_channel, closing_text=closing_text)
+                msg = f"Rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}"
+                return ToolResult(tc.call_id, tc.name, msg, False), rec
             return ToolResult(tc.call_id, tc.name, f"Unknown syscall: {tc.name!r}", True), None
         except (ValueError, SandboxViolationError, OSError) as exc:
             return ToolResult(tc.call_id, tc.name, f"Error: {self.scrubber.scrub(str(exc))}", True), None
@@ -270,6 +282,7 @@ class KernelRuntime:
         wb_arg = args.get("workbench")
         scratch = self.config.home / "runtime" / "scratch"
         cwd, secrets_dir_name = scratch, ".creds"
+        all_secret_dirs = {resolve_workbench_secrets_dir(p).name for p in self.config.mounts.values()}
         if wb_arg is not None and str(wb_arg).strip():
             cwd = self._resolve_mounted_workbench(str(wb_arg))
             secrets_dir_name = resolve_workbench_secrets_dir(cwd).name
@@ -279,6 +292,7 @@ class KernelRuntime:
             scratch_home=scratch,
             scrubber=self.scrubber,
             secrets_dir_name=secrets_dir_name,
+            extra_forbidden_dirs=all_secret_dirs,
             timeout_sec=int(args.get("timeout", 30) or 30),
         )
         return f"[exit_code={res.exit_code}]\n{res.output}".rstrip(), res.exit_code != 0
@@ -289,14 +303,27 @@ class KernelRuntime:
             raise ValueError("state_update requires 'workbench' and 'new_state_md'")
         new_content = str(args["new_state_md"]).rstrip() + "\n"
         wb_root = self._resolve_mounted_workbench(wb_id)
-        atomic_write_text(ensure_within_directory(wb_root / "state.md", wb_root), new_content, mode=0o600)
+        raw_state_path = wb_root / "state.md"
+        if raw_state_path.is_symlink():
+            raise SandboxViolationError("Refusing to write workbench state.md through a symlink.")
+        target = ensure_within_directory(raw_state_path, wb_root)
+        secrets_dir = resolve_workbench_secrets_dir(wb_root)
+        if target == secrets_dir or target.is_relative_to(secrets_dir):
+            raise SandboxViolationError("state.md cannot resolve inside workbench secrets_dir.")
+        atomic_write_text(target, new_content, mode=0o600)
         return f"Updated {wb_id}/state.md ({len(new_content.splitlines())} lines)."
 
-    def _syscall_session_rotate(self, args: dict[str, Any]) -> RotationRecord:
+    def _syscall_session_rotate(self, args: dict[str, Any], *, reply_channel: str, closing_text: str) -> RotationRecord:
         if "new_global_state_md" not in args:
             raise ValueError("session_rotate requires 'new_global_state_md'")
+        raw_global = str(args["new_global_state_md"])
+        # Validate line limit BEFORE persisting closing reply to ui_log
+        _ = self.mmu.normalize_global_state(raw_global)
+        closing_epoch = self.mmu.epoch_id
+        reply_for_log = closing_text or f"[Session rotated: epoch {closing_epoch} -> {closing_epoch + 1}]"
+        self.db.append_ui_log(sender="assistant", channel=reply_channel, epoch_id=closing_epoch, content=reply_for_log)
         reason = "hard_oom_rotate" if self.mmu.hard_oom_active else "session_rotate"
-        return self.mmu.rotate_epoch(str(args["new_global_state_md"]), note=str(args.get("note", "")), reason=reason)
+        return self.mmu.rotate_epoch(raw_global, note=str(args.get("note", "")), reason=reason)
 
 
 def _parse_json_dict(raw: str) -> dict[str, Any]:

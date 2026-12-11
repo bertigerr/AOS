@@ -247,9 +247,7 @@ def test_gemini_rest_header_auth_function_call_and_telemetry() -> None:
         )
     )
 
-    assert captured["url"] == (
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
-    )
+    assert captured["url"] == ("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent")
     # Credentials must travel in header, never in URL query parameters
     assert "key=" not in captured["url"]
     assert captured["headers"]["x-goog-api-key"] == "gemini-header-only-key"

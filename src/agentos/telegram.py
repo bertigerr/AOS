@@ -1,4 +1,4 @@
-"""Stdlib Telegram Long-Polling adapter with fail-closed `allowed_user_id` check (~110 LoC)."""
+"""Stdlib Telegram Long-Polling adapter with fail-closed `allowed_user_id` check (~125 LoC)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import quote
 
 from agentos.config import TelegramConfig, resolve_secret_ref
 from agentos.daemon import KernelRuntime
@@ -18,6 +19,12 @@ OFFSET_META_KEY = "telegram_update_offset"
 
 class TelegramError(RuntimeError):
     """Raised on Telegram Bot API failures without exposing the bot credential."""
+
+
+def _redact_cred(text: str, cred: str) -> str:
+    if not cred:
+        return text
+    return text.replace(cred, "***REDACTED***").replace(quote(cred, safe=""), "***REDACTED***")
 
 
 def split_telegram_chunks(text: str, *, max_len: int = MAX_TELEGRAM_TEXT_LEN) -> list[str]:
@@ -61,17 +68,15 @@ class TelegramPoller:
         try:
             status, raw = self._transport("POST", url, {"content-type": "application/json"}, body, http_timeout)
         except LLMError as exc:
-            raise TelegramError(
-                f"Telegram network failure during {method}: {str(exc).replace(cred, '***REDACTED***')}"
-            ) from exc
+            raise TelegramError(f"Telegram network failure during {method}: {_redact_cred(str(exc), cred)}") from None
 
-        text = raw.decode("utf-8", errors="replace").replace(cred, "***REDACTED***")
+        text = _redact_cred(raw.decode("utf-8", errors="replace"), cred)
         if not (200 <= status < 300):
             raise TelegramError(f"Telegram HTTP {status} on {method}: {text[:200]}")
         try:
             parsed = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise TelegramError(f"Invalid JSON from Telegram on {method}") from exc
+        except json.JSONDecodeError:
+            raise TelegramError(f"Invalid JSON from Telegram on {method}") from None
         if not isinstance(parsed, Mapping) or not parsed.get("ok"):
             desc = parsed.get("description", "unknown error") if isinstance(parsed, Mapping) else "bad payload"
             raise TelegramError(f"Telegram API rejected {method}: {desc}")
@@ -95,7 +100,10 @@ class TelegramPoller:
         for item in updates:
             if not isinstance(item, Mapping):
                 continue
-            next_offset = max(next_offset, int(item.get("update_id", 0) or 0) + 1)
+            upd_id = int(item.get("update_id", 0) or 0)
+            if upd_id + 1 > next_offset:
+                next_offset = upd_id + 1
+                runtime.db.set_meta(OFFSET_META_KEY, str(next_offset))
             msg = item.get("message")
             sender = msg.get("from") if isinstance(msg, Mapping) else None
             chat = msg.get("chat") if isinstance(msg, Mapping) else None
@@ -107,11 +115,13 @@ class TelegramPoller:
                 continue
             user_text = str(msg.get("text", "")).strip()
             if user_text:
-                turn = runtime.handle_user_message(user_text, channel="telegram")
-                self.send_message(self.config.allowed_user_id, turn.reply_text)
+                try:
+                    turn = runtime.handle_user_message(user_text, channel="telegram")
+                    reply = turn.reply_text
+                except (LLMError, ValueError):
+                    reply = "[kernel: temporary LLM error; please retry]"
+                self.send_message(self.config.allowed_user_id, reply)
                 handled += 1
-        if next_offset > offset:
-            runtime.db.set_meta(OFFSET_META_KEY, str(next_offset))
         return handled
 
     def run_forever(
@@ -120,7 +130,7 @@ class TelegramPoller:
         while stop_event is None or not stop_event.is_set():
             try:
                 self.poll_once(runtime)
-            except TelegramError:
+            except (TelegramError, LLMError):
                 if stop_event is not None and stop_event.wait(error_backoff_sec):
                     break
                 if stop_event is None:

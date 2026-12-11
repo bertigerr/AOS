@@ -32,6 +32,7 @@ class ToolCall:
     call_id: str
     name: str
     arguments: dict[str, Any]
+    thought_signature: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +195,8 @@ class HttpLLMClient:
                     {"type": "tool_use", "id": tc.call_id, "name": tc.name, "input": tc.arguments}
                     for tc in msg.tool_calls
                 )
+                if not blks:
+                    blks.append({"type": "text", "text": "(empty)"})
                 wire_msgs.append({"role": "assistant", "content": blks})
             elif msg.role == "tool":
                 trs = [
@@ -257,7 +260,8 @@ class HttpLLMClient:
             if msg.role == "user":
                 wire_msgs.append({"role": "user", "content": msg.content})
             elif msg.role == "assistant":
-                entry: dict[str, Any] = {"role": "assistant", "content": msg.content or None}
+                content_val: str | None = (msg.content or None) if msg.tool_calls else msg.content
+                entry: dict[str, Any] = {"role": "assistant", "content": content_val}
                 if msg.tool_calls:
                     entry["tool_calls"] = [
                         {
@@ -338,26 +342,28 @@ class HttpLLMClient:
         contents: list[dict[str, Any]] = []
         for msg in req.messages:
             if msg.role == "user":
-                contents.append({"role": "user", "parts": [{"text": msg.content}]})
+                _append_gemini_user_parts(contents, [{"text": msg.content}])
             elif msg.role == "assistant":
                 parts: list[dict[str, Any]] = [{"text": msg.content}] if msg.content else []
-                parts.extend({"functionCall": {"name": tc.name, "args": tc.arguments}} for tc in msg.tool_calls)
+                for tc in msg.tool_calls:
+                    fc_part: dict[str, Any] = {"functionCall": {"name": tc.name, "args": tc.arguments}}
+                    if tc.thought_signature:
+                        fc_part["thoughtSignature"] = tc.thought_signature
+                    parts.append(fc_part)
+                if not parts:
+                    parts.append({"text": "(empty)"})
                 contents.append({"role": "model", "parts": parts})
             elif msg.role == "tool":
-                contents.append(
+                fr_parts = [
                     {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "functionResponse": {
-                                    "name": tr.name,
-                                    "response": {"output": tr.output, "is_error": tr.is_error},
-                                }
-                            }
-                            for tr in msg.tool_results
-                        ],
+                        "functionResponse": {
+                            "name": tr.name,
+                            "response": {"output": tr.output, "is_error": tr.is_error},
+                        }
                     }
-                )
+                    for tr in msg.tool_results
+                ]
+                _append_gemini_user_parts(contents, fr_parts)
 
         payload: dict[str, Any] = {
             "contents": contents,
@@ -390,11 +396,14 @@ class HttpLLMClient:
         for idx, part in enumerate(_as_list(content.get("parts"))):
             if not isinstance(part, Mapping):
                 continue
-            if "text" in part:
+            if "text" in part and not part.get("thought"):
                 texts.append(str(part["text"]))
             fc = part.get("functionCall")
             if isinstance(fc, Mapping):
-                calls.append(ToolCall(f"gemini_call_{idx}", str(fc.get("name", "")), dict(_as_map(fc.get("args")))))
+                sig = str(part.get("thoughtSignature", ""))
+                calls.append(
+                    ToolCall(f"gemini_call_{idx}", str(fc.get("name", "")), dict(_as_map(fc.get("args"))), sig)
+                )
 
         meta = _as_map(data.get("usageMetadata"))
         usage = UsageStats.compute(
@@ -404,6 +413,13 @@ class HttpLLMClient:
             context_window_tokens=self.config.context_window_tokens,
         )
         return LLMResponse("\n".join(p for p in texts if p), tuple(calls), usage, str(first.get("finishReason", "")))
+
+
+def _append_gemini_user_parts(contents: list[dict[str, Any]], parts: list[dict[str, Any]]) -> None:
+    if contents and contents[-1]["role"] == "user":
+        contents[-1]["parts"].extend(parts)
+    else:
+        contents.append({"role": "user", "parts": parts})
 
 
 def _as_map(val: Any) -> Mapping[str, Any]:

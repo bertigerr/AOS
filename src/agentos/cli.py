@@ -105,6 +105,10 @@ def run_chat_cli(
                 continue
             try:
                 turn = rt.handle_user_message(line, channel="cli")
+            except KeyboardInterrupt:
+                rt.mmu.heal_dangling_tool_calls()
+                stdout.write("\n[Interrupted]\n")
+                continue
             except (LLMError, ValueError) as exc:
                 stderr.write(f"Error: {exc}\n")
                 continue

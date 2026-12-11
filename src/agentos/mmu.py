@@ -74,7 +74,9 @@ class EpochMMU:
         self.last_kv_hit_pct = 0.0
         self.measured_tail_tokens = 0
         self.hot_rotate_requested = False
-        if not self._try_restore_active_epoch():
+        if self._try_restore_active_epoch():
+            self.heal_dangling_tool_calls()
+        else:
             self._boot_fresh_epoch(self.epoch_id, now_ts=self.started_at_ts)
 
     @property
@@ -96,12 +98,23 @@ class EpochMMU:
         self.hot_rotate_requested = True
         self._persist_active_epoch()
 
-    def _assemble_zone_a(self) -> str:
-        soul_p, pilot_p, idx_p = (
-            self.config.home / "identity" / "SOUL.md",
-            self.config.home / "identity" / "USER.md",
-            self.config.home / "index.md",
+    def heal_dangling_tool_calls(self) -> bool:
+        if not self._zone_c:
+            return False
+        last = self._zone_c[-1]
+        if last.role != "assistant" or not last.tool_calls:
+            return False
+        synthetic = tuple(
+            ToolResult(tc.call_id, tc.name, "[interrupted before tool completion]", True) for tc in last.tool_calls
         )
+        self._zone_c.append(ChatMessage(role="tool", tool_results=synthetic))
+        self._persist_active_epoch()
+        return True
+
+    def _assemble_zone_a(self) -> str:
+        soul_p = self.config.home / "identity" / "SOUL.md"
+        pilot_p = self.config.home / "identity" / "USER.md"
+        idx_p = self.config.home / "index.md"
         soul = soul_p.read_text(encoding="utf-8").strip() if soul_p.is_file() else ""
         pilot = pilot_p.read_text(encoding="utf-8").strip() if pilot_p.is_file() else ""
         idx = (
@@ -170,15 +183,16 @@ class EpochMMU:
             existing,
             note=f"Idle {int(idle_sec)}s > TTL {int(ttl_sec)}s with >30k tail",
             reason="idle_cache_ttl_expired",
+            allow_emergency_clamp=True,
             now_ts=current_ts,
         )
 
     def append_user_turn(self, content: str, *, now_ts: float | None = None) -> RotationRecord | None:
         rollover = self.check_idle_ttl_rollover(now_ts=now_ts)
+        self.heal_dangling_tool_calls()
         footer = self.format_telemetry_footer()
-        self._zone_c.append(
-            ChatMessage(role="user", content=f"{content.rstrip()}\n\n{footer}" if content.strip() else footer)
-        )
+        body = f"{content.rstrip()}\n\n{footer}" if content.strip() else footer
+        self._zone_c.append(ChatMessage(role="user", content=body))
         self.last_activity_ts = float(self._now_fn()) if now_ts is None else now_ts
         self._persist_active_epoch()
         return rollover
@@ -209,6 +223,18 @@ class EpochMMU:
             )
         return LLMRequest(self.zone_a, self.zone_b, tuple(self._zone_c), tuple(all_tools), None)
 
+    def normalize_global_state(self, new_global_state_md: str, *, allow_emergency_clamp: bool = False) -> str:
+        normalized = new_global_state_md.rstrip() + "\n" if new_global_state_md.strip() else ""
+        lines = normalized.splitlines()
+        if len(lines) >= MAX_GLOBAL_STATE_LINES:
+            if self.hard_oom_active or allow_emergency_clamp:
+                clamped = lines[: MAX_GLOBAL_STATE_LINES - 2] + [
+                    "<!-- clamped by kernel OOM guard (<120 lines invariant) -->"
+                ]
+                return "\n".join(clamped) + "\n"
+            raise ValueError(f"global/state.md must stay under {MAX_GLOBAL_STATE_LINES} lines (got {len(lines)}).")
+        return normalized
+
     def rotate_epoch(
         self,
         new_global_state_md: str,
@@ -218,17 +244,7 @@ class EpochMMU:
         allow_emergency_clamp: bool = False,
         now_ts: float | None = None,
     ) -> RotationRecord:
-        normalized = new_global_state_md.rstrip() + "\n" if new_global_state_md.strip() else ""
-        lines = normalized.splitlines()
-        if len(lines) >= MAX_GLOBAL_STATE_LINES:
-            if self.hard_oom_active or allow_emergency_clamp:
-                clamped = lines[: MAX_GLOBAL_STATE_LINES - 2] + [
-                    "<!-- clamped by kernel OOM guard (<120 lines invariant) -->"
-                ]
-                normalized = "\n".join(clamped) + "\n"
-            else:
-                raise ValueError(f"global/state.md must stay under {MAX_GLOBAL_STATE_LINES} lines (got {len(lines)}).")
-
+        normalized = self.normalize_global_state(new_global_state_md, allow_emergency_clamp=allow_emergency_clamp)
         if normalized:
             atomic_write_text(self.config.home / "global" / "state.md", normalized, mode=0o600)
         closed_id = self.epoch_id
@@ -308,13 +324,17 @@ def _deserialize_msg(raw: Any) -> ChatMessage:
             str(x.get("call_id", "")),
             str(x.get("name", "")),
             dict(x["arguments"]) if isinstance(x.get("arguments"), dict) else {},
+            str(x.get("thought_signature", "")),
         )
         for x in (raw.get("tool_calls") or [])
         if isinstance(x, dict)
     )
     trs = tuple(
         ToolResult(
-            str(x.get("call_id", "")), str(x.get("name", "")), str(x.get("output", "")), bool(x.get("is_error", False))
+            str(x.get("call_id", "")),
+            str(x.get("name", "")),
+            str(x.get("output", "")),
+            bool(x.get("is_error", False)),
         )
         for x in (raw.get("tool_results") or [])
         if isinstance(x, dict)

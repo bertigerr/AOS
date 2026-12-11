@@ -107,10 +107,7 @@ def test_sqlite_wal_fts5_ui_log_and_inbox_priority_order(tmp_path: Path) -> None
         # Verify all 5 Section 3 tables exist
         conn = sqlite3.connect(str(db_path))
         tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
-            ).fetchall()
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
         }
         conn.close()
         assert {"ui_log", "inbox_queue", "proc_table", "memory_chunks", "memory_fts"} <= tables

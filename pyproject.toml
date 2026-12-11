@@ -10,6 +10,9 @@ authors = [
 ]
 dependencies = []
 
+[project.scripts]
+agentos = "agentos.cli:main"
+
 [dependency-groups]
 dev = [
     "mypy>=1.11.0",

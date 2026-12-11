@@ -1,0 +1,20 @@
+[workbench]
+id = "acme-corp"
+name = "ACME Platform Engineering"
+default_profile = "heavy_arch"
+
+[toolbox]
+allow = ["pdf-reader", "browser"]
+
+[verification]
+verifier_cmd = "./verifiers/run_checks.sh"
+
+[security]
+sandbox = "bwrap"
+secrets_dir = ".creds"
+egress_allowlist = [
+    "git.acme.internal",
+    "traces.acme.internal",
+    "tickets.acme.internal",
+    "llm-gateway.acme.internal",
+]

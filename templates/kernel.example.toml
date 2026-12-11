@@ -1,0 +1,71 @@
+[node]
+name = "Workstation Node"
+listen = "127.0.0.1:7700"
+git_autocommit_identity = true
+
+[channels.telegram]
+enabled = false
+bot_token_ref = "env://AGENTOS_TG_TOKEN"
+allowed_user_id = 0
+
+[root]
+# Supported providers: "anthropic" | "openai_compat" | "gemini"
+provider = "anthropic"
+base_url = ""
+model = "claude-sonnet-4-5"
+api_key_ref = "env://AGENTOS_ROOT_API_KEY"
+context_window_tokens = 200000
+max_output_tokens = 4096
+cache_ttl_minutes = 60
+rotate_soft_pct = 65
+rotate_hard_oom_pct = 90
+ui_tail_messages = 8
+
+[supervisor]
+max_concurrent_workers = 5
+max_spawn_depth = 1
+
+[harnesses.pi]
+enabled = true
+cmd = ["pi", "--print", "--json", "{prompt}"]
+resume_cmd = ["pi", "--continue", "--print", "--json", "{prompt}"]
+
+[harnesses.claude_code]
+enabled = true
+cmd = ["claude", "-p", "{prompt}", "--output-format", "stream-json"]
+resume_cmd = ["claude", "--resume", "{sid}", "-p", "{prompt}", "--output-format", "stream-json"]
+
+[harnesses.codex]
+enabled = true
+cmd = ["codex", "exec", "--json", "--full-auto", "{prompt}"]
+resume_cmd = ["codex", "exec", "resume", "{sid}", "--json", "{prompt}"]
+
+[harnesses.agy]
+enabled = true
+cmd = ["agy", "-p", "{prompt}", "--output-format", "stream-json"]
+resume_cmd = ["agy", "-p", "{prompt}", "--output-format", "stream-json"]
+
+[profiles.heavy_arch]
+harness = "claude_code"
+max_cost_usd = 4.00
+timeout_sec = 2400
+
+[profiles.surgical_code]
+harness = "codex"
+max_cost_usd = 1.50
+timeout_sec = 900
+
+[profiles.research_docs]
+harness = "agy"
+max_cost_usd = 1.50
+timeout_sec = 1800
+
+[profiles.corp_gateway_lean]
+harness = "pi"
+base_url = ""
+model = ""
+max_cost_usd = 0.50
+timeout_sec = 1200
+
+[mounts]
+# "acme-corp" = "~/work/acme-workbench"

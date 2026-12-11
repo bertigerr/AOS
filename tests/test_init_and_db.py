@@ -1,0 +1,158 @@
+"""Stage 1.1 tests: templates, kernel.toml parser, SQLite WAL+FTS5 schema, and idempotent `agentos init`."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from agentos.cli import main as cli_main
+from agentos.config import KernelConfig, init_agentos_home, resolve_agentos_home, resolve_secret_ref
+from agentos.db import KernelDB
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def test_templates_exist_and_parse_cleanly() -> None:
+    templates_dir = _repo_root() / "templates"
+    soul = (templates_dir / "SOUL.example.md").read_text(encoding="utf-8")
+    pilot = (templates_dir / "PILOT.example.md").read_text(encoding="utf-8")
+    kernel_toml = tomllib.loads((templates_dir / "kernel.example.toml").read_text(encoding="utf-8"))
+    wb_toml = tomllib.loads((templates_dir / "workbench.example.toml").read_text(encoding="utf-8"))
+
+    assert 1 <= len(soul.splitlines()) < 35, "SOUL.example.md must stay under 35 lines per Section 8.2"
+    assert "Pushback" in soul
+    assert "PILOT" in pilot
+    assert kernel_toml["root"]["provider"] == "anthropic"
+    assert set(kernel_toml["harnesses"]) >= {"pi", "claude_code", "codex", "agy"}
+    assert wb_toml["security"]["secrets_dir"] == ".creds"
+
+
+def test_agentos_init_is_idempotent_and_creates_contour2_layout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "agent-home"
+    monkeypatch.setenv("AGENTOS_HOME", str(home))
+    assert resolve_agentos_home() == home.resolve()
+
+    rc1 = cli_main(["init"])
+    out1 = capsys.readouterr().out
+    assert rc1 == 0
+    assert "Initialized AgentOS home" in out1
+
+    expected_paths = (
+        home / "kernel.toml",
+        home / "index.md",
+        home / "identity" / "SOUL.md",
+        home / "identity" / "USER.md",
+        home / "global" / "state.md",
+        home / "runtime" / "kernel.sqlite",
+        home / "runtime" / "sockets",
+        home / "runtime" / "staging" / "skills",
+        home / "runtime" / "tasks",
+        home / "logs" / "epochs",
+    )
+    for path in expected_paths:
+        assert path.exists(), f"Missing initialized path: {path}"
+
+    # Customize SOUL.md and ensure a second `agentos init` preserves operator edits
+    custom_soul = "# Custom SOUL\nStrict peer review.\n"
+    (home / "identity" / "SOUL.md").write_text(custom_soul, encoding="utf-8")
+    report2 = init_agentos_home(home)
+    assert report2.created_files == ()
+    assert (home / "identity" / "SOUL.md").read_text(encoding="utf-8") == custom_soul
+
+    cfg = KernelConfig.load(home)
+    assert cfg.root.provider == "anthropic"
+    assert cfg.root.rotate_soft_pct == 65
+    assert cfg.root.rotate_hard_oom_pct == 90
+    assert "agy" in cfg.harnesses
+
+
+def test_secret_ref_resolution_blocks_raw_literals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_AOS_KEY", "unit-test-token-value")
+    assert resolve_secret_ref("env://TEST_AOS_KEY") == "unit-test-token-value"
+
+    secret_file = tmp_path / "key.txt"
+    secret_file.write_text("  from-file-credential \n", encoding="utf-8")
+    assert resolve_secret_ref(f"file://{secret_file}") == "from-file-credential"
+
+    with pytest.raises(ValueError, match="env://"):
+        resolve_secret_ref("raw-plaintext-credential")
+
+    monkeypatch.delenv("TEST_AOS_KEY", raising=False)
+    with pytest.raises(ValueError, match="unset or empty"):
+        resolve_secret_ref("env://TEST_AOS_KEY", required=True)
+    assert resolve_secret_ref("env://TEST_AOS_KEY", required=False) == ""
+
+
+def test_sqlite_wal_fts5_ui_log_and_inbox_priority_order(tmp_path: Path) -> None:
+    db_path = tmp_path / "runtime" / "kernel.sqlite"
+    jsonl_path = tmp_path / "logs" / "ui_log.jsonl"
+
+    with KernelDB(db_path, ui_log_jsonl_path=jsonl_path) as db:
+        assert db.journal_mode() == "wal"
+        assert db.current_epoch_id() == 1
+
+        # Verify all 5 Section 3 tables exist
+        conn = sqlite3.connect(str(db_path))
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+            ).fetchall()
+        }
+        conn.close()
+        assert {"ui_log", "inbox_queue", "proc_table", "memory_chunks", "memory_fts"} <= tables
+
+        # Verify FTS5 external-content trigger synchronization
+        db.conn.execute(
+            "INSERT INTO memory_chunks(workbench, source_path, line_start, line_end, content, valid_from) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("global", "global/state.md", 1, 5, "zero dependency kernel architecture", "2026-12-11T00:00:00+00:00"),
+        )
+        db.conn.commit()
+        fts_hits = db.conn.execute(
+            "SELECT rowid, workbench FROM memory_fts WHERE memory_fts MATCH ?",
+            ("dependency",),
+        ).fetchall()
+        assert len(fts_hits) == 1
+        assert fts_hits[0]["workbench"] == "global"
+
+        # Verify ui_log + JSONL mirror + tail ordering
+        for idx in range(10):
+            db.append_ui_log(
+                sender="user" if idx % 2 == 0 else "assistant",
+                channel="cli",
+                epoch_id=1,
+                content=f"msg-{idx}",
+            )
+        tail = db.recent_ui_log(limit=8)
+        assert [e.content for e in tail] == [f"msg-{idx}" for idx in range(2, 10)]
+        jsonl_lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+        assert len(jsonl_lines) == 10
+        assert json.loads(jsonl_lines[0])["content"] == "msg-0"
+
+        # Verify priority ordering in inbox_queue (0:Interrupt < 1:UserMsg < 2:WorkerIPC < 3:Cron)
+        id_cron = db.enqueue_inbox(priority=3, source="cron:digest", event_type="trigger", payload="{}")
+        id_user = db.enqueue_inbox(priority=1, source="user", event_type="message", payload='{"text":"hi"}')
+        id_p0 = db.enqueue_inbox(priority=0, source="cli", event_type="kill", payload='{"pid":"task_1"}')
+
+        p0_batch = db.claim_pending_inbox(min_priority=0, max_priority=0)
+        assert [ev.id for ev in p0_batch] == [id_p0]
+        db.complete_inbox([id_p0])
+
+        normal_batch = db.claim_pending_inbox(min_priority=1, max_priority=3)
+        assert [ev.id for ev in normal_batch] == [id_user, id_cron]
+        db.complete_inbox([ev.id for ev in normal_batch])
+        assert db.claim_pending_inbox() == []

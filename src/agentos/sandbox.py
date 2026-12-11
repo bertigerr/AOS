@@ -23,6 +23,7 @@ MAX_READ_FILE_BYTES = 262_144
 SENSITIVE_ENV_TOKENS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY")
 SAFE_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "LOGNAME")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(.+)$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 QUOTED_SECRET_RE = re.compile(r"""['"]([^'"\n]{8,})['"]""")
 
 
@@ -47,6 +48,35 @@ def _b64_alignment_slices(raw: bytes) -> list[str]:
         if len(sub) >= MIN_B64_SLICE_LEN:
             slices.append(sub)
     return slices
+
+
+def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[str]]:
+    env_vars: dict[str, str] = {}
+    values: list[str] = []
+    if not secrets_dir.is_dir() or secrets_dir.is_symlink():
+        return env_vars, values
+    for cred_file in sorted(secrets_dir.rglob("*")):
+        if cred_file.is_symlink() or not cred_file.is_file() or cred_file.stat().st_size > 65_536:
+            continue
+        text = cred_file.read_text(encoding="utf-8", errors="ignore")
+        values.extend(m.group(1) for m in QUOTED_SECRET_RE.finditer(text))
+        saw_kv = False
+        for line in text.splitlines():
+            cleaned = line.strip()
+            if not cleaned or cleaned.startswith("#"):
+                continue
+            m = ENV_ASSIGN_RE.match(cleaned)
+            if m:
+                key, val = cleaned.partition("=")[0].strip(), m.group(1).strip().strip("'\"")
+                if ENV_KEY_RE.match(key):
+                    env_vars[key], saw_kv = val, True
+            else:
+                val = cleaned
+            if len(val) >= MIN_SECRET_LEN:
+                values.append(val)
+        if not saw_kv and text.strip() and (stem := re.sub(r"[^A-Za-z0-9_]", "_", cred_file.stem).upper().strip("_")):
+            env_vars[f"AGENTOS_CRED_{stem}"] = text.strip()
+    return env_vars, values
 
 
 class SecretScrubber:
@@ -76,22 +106,8 @@ class SecretScrubber:
         ]
         collected.extend(extra_secrets)
         for wb_path in mounts.values():
-            s_dir = resolve_workbench_secrets_dir(wb_path)
-            if not s_dir.is_dir():
-                continue
-            for cred_file in s_dir.rglob("*"):
-                if cred_file.is_symlink() or not cred_file.is_file() or cred_file.stat().st_size > 65_536:
-                    continue
-                text = cred_file.read_text(encoding="utf-8", errors="ignore")
-                collected.extend(m.group(1) for m in QUOTED_SECRET_RE.finditer(text))
-                for line in text.splitlines():
-                    cleaned = line.strip()
-                    if not cleaned or cleaned.startswith("#"):
-                        continue
-                    assign = ENV_ASSIGN_RE.match(cleaned)
-                    val = assign.group(1).strip().strip("'\"") if assign else cleaned
-                    if len(val) >= MIN_SECRET_LEN:
-                        collected.append(val)
+            _, vals = load_workbench_credentials(resolve_workbench_secrets_dir(wb_path))
+            collected.extend(vals)
         return cls(collected)
 
     def scrub(self, text: str) -> str:

@@ -12,6 +12,7 @@ dependencies = []
 
 [project.scripts]
 agentos = "agentos.cli:main"
+agentos-ctl = "agentos.ctl:main"
 
 [dependency-groups]
 dev = [

@@ -1,41 +1,141 @@
-"""Command-line interface for AgentOS (`agentos init`, `agentos chat`, ...)."""
+"""Command-line interface for AgentOS (`agentos init`, `agentos chat`, `agentos telegram`)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import TextIO
 
 from agentos.config import init_agentos_home
+from agentos.daemon import KernelRuntime
+from agentos.llm import LLMClient, LLMError
+from agentos.telegram import TelegramPoller
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentos", description="AgentOS supervisor CLI")
     sub = parser.add_subparsers(dest="command", required=True)
-
-    p_init = sub.add_parser("init", help="Initialize $AGENTOS_HOME (Contour 2) and probe worker harnesses")
-    p_init.add_argument("--home", default=None, help="Override AGENTOS_HOME directory")
+    sub.add_parser("init", help="Initialize $AGENTOS_HOME and probe worker harnesses").add_argument(
+        "--home", default=None
+    )
+    p_chat = sub.add_parser("chat", help="Interactive console REPL or single-turn pipe chat with ROOT")
+    p_chat.add_argument("prompt", nargs="*", help="Optional single-turn prompt (combines with piped stdin)")
+    p_chat.add_argument("--home", default=None)
+    sub.add_parser("telegram", help="Run stdlib Telegram Long-Polling bridge").add_argument("--home", default=None)
     return parser
 
 
-def _cmd_init(home: str | None) -> int:
+def _cmd_init(home: str | None, *, stdout: TextIO) -> int:
     report = init_agentos_home(home)
-    sys.stdout.write(f"Initialized AgentOS home: {report.home}\n")
-    sys.stdout.write(f"SQLite WAL database:      {report.db_path}\n")
-    if report.created_files:
-        sys.stdout.write(f"Created {len(report.created_files)} file(s).\n")
-    else:
-        sys.stdout.write("All Contour 2 files already present (idempotent no-op).\n")
-    sys.stdout.write("Detected worker harnesses:\n")
+    stdout.write(f"Initialized AgentOS home: {report.home}\nSQLite WAL database:      {report.db_path}\n")
+    msg = (
+        f"Created {len(report.created_files)} file(s).\n"
+        if report.created_files
+        else "All Contour 2 files already present (idempotent no-op).\n"
+    )
+    stdout.write(msg + "Detected worker harnesses:\n")
     for name, binary_path in report.detected_harnesses.items():
-        status = binary_path if binary_path is not None else "not found"
-        sys.stdout.write(f"  - {name}: {status}\n")
+        stdout.write(f"  - {name}: {binary_path or 'not found'}\n")
     return 0
+
+
+def run_chat_cli(
+    *,
+    home: str | None,
+    prompt_parts: Sequence[str],
+    stdin: TextIO,
+    stdout: TextIO,
+    stderr: TextIO,
+    llm: LLMClient | None = None,
+    input_fn: Callable[[str], str] | None = None,
+) -> int:
+    prompt_arg = " ".join(p for p in prompt_parts if p).strip()
+    is_interactive = stdin.isatty() or input_fn is not None
+    piped_text = "" if is_interactive else stdin.read().strip()
+
+    with KernelRuntime.open(home, llm=llm) as rt:
+        if prompt_arg or piped_text or not is_interactive:
+            combined = (
+                f"{prompt_arg}\n\n<stdin>\n{piped_text}\n</stdin>"
+                if (prompt_arg and piped_text)
+                else (prompt_arg or piped_text)
+            )
+            if not combined:
+                stderr.write("Error: empty chat input.\n")
+                return 1
+            try:
+                turn = rt.handle_user_message(combined, channel="cli")
+            except (LLMError, ValueError) as exc:
+                stderr.write(f"Error: {exc}\n")
+                return 1
+            stdout.write(f"{turn.reply_text}\n")
+            stderr.write(f"{rt.mmu.format_telemetry_footer()}\n")
+            return 0
+
+        reader = input_fn if input_fn is not None else input
+        stdout.write(
+            f"AgentOS ROOT REPL (epoch={rt.mmu.epoch_id}, model={rt.config.root.model}) "
+            "— /status, /rotate [note], /quit\n"
+        )
+        while True:
+            try:
+                line = reader("pilot> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                stdout.write("\n")
+                return 0
+            if not line:
+                continue
+            if line in {"/quit", "/exit"}:
+                return 0
+            if line == "/status":
+                stdout.write(f"{rt.mmu.format_telemetry_footer()}\n")
+                continue
+            if line == "/rotate" or line.startswith("/rotate "):
+                note = line.removeprefix("/rotate").strip() or "manual CLI hot-rotate"
+                rt.db.enqueue_inbox(
+                    priority=0,
+                    source="cli",
+                    event_type="hot_rotate",
+                    payload=json.dumps({"note": note}, ensure_ascii=False),
+                )
+                for notice in rt.process_p0_interrupts():
+                    stdout.write(f"{notice}\n")
+                continue
+            try:
+                turn = rt.handle_user_message(line, channel="cli")
+            except (LLMError, ValueError) as exc:
+                stderr.write(f"Error: {exc}\n")
+                continue
+            stdout.write(f"\n{turn.reply_text}\n{rt.mmu.format_telemetry_footer()}\n\n")
+
+
+def _cmd_telegram(home: str | None, *, stdout: TextIO, stderr: TextIO) -> int:
+    with KernelRuntime.open(home) as rt:
+        if not rt.config.telegram.enabled:
+            stderr.write("Error: channels.telegram.enabled is false in kernel.toml.\n")
+            return 1
+        poller = TelegramPoller(rt.config.telegram)
+        stdout.write(
+            f"Starting Telegram Long-Polling bridge (allowed_user_id={rt.config.telegram.allowed_user_id})...\n"
+        )
+        try:
+            poller.run_forever(rt)
+        except KeyboardInterrupt:
+            stdout.write("\nTelegram bridge stopped.\n")
+        return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "init":
-        return _cmd_init(args.home)
+        return _cmd_init(args.home, stdout=sys.stdout)
+    if args.command == "chat":
+        return run_chat_cli(
+            home=args.home, prompt_parts=args.prompt, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+        )
+    if args.command == "telegram":
+        return _cmd_telegram(args.home, stdout=sys.stdout, stderr=sys.stderr)
     parser.error(f"Unknown command: {args.command}")

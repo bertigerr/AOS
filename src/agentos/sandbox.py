@@ -16,27 +16,8 @@ from urllib.parse import quote, quote_plus
 REDACTED = "***REDACTED***"
 MIN_SECRET_LEN = 6
 MAX_BASH_OUTPUT_CHARS = 16_000
-
-SENSITIVE_ENV_TOKENS = (
-    "API_KEY",
-    "SECRET",
-    "TOKEN",
-    "PASSWORD",
-    "PASSWD",
-    "CREDENTIAL",
-    "PRIVATE_KEY",
-)
-
-SAFE_ENV_PASSTHROUGH = (
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "TERM",
-    "TMPDIR",
-    "TZ",
-    "USER",
-    "LOGNAME",
-)
+SENSITIVE_ENV_TOKENS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY")
+SAFE_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "LOGNAME")
 
 
 class SandboxViolationError(PermissionError):
@@ -55,63 +36,44 @@ class SecretScrubber:
     def __init__(self, secrets: Iterable[str] = ()) -> None:
         variants: set[str] = set()
         for raw in secrets:
-            candidate = raw.strip()
-            if len(candidate) < MIN_SECRET_LEN:
+            s = raw.strip()
+            if len(s) < MIN_SECRET_LEN:
                 continue
-            variants.add(candidate)
-            url_enc = quote(candidate, safe="")
-            if len(url_enc) >= MIN_SECRET_LEN:
-                variants.add(url_enc)
-            url_plus = quote_plus(candidate)
-            if len(url_plus) >= MIN_SECRET_LEN:
-                variants.add(url_plus)
-            b64 = base64.b64encode(candidate.encode("utf-8")).decode("ascii")
-            if len(b64) >= MIN_SECRET_LEN:
-                variants.add(b64)
-                stripped_b64 = b64.rstrip("=")
-                if len(stripped_b64) >= MIN_SECRET_LEN:
-                    variants.add(stripped_b64)
+            b64 = base64.b64encode(s.encode("utf-8")).decode("ascii")
+            for cand in (s, quote(s, safe=""), quote_plus(s), b64, b64.rstrip("=")):
+                if len(cand) >= MIN_SECRET_LEN:
+                    variants.add(cand)
         self._patterns: tuple[str, ...] = tuple(sorted(variants, key=len, reverse=True))
 
     @classmethod
     def from_environment_and_mounts(
-        cls,
-        mounts: Mapping[str, Path],
-        *,
-        extra_secrets: Iterable[str] = (),
-        environ: Mapping[str, str] | None = None,
+        cls, mounts: Mapping[str, Path], *, extra_secrets: Iterable[str] = (), environ: Mapping[str, str] | None = None
     ) -> SecretScrubber:
         env_map = os.environ if environ is None else environ
-        collected: list[str] = list(extra_secrets)
-        for key, val in env_map.items():
-            upper = key.upper()
-            if any(marker in upper for marker in SENSITIVE_ENV_TOKENS) and val.strip():
-                collected.append(val.strip())
-
+        collected = [
+            val.strip()
+            for key, val in env_map.items()
+            if val.strip() and any(m in key.upper() for m in SENSITIVE_ENV_TOKENS)
+        ]
+        collected.extend(extra_secrets)
         for wb_path in mounts.values():
-            secrets_dir = resolve_workbench_secrets_dir(wb_path)
-            if secrets_dir.is_dir():
-                for cred_file in secrets_dir.rglob("*"):
-                    if not cred_file.is_file() or cred_file.stat().st_size > 65_536:
+            s_dir = resolve_workbench_secrets_dir(wb_path)
+            if not s_dir.is_dir():
+                continue
+            for cred_file in s_dir.rglob("*"):
+                if not cred_file.is_file() or cred_file.stat().st_size > 65_536:
+                    continue
+                for line in cred_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    cleaned = line.strip()
+                    if not cleaned or cleaned.startswith("#"):
                         continue
-                    try:
-                        text = cred_file.read_text(encoding="utf-8", errors="ignore")
-                    except OSError:
-                        continue
-                    for line in text.splitlines():
-                        cleaned = line.strip()
-                        if not cleaned or cleaned.startswith("#"):
-                            continue
-                        if "=" in cleaned:
-                            _, _, rhs = cleaned.partition("=")
-                            cleaned = rhs.strip().strip("'\"")
-                        if len(cleaned) >= MIN_SECRET_LEN:
-                            collected.append(cleaned)
+                    if "=" in cleaned:
+                        cleaned = cleaned.partition("=")[2].strip().strip("'\"")
+                    if len(cleaned) >= MIN_SECRET_LEN:
+                        collected.append(cleaned)
         return cls(collected)
 
     def scrub(self, text: str) -> str:
-        if not text or not self._patterns:
-            return text
         out = text
         for pat in self._patterns:
             if pat in out:
@@ -124,8 +86,7 @@ def resolve_workbench_secrets_dir(workbench_root: Path) -> Path:
     rel_name = ".creds"
     if manifest.is_file():
         try:
-            parsed = tomllib.loads(manifest.read_text(encoding="utf-8"))
-            sec = parsed.get("security")
+            sec = tomllib.loads(manifest.read_text(encoding="utf-8")).get("security")
             if isinstance(sec, Mapping) and sec.get("secrets_dir"):
                 rel_name = str(sec["secrets_dir"]).strip().strip("/") or ".creds"
         except (OSError, tomllib.TOMLDecodeError):
@@ -134,48 +95,21 @@ def resolve_workbench_secrets_dir(workbench_root: Path) -> Path:
 
 
 def ensure_within_directory(target: Path, boundary_dir: Path) -> Path:
-    resolved_boundary = boundary_dir.resolve()
-    resolved_target = target.resolve()
+    resolved_boundary, resolved_target = boundary_dir.resolve(), target.resolve()
     if not resolved_target.is_relative_to(resolved_boundary):
-        raise SandboxViolationError(
-            f"Path {resolved_target} escapes workbench boundary {resolved_boundary}"
-        )
+        raise SandboxViolationError(f"Path {resolved_target} escapes workbench boundary {resolved_boundary}")
     return resolved_target
 
 
-def build_sanitized_env(
-    scratch_home: Path,
-    *,
-    environ: Mapping[str, str] | None = None,
-) -> dict[str, str]:
+def build_sanitized_env(scratch_home: Path, *, environ: Mapping[str, str] | None = None) -> dict[str, str]:
     source = os.environ if environ is None else environ
-    clean: dict[str, str] = {}
-    for key in SAFE_ENV_PASSTHROUGH:
-        val = source.get(key)
-        if val:
-            clean[key] = val
-    for key, val in source.items():
-        upper = key.upper()
-        if any(marker in upper for marker in SENSITIVE_ENV_TOKENS):
-            continue
-        if upper.startswith("AGENTOS_"):
-            continue
-        if key not in clean and key.startswith("LC_"):
-            clean[key] = val
+    clean = {k: source[k] for k in SAFE_ENV_PASSTHROUGH if source.get(k)}
+    for k, v in source.items():
+        if k.startswith("LC_") and not any(m in k.upper() for m in SENSITIVE_ENV_TOKENS):
+            clean.setdefault(k, v)
     clean["HOME"] = str(scratch_home)
     clean.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     return clean
-
-
-def _check_command_excludes_secrets_dir(cmd: str, secrets_dir_name: str) -> None:
-    for forbidden in {secrets_dir_name, ".creds"}:
-        escaped = re.escape(forbidden)
-        pattern = rf"(^|[\s/'\"=]){escaped}([\s/'\"]|$)"
-        if re.search(pattern, cmd):
-            raise SandboxViolationError(
-                f"Direct access to secrets directory '{forbidden}' is forbidden in bash syscall; "
-                "use out-of-process skill broker instead."
-            )
 
 
 def run_sandboxed_bash(
@@ -189,13 +123,16 @@ def run_sandboxed_bash(
 ) -> BashResult:
     if not cmd.strip():
         raise ValueError("bash command must be non-empty")
-    _check_command_excludes_secrets_dir(cmd, secrets_dir_name)
+    for forbidden in {secrets_dir_name, ".creds"}:
+        if re.search(rf"(^|[\s/'\"=]){re.escape(forbidden)}([\s/'\"]|$)", cmd):
+            raise SandboxViolationError(
+                f"Direct access to secrets directory '{forbidden}' is forbidden in bash syscall."
+            )
 
     cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
     scratch_home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    clamped_timeout = max(1, min(int(timeout_sec), 120))
+    clamped = max(1, min(int(timeout_sec), 120))
     bash_bin = shutil.which("bash") or "/bin/bash"
-
     try:
         proc = subprocess.run(
             [bash_bin, "-c", cmd],
@@ -204,21 +141,16 @@ def run_sandboxed_bash(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=clamped_timeout,
+            timeout=clamped,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        partial_out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        partial_err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
-        combined = scrubber.scrub(f"{partial_out}\n{partial_err}".strip())
-        return BashResult(
-            exit_code=124,
-            output=f"[timeout after {clamped_timeout}s]\n{combined}".strip()[:MAX_BASH_OUTPUT_CHARS],
-        )
+        p_out = exc.stdout if isinstance(exc.stdout, str) else ""
+        p_err = exc.stderr if isinstance(exc.stderr, str) else ""
+        out = f"{p_out}\n{p_err}".strip()
+        return BashResult(124, f"[timeout after {clamped}s]\n{scrubber.scrub(out)}".strip()[:MAX_BASH_OUTPUT_CHARS])
 
-    parts = [p for p in (proc.stdout, proc.stderr) if p]
-    combined = "\n".join(parts).strip()
-    scrubbed = scrubber.scrub(combined)
-    if len(scrubbed) > MAX_BASH_OUTPUT_CHARS:
-        scrubbed = scrubbed[:MAX_BASH_OUTPUT_CHARS] + "\n...[truncated by kernel]"
-    return BashResult(exit_code=proc.returncode, output=scrubbed)
+    combined = scrubber.scrub("\n".join(p for p in (proc.stdout, proc.stderr) if p).strip())
+    if len(combined) > MAX_BASH_OUTPUT_CHARS:
+        combined = combined[:MAX_BASH_OUTPUT_CHARS] + "\n...[truncated by kernel]"
+    return BashResult(proc.returncode, combined)

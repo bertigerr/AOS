@@ -1,0 +1,178 @@
+"""Stage 1.5 tests: Console REPL/pipe CLI (`agentos chat`) and stdlib Telegram Long-Polling adapter."""
+
+from __future__ import annotations
+
+import io
+import json
+from collections import deque
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agentos.cli import run_chat_cli
+from agentos.config import TelegramConfig, init_agentos_home
+from agentos.daemon import KernelRuntime
+from agentos.llm import LLMRequest, LLMResponse, UsageStats
+from agentos.telegram import TelegramError, TelegramPoller, split_telegram_chunks
+
+
+class EchoLLM:
+    def __init__(self) -> None:
+        self.requests: list[LLMRequest] = []
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        self.requests.append(request)
+        last_user = request.messages[-1].content.splitlines()[0]
+        return LLMResponse(
+            text=f"ack: {last_user}",
+            tool_calls=(),
+            usage=UsageStats.compute(
+                input_tokens=2_000,
+                cached_tokens=1_800,
+                output_tokens=50,
+                context_window_tokens=200_000,
+            ),
+        )
+
+
+def test_cli_chat_pipe_mode_combines_prompt_and_stdin(tmp_path: Path) -> None:
+    home = tmp_path / "cli-home"
+    init_agentos_home(home)
+    llm = EchoLLM()
+
+    fake_stdin = io.StringIO("diff --git a/foo.py b/foo.py\n+clean line\n")
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    rc = run_chat_cli(
+        home=str(home),
+        prompt_parts=["Review", "migration"],
+        stdin=fake_stdin,
+        stdout=stdout,
+        stderr=stderr,
+        llm=llm,
+    )
+    assert rc == 0
+    assert stdout.getvalue().strip() == "ack: Review migration"
+    assert "[kernel: epoch=1 | ctx=1% | kv_hit=90% | running=none]" in stderr.getvalue()
+    sent_body = llm.requests[0].messages[0].content
+    assert "<stdin>\ndiff --git a/foo.py b/foo.py" in sent_body
+
+
+def test_cli_chat_interactive_repl_status_rotate_and_quit(tmp_path: Path) -> None:
+    home = tmp_path / "repl-home"
+    init_agentos_home(home)
+    llm = EchoLLM()
+
+    inputs = deque(["/status", "First interactive turn", "/rotate end of topic", "/status", "/quit"])
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    rc = run_chat_cli(
+        home=str(home),
+        prompt_parts=(),
+        stdin=io.StringIO(""),
+        stdout=stdout,
+        stderr=stderr,
+        llm=llm,
+        input_fn=lambda _prompt: inputs.popleft(),
+    )
+    assert rc == 0
+    rendered = stdout.getvalue()
+    assert "ack: First interactive turn" in rendered
+    assert "[P0 interrupt] Hot-rotated epoch 1 -> 2" in rendered
+    assert "epoch=2" in rendered
+
+
+def test_telegram_poller_enforces_allowed_user_id_offsets_and_redacts_errors(tmp_path: Path) -> None:
+    home = tmp_path / "tg-home"
+    init_agentos_home(home)
+    llm = EchoLLM()
+
+    with pytest.raises(ValueError, match="allowed_user_id"):
+        TelegramPoller(TelegramConfig(enabled=True, allowed_user_id=0), bot_credential="secret-tg-cred")
+
+    sent_messages: list[dict[str, Any]] = []
+    get_updates_calls: list[dict[str, Any]] = []
+
+    def fake_tg_transport(
+        _method: str,
+        url: str,
+        _headers: Mapping[str, str],
+        body: bytes,
+        _timeout: float,
+    ) -> tuple[int, bytes]:
+        payload = json.loads(body.decode("utf-8"))
+        if url.endswith("/getUpdates"):
+            get_updates_calls.append(payload)
+            updates = [
+                # 1. Unauthorized intruder -> MUST be dropped fail-closed!
+                {
+                    "update_id": 100,
+                    "message": {
+                        "from": {"id": 999999},
+                        "chat": {"id": 999999},
+                        "text": "intruder message",
+                    },
+                },
+                # 2. Authorized Pilot (allowed_user_id = 424242) -> MUST be answered!
+                {
+                    "update_id": 101,
+                    "message": {
+                        "from": {"id": 424242},
+                        "chat": {"id": 424242},
+                        "text": "Status check from smartphone",
+                    },
+                },
+            ]
+            return 200, json.dumps({"ok": True, "result": updates}).encode("utf-8")
+        if url.endswith("/sendMessage"):
+            sent_messages.append(payload)
+            return 200, json.dumps({"ok": True, "result": {"message_id": 1}}).encode("utf-8")
+        return 500, b"unexpected"
+
+    poller = TelegramPoller(
+        TelegramConfig(enabled=True, allowed_user_id=424242),
+        bot_credential="tg-secret-credential-777",
+        poll_timeout_sec=0,
+        transport=fake_tg_transport,
+    )
+    with KernelRuntime.open(home, llm=llm) as rt:
+        count = poller.poll_once(rt)
+        assert count == 1
+        assert len(llm.requests) == 1
+        assert len(sent_messages) == 1
+        assert sent_messages[0] == {
+            "chat_id": 424242,
+            "text": "ack: Status check from smartphone",
+        }
+        # Verify offset persisted past update_id 101 -> 102
+        assert rt.db.get_meta("telegram_update_offset") == "102"
+
+        # Verify HTTP error never leaks bot credential in exception text
+        def failing_transport(
+            _m: str,
+            url: str,
+            _h: Mapping[str, str],
+            _b: bytes,
+            _t: float,
+        ) -> tuple[int, bytes]:
+            return 401, f"Unauthorized for {url}".encode()
+
+        bad_poller = TelegramPoller(
+            TelegramConfig(enabled=True, allowed_user_id=424242),
+            bot_credential="tg-secret-credential-777",
+            transport=failing_transport,
+        )
+        with pytest.raises(TelegramError) as exc_info:
+            bad_poller.poll_once(rt)
+        assert "tg-secret-credential-777" not in str(exc_info.value)
+
+
+def test_telegram_message_chunking() -> None:
+    text = ("line-block\n" * 600).strip()
+    chunks = split_telegram_chunks(text, max_len=1000)
+    assert len(chunks) > 5
+    assert all(len(c) <= 1000 for c in chunks)

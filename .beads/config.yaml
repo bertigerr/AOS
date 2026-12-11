@@ -21,7 +21,7 @@
 #   title-length: 255
 
 # Default actor for audit trails (overridden by BEADS_ACTOR or --actor)
-# actor: ""
+actor: "bertigerr"
 
 # Optional JSONL sidecar for explicit agent/tool interaction audit records.
 # Issue history is always recorded in the database and is visible with
@@ -53,11 +53,11 @@
 # Optional JSONL auto-export for viewers, interchange, and issue-level migration.
 # Disabled by default; enable only when an integration needs fresh .beads/issues.jsonl.
 # Use relative paths under .beads/ for JSONL import/export filenames.
-# export:
-#   auto: false
-#   path: issues.jsonl
-#   interval: 60s
-#   git-add: false
+export:
+  auto: true
+  path: issues.jsonl
+  interval: 5s
+  git-add: false
 # import:
 #   path: issues.jsonl
 

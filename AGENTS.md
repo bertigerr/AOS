@@ -19,7 +19,13 @@ All design decisions, database tables, epoch KV-cache zones, worker harness cont
 5. **Zero Overengineering & Zero Slop:**
    - Build strictly along the 4-stage roadmap in `ARCHITECTURE.md` Section 12. Never swallow exceptions silently (`except Exception: pass`) or add speculative abstractions without a concrete requirement or failing test.
 
-## 3. Mandatory Pre-Commit Quality Gates
+## 3. Issue Tracking (`beads` / `bd`)
+This repository uses **bd (`beads` v1.4+)** for dependency-aware issue tracking (`.beads/`).
+- Run `bd prime` at session start for AI workflow context, and `bd ready` to inspect unblocked work.
+- Claim active work with `bd update <id> --claim`, add discovered subtasks with `bd create`, and close verified work with `bd close <id>` + `bd export -o .beads/issues.jsonl`.
+- Keep `--actor bertigerr` (configured in `.beads/config.yaml`) so `.beads/issues.jsonl` remains 100% Clean-Room.
+
+## 4. Mandatory Pre-Commit Quality Gates
 Every commit MUST pass all three checks with zero errors or warnings:
 ```bash
 .venv/bin/ruff check .

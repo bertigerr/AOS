@@ -20,7 +20,21 @@ FORBIDDEN_TOKEN_SHA256 = frozenset(
 )
 FORBIDDEN_FILENAMES = frozenset({"WORKLOG.md", ".env"})
 FORBIDDEN_DIRS = frozenset({"raw-docs", ".creds", "agent-home", ".agentos"})
-SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"})
+SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "embeddeddolt",
+        "dolt",
+        "proxieddb",
+        "backup",
+        "export-state",
+    }
+)
 
 WORD_RE = re.compile(r"[a-zA-Z0-9]+")
 TOKEN_SPLIT_RE = re.compile(r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*")

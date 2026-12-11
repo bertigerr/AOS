@@ -1,0 +1,27 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Packaging
+dist/
+build/
+*.egg-info/
+
+# Private runtime & credentials (Contours 2 & 3 must NEVER enter Contour 1)
+.env
+.env.*
+.creds/
+*.secret.*
+.agentos/
+agent-home/
+WORKLOG.md
+raw-docs/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sock

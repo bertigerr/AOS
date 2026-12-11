@@ -1,0 +1,28 @@
+# AGENTS.md — AOS Kernel Engineering Constitution
+
+## 1. Architectural Source of Truth
+All design decisions, database tables, epoch KV-cache zones, worker harness contracts, and security boundaries are defined in [ARCHITECTURE.md](ARCHITECTURE.md). Do not deviate from the 8 core invariants or invent cognitive orchestration inside the kernel.
+
+## 2. Non-Negotiable Kernel Guardrails (Enforced in CI / `tests/test_clean_room.py`)
+1. **Zero Runtime Dependencies (`dependencies = []`):**
+   - `src/agentos/` MUST use **Python 3.12+ standard library only** (`asyncio`, `sqlite3`, `tomllib`, `urllib`, `http.client`, `http.server`, `subprocess`, `socket`, `array`, `dataclasses`, `pathlib`).
+   - Third-party packages (`ruff`, `mypy`, `pytest`) are permitted strictly inside `[dependency-groups] dev`.
+2. **Hard Kernel Size Ceiling (`< 3 000 LoC`):**
+   - Total lines across `src/agentos/**/*.py` MUST stay strictly below `3 000` lines. Keep the kernel dumb, deterministic, and small; domain logic belongs in Userland (`toolbox/` or external `Workbenches`).
+3. **Clean-Room Vendor Neutrality & Three-Contour Separation:**
+   - Never commit employer/client names, internal corporate domains, secrets/tokens, hardcoded OS user home paths (`/home/<user>`, `/Users/<user>`), `WORKLOG.md`, `raw-docs/`, or `.creds/` into this repository.
+   - `toolbox/` skills may only rely on permissive licenses (`Apache-2.0`, `MIT`, `BSD`); `GPL`/`AGPL` dependencies are prohibited.
+4. **Systems & Security Invariants:**
+   - **KV-Cache First:** Zones A and B of an active `ROOT` epoch are immutable byte-for-byte until `session_rotate`.
+   - **SQLite WAL Discipline:** Parameterized SQL (`?`) only; release SQLite write transactions (`conn.commit()`) before any network HTTP call or child subprocess wait.
+   - **Subprocess Safety & Out-of-Process Secrets:** Always spawn worker CLIs and tools as explicit `argv` lists (`shell=False` for harness templates); never expose `.creds/` files or secret env vars inside worker sandboxes.
+5. **Zero Overengineering & Zero Slop:**
+   - Build strictly along the 4-stage roadmap in `ARCHITECTURE.md` Section 12. Never swallow exceptions silently (`except Exception: pass`) or add speculative abstractions without a concrete requirement or failing test.
+
+## 3. Mandatory Pre-Commit Quality Gates
+Every commit MUST pass all three checks with zero errors or warnings:
+```bash
+.venv/bin/ruff check .
+.venv/bin/mypy --strict src tests
+.venv/bin/pytest -v
+```

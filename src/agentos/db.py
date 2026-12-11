@@ -81,11 +81,7 @@ class KernelDB:
     """Deterministic SQLite WAL store. Commits every write transaction immediately before I/O."""
 
     def __init__(
-        self,
-        db_path: Path,
-        ui_log_jsonl_path: Path | None = None,
-        *,
-        scrub_fn: Callable[[str], str] | None = None,
+        self, db_path: Path, ui_log_jsonl_path: Path | None = None, *, scrub_fn: Callable[[str], str] | None = None
     ) -> None:
         self.db_path, self.ui_log_jsonl_path = db_path, ui_log_jsonl_path
         self.scrub_fn = scrub_fn
@@ -95,11 +91,7 @@ class KernelDB:
         if self.db_path.exists():
             os.chmod(self.db_path, 0o600)
         for pragma in (
-            "journal_mode=WAL",
-            "synchronous=NORMAL",
-            "foreign_keys=ON",
-            "busy_timeout=5000",
-            "secure_delete=ON",
+            "journal_mode=WAL", "synchronous=NORMAL", "foreign_keys=ON", "busy_timeout=5000", "secure_delete=ON"
         ):
             self.conn.execute(f"PRAGMA {pragma};")
         self.conn.executescript(SCHEMA_SQL)
@@ -217,8 +209,7 @@ class KernelDB:
     def complete_inbox(self, event_ids: Sequence[int]) -> None:
         if event_ids:
             self.conn.executemany(
-                "UPDATE inbox_queue SET status = 'DONE', payload = '' WHERE id = ?",
-                [(eid,) for eid in event_ids],
+                "UPDATE inbox_queue SET status = 'DONE', payload = '' WHERE id = ?", [(eid,) for eid in event_ids]
             )
             self.conn.commit()
 

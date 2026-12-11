@@ -67,17 +67,12 @@ class SecretScrubber:
 
     @classmethod
     def from_environment_and_mounts(
-        cls,
-        mounts: Mapping[str, Path],
-        *,
-        extra_secrets: Iterable[str] = (),
-        environ: Mapping[str, str] | None = None,
+        cls, mounts: Mapping[str, Path], *, extra_secrets: Iterable[str] = (), environ: Mapping[str, str] | None = None
     ) -> SecretScrubber:
         env_map = os.environ if environ is None else environ
         collected = [
-            val.strip()
-            for key, val in env_map.items()
-            if val.strip() and any(m in key.upper() for m in SENSITIVE_ENV_TOKENS)
+            val.strip() for key,
+            val in env_map.items() if val.strip() and any(m in key.upper() for m in SENSITIVE_ENV_TOKENS)
         ]
         collected.extend(extra_secrets)
         for wb_path in mounts.values():
@@ -150,11 +145,7 @@ def _verify_safe_read_target(base_dir: Path, rel_path: str, excluded_dirs: Itera
 
 
 def safe_list_dir(
-    base_dir: Path,
-    rel_path: str = ".",
-    *,
-    excluded_dirs: Iterable[Path] = (),
-    scrubber: SecretScrubber,
+    base_dir: Path, rel_path: str = ".", *, excluded_dirs: Iterable[Path] = (), scrubber: SecretScrubber
 ) -> str:
     excluded = tuple(p.resolve() for p in excluded_dirs)
     target = _verify_safe_read_target(base_dir, rel_path, excluded)
@@ -184,13 +175,8 @@ def safe_list_dir(
 
 
 def safe_read_file(
-    base_dir: Path,
-    rel_path: str,
-    *,
-    excluded_dirs: Iterable[Path] = (),
-    scrubber: SecretScrubber,
-    start_line: int = 1,
-    max_lines: int = 200,
+    base_dir: Path, rel_path: str, *, excluded_dirs: Iterable[Path] = (), scrubber: SecretScrubber,
+    start_line: int = 1, max_lines: int = 200
 ) -> str:
     if not rel_path.strip():
         raise ValueError("fs_read requires a non-empty file path")
@@ -241,13 +227,7 @@ def _check_command_excludes_secrets_dirs(cmd: str, forbidden_names: Iterable[str
 
 
 def _build_bwrap_argv(
-    cmd: str,
-    *,
-    bash_bin: str,
-    cwd: Path,
-    scratch_home: Path,
-    agentos_home: Path,
-    hidden_dirs: Iterable[Path],
+    cmd: str, *, bash_bin: str, cwd: Path, scratch_home: Path, agentos_home: Path, hidden_dirs: Iterable[Path]
 ) -> list[str]:
     bwrap_bin = shutil.which("bwrap")
     if bwrap_bin is None:
@@ -256,20 +236,8 @@ def _build_bwrap_argv(
     tmp_root = Path(tempfile.gettempdir()).resolve()
     sandbox_scratch = f"{tmp_root}/aos-scratch"
     argv = [
-        bwrap_bin,
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        str(tmp_root),
-        "--dir",
-        sandbox_scratch,
-        "--tmpfs",
-        str(home_resolved),
+        bwrap_bin, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", str(tmp_root), "--dir",
+        sandbox_scratch, "--tmpfs", str(home_resolved)
     ]
     seen = {tmp_root, home_resolved}
     for h_dir in hidden_dirs:
@@ -285,37 +253,17 @@ def _build_bwrap_argv(
     )
     argv.extend(
         [
-            "--setenv",
-            "HOME",
-            sandbox_scratch,
-            "--setenv",
-            "TMPDIR",
-            sandbox_scratch,
-            "--unshare-all",
-            "--die-with-parent",
-            "--chdir",
-            target_chdir,
-            "--",
-            bash_bin,
-            "-c",
-            cmd,
+            "--setenv", "HOME", sandbox_scratch, "--setenv", "TMPDIR", sandbox_scratch, "--unshare-all",
+            "--die-with-parent", "--chdir", target_chdir, "--", bash_bin, "-c", cmd
         ]
     )
     return argv
 
 
 def run_configured_bash(
-    cmd: str,
-    *,
-    mode: str,
-    cwd: Path,
-    scratch_home: Path,
-    agentos_home: Path,
-    scrubber: SecretScrubber,
-    hidden_secret_dirs: Iterable[Path] = (),
-    secrets_dir_name: str = ".creds",
-    extra_forbidden_dirs: Iterable[str] = (),
-    timeout_sec: int = 30,
+    cmd: str, *, mode: str, cwd: Path, scratch_home: Path, agentos_home: Path, scrubber: SecretScrubber,
+    hidden_secret_dirs: Iterable[Path] = (), secrets_dir_name: str = ".creds",
+    extra_forbidden_dirs: Iterable[str] = (), timeout_sec: int = 30
 ) -> BashResult:
     if mode == "disabled":
         raise SandboxViolationError(
@@ -336,26 +284,16 @@ def run_configured_bash(
 
     if mode == "bwrap":
         argv = _build_bwrap_argv(
-            cmd,
-            bash_bin=bash_bin,
-            cwd=cwd,
-            scratch_home=scratch_home,
-            agentos_home=agentos_home,
-            hidden_dirs=hidden_secret_dirs,
+            cmd, bash_bin=bash_bin, cwd=cwd, scratch_home=scratch_home, agentos_home=agentos_home,
+            hidden_dirs=hidden_secret_dirs
         )
     else:
         argv = [bash_bin, "-c", cmd]
 
     try:
         proc = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            env=build_sanitized_env(scratch_home),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=clamped,
-            check=False,
+            argv, cwd=str(cwd), env=build_sanitized_env(scratch_home), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=clamped, check=False
         )
     except subprocess.TimeoutExpired as exc:
         p_out = exc.stdout if isinstance(exc.stdout, str) else ""

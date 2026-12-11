@@ -1,8 +1,10 @@
-"""Configuration parser (kernel.toml), secret ref resolver, and Contour 2 node bootstrap."""
+"""Configuration parser (kernel.toml & workbench.toml), secret ref resolver, and node bootstrap."""
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import tempfile
 import tomllib
@@ -15,12 +17,11 @@ from agentos.db import KernelDB
 
 SUPPORTED_ROOT_PROVIDERS = frozenset({"anthropic", "openai_compat", "gemini"})
 SUPPORTED_BASH_MODES = frozenset({"disabled", "bwrap", "host_unsandboxed"})
+SUPPORTED_WB_SANDBOXES = frozenset({"local", "bwrap", "docker"})
+WB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 DEFAULT_TG_ENV_REF = "env://AGENTOS_TG_TOKEN"
 KNOWN_WORKER_BINARIES: tuple[tuple[str, str], ...] = (
-    ("pi", "pi"),
-    ("claude_code", "claude"),
-    ("codex", "codex"),
-    ("agy", "agy"),
+    ("pi", "pi"), ("claude_code", "claude"), ("codex", "codex"), ("agy", "agy")
 )
 DEFAULT_GLOBAL_STATE_MD = (
     "# Global Node State\n\n## Focus\n- Node initialized.\n\n## Active Background Tasks\n- None.\n"
@@ -85,6 +86,63 @@ class ProfileConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkbenchManifest:
+    id: str
+    name: str
+    root: Path
+    default_profile: str = "surgical_code"
+    toolbox_allow: tuple[str, ...] = ()
+    verifier_cmd: str = ""
+    sandbox: str = "local"
+    secrets_dir: str = ".creds"
+    egress_allowlist: tuple[str, ...] = ()
+
+    @classmethod
+    def load(cls, workbench_root: Path | str) -> WorkbenchManifest:
+        wb_dir = Path(workbench_root).expanduser().resolve()
+        if not wb_dir.is_dir():
+            raise FileNotFoundError(f"Workbench directory does not exist: {wb_dir}")
+        manifest_path = wb_dir / "workbench.toml"
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise FileNotFoundError(f"Missing workbench.toml in {wb_dir}")
+        raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        return cls.from_dict(wb_dir, raw)
+
+    @classmethod
+    def load_optional(cls, mount_id: str, workbench_root: Path) -> WorkbenchManifest:
+        wb_dir = workbench_root.resolve()
+        manifest_path = wb_dir / "workbench.toml"
+        if manifest_path.is_file() and not manifest_path.is_symlink():
+            return cls.from_dict(wb_dir, tomllib.loads(manifest_path.read_text(encoding="utf-8")), fallback_id=mount_id)
+        return cls(id=mount_id, name=mount_id, root=wb_dir)
+
+    @classmethod
+    def from_dict(cls, wb_dir: Path, raw: Mapping[str, Any], *, fallback_id: str = "") -> WorkbenchManifest:
+        wb_tb, tb_tb = _as_table(raw.get("workbench")), _as_table(raw.get("toolbox"))
+        ver_tb, sec_tb = _as_table(raw.get("verification")), _as_table(raw.get("security"))
+        wb_id = str(wb_tb.get("id", fallback_id)).strip()
+        if not WB_ID_RE.match(wb_id):
+            raise ValueError(f"Invalid workbench.id={wb_id!r}; expected alphanumeric slug")
+        sandbox = str(sec_tb.get("sandbox", "local")).strip()
+        if sandbox not in SUPPORTED_WB_SANDBOXES:
+            raise ValueError(f"Unsupported workbench security.sandbox={sandbox!r}")
+        secrets_rel = str(sec_tb.get("secrets_dir", ".creds")).strip().strip("/") or ".creds"
+        sec_path = (wb_dir / secrets_rel).resolve()
+        if (wb_dir / secrets_rel).is_symlink() or sec_path == wb_dir or not sec_path.is_relative_to(wb_dir):
+            raise ValueError(f"Invalid workbench security.secrets_dir={secrets_rel!r} (must stay inside workbench)")
+        allow_raw = tb_tb.get("allow", [])
+        allow = tuple(str(x).strip() for x in allow_raw if str(x).strip()) if isinstance(allow_raw, list) else ()
+        egress_raw = sec_tb.get("egress_allowlist", [])
+        egress = tuple(str(x).strip() for x in egress_raw if str(x).strip()) if isinstance(egress_raw, list) else ()
+        return cls(
+            id=wb_id, name=str(wb_tb.get("name", wb_id)).strip() or wb_id, root=wb_dir,
+            default_profile=str(wb_tb.get("default_profile", "surgical_code")).strip() or "surgical_code",
+            toolbox_allow=allow, verifier_cmd=str(ver_tb.get("verifier_cmd", "")).strip(), sandbox=sandbox,
+            secrets_dir=secrets_rel, egress_allowlist=egress
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class KernelConfig:
     home: Path
     node: NodeConfig
@@ -108,22 +166,22 @@ class KernelConfig:
     def from_dict(cls, home: Path, raw: Mapping[str, Any]) -> KernelConfig:
         node_tb = _as_table(raw.get("node"))
         tg_tb = _as_table(_as_table(raw.get("channels")).get("telegram"))
-        root_tb = _as_table(raw.get("root"))
-        sup_tb = _as_table(raw.get("supervisor"))
-        sec_tb = _as_table(raw.get("security"))
+        root_tb, sup_tb, sec_tb = (
+            _as_table(raw.get("root")), _as_table(raw.get("supervisor")), _as_table(raw.get("security"))
+        )
 
         bash_mode = str(sec_tb.get("bash_mode", "disabled"))
         if bash_mode not in SUPPORTED_BASH_MODES:
             raise ValueError(f"Unsupported security.bash_mode={bash_mode!r}; expected {sorted(SUPPORTED_BASH_MODES)}")
-
         provider = str(root_tb.get("provider", "anthropic"))
         if provider not in SUPPORTED_ROOT_PROVIDERS:
             raise ValueError(f"Unsupported root.provider={provider!r}; expected {sorted(SUPPORTED_ROOT_PROVIDERS)}")
         soft_pct, hard_pct = int(root_tb.get("rotate_soft_pct", 65)), int(root_tb.get("rotate_hard_oom_pct", 90))
         if not (1 <= soft_pct < hard_pct <= 100):
             raise ValueError(f"Invalid rotation thresholds: soft={soft_pct}, hard={hard_pct}")
-        ctx_window = int(root_tb.get("context_window_tokens", 200_000))
-        ui_tail = int(root_tb.get("ui_tail_messages", 8))
+        ctx_window, ui_tail = (
+            int(root_tb.get("context_window_tokens", 200_000)), int(root_tb.get("ui_tail_messages", 8))
+        )
         if ctx_window <= 0 or ui_tail < 0:
             raise ValueError("Invalid context_window_tokens or ui_tail_messages")
 
@@ -131,45 +189,36 @@ class KernelConfig:
         for h_name, h_val in _as_table(raw.get("harnesses")).items():
             h_tb = _as_table(h_val)
             cmd = tuple(str(x) for x in h_tb.get("cmd", []))
-            r_cmd = tuple(str(x) for x in h_tb.get("resume_cmd", cmd))
-            harnesses[str(h_name)] = HarnessConfig(str(h_name), bool(h_tb.get("enabled", True)), cmd, r_cmd)
+            harnesses[str(h_name)] = HarnessConfig(
+                str(h_name), bool(h_tb.get("enabled", True)), cmd, tuple(str(x) for x in h_tb.get("resume_cmd", cmd))
+            )
 
         profiles: dict[str, ProfileConfig] = {}
         for p_name, p_val in _as_table(raw.get("profiles")).items():
             p_tb = _as_table(p_val)
             profiles[str(p_name)] = ProfileConfig(
-                str(p_name),
-                str(p_tb.get("harness", "pi")),
-                float(p_tb.get("max_cost_usd", 1.0)),
-                int(p_tb.get("timeout_sec", 900)),
-                str(p_tb.get("base_url", "")),
-                str(p_tb.get("model", "")),
+                str(p_name), str(p_tb.get("harness", "pi")), float(p_tb.get("max_cost_usd", 1.0)),
+                int(p_tb.get("timeout_sec", 900)), str(p_tb.get("base_url", "")), str(p_tb.get("model", ""))
             )
 
         mounts = {str(k): Path(str(v)).expanduser().resolve() for k, v in _as_table(raw.get("mounts")).items()}
         return cls(
             home=home,
             node=NodeConfig(
-                str(node_tb.get("name", "Workstation Node")),
-                str(node_tb.get("listen", "127.0.0.1:7700")),
-                bool(node_tb.get("git_autocommit_identity", True)),
+                str(node_tb.get("name", "Workstation Node")), str(node_tb.get("listen", "127.0.0.1:7700")),
+                bool(node_tb.get("git_autocommit_identity", True))
             ),
             telegram=TelegramConfig(
-                bool(tg_tb.get("enabled", False)),
-                str(tg_tb.get("bot_token_ref", DEFAULT_TG_ENV_REF)),
-                int(tg_tb.get("allowed_user_id", 0)),
+                bool(tg_tb.get("enabled", False)), str(tg_tb.get("bot_token_ref", DEFAULT_TG_ENV_REF)),
+                int(tg_tb.get("allowed_user_id", 0))
             ),
             root=RootConfig(
-                provider=provider,
-                base_url=str(root_tb.get("base_url", "")).rstrip("/"),
+                provider=provider, base_url=str(root_tb.get("base_url", "")).rstrip("/"),
                 model=str(root_tb.get("model", "claude-sonnet-4-5")),
                 api_key_ref=str(root_tb.get("api_key_ref", "env://AGENTOS_ROOT_API_KEY")),
-                context_window_tokens=ctx_window,
-                max_output_tokens=int(root_tb.get("max_output_tokens", 4096)),
-                cache_ttl_minutes=int(root_tb.get("cache_ttl_minutes", 60)),
-                rotate_soft_pct=soft_pct,
-                rotate_hard_oom_pct=hard_pct,
-                ui_tail_messages=ui_tail,
+                context_window_tokens=ctx_window, max_output_tokens=int(root_tb.get("max_output_tokens", 4096)),
+                cache_ttl_minutes=int(root_tb.get("cache_ttl_minutes", 60)), rotate_soft_pct=soft_pct,
+                rotate_hard_oom_pct=hard_pct, ui_tail_messages=ui_tail
             ),
             supervisor=SupervisorConfig(
                 int(sup_tb.get("max_concurrent_workers", 5)), int(sup_tb.get("max_spawn_depth", 1))
@@ -245,7 +294,13 @@ def _read_template(filename: str, fallback: str) -> str:
 def render_index_md(mounts: Mapping[str, Path], toolbox_dir: Path | None = None) -> str:
     lines = ["# AgentOS Node Index", "", "## Mounted Workbenches"]
     if mounts:
-        lines.extend(f"- `{k}` -> `{v}`" for k, v in sorted(mounts.items()))
+        for wb_id, wb_path in sorted(mounts.items()):
+            try:
+                mf = WorkbenchManifest.load_optional(wb_id, wb_path)
+                allow = ",".join(mf.toolbox_allow) or "none"
+                lines.append(f"- `{wb_id}` ({mf.name}) -> `{wb_path}` [profile={mf.default_profile}, toolbox={allow}]")
+            except (OSError, ValueError, tomllib.TOMLDecodeError):
+                lines.append(f"- `{wb_id}` -> `{wb_path}`")
     else:
         lines.append("- None mounted yet (`agentos workbench mount <path>`).")
     lines.extend(["", "## Shared Toolbox"])
@@ -255,23 +310,68 @@ def render_index_md(mounts: Mapping[str, Path], toolbox_dir: Path | None = None)
     return "\n".join(lines) + "\n"
 
 
+def _upsert_mount_in_toml(raw_toml: str, wb_id: str, wb_root: Path) -> str:
+    entry_line = f"{json.dumps(wb_id)} = {json.dumps(str(wb_root))}"
+    key_pat = re.compile(rf'^\s*(?:{re.escape(wb_id)}|"{re.escape(wb_id)}")\s*=')
+    hdr_pat = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    lines = raw_toml.splitlines()
+    mounts_idx: int | None = None
+    end_idx = len(lines)
+    for idx, line in enumerate(lines):
+        m = hdr_pat.match(line)
+        if not m:
+            continue
+        if m.group(1).strip() == "mounts":
+            mounts_idx = idx
+        elif mounts_idx is not None and end_idx == len(lines):
+            end_idx = idx
+            break
+
+    if mounts_idx is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend(["[mounts]", entry_line])
+    else:
+        replaced = False
+        for idx in range(mounts_idx + 1, end_idx):
+            if key_pat.match(lines[idx]):
+                lines[idx] = entry_line
+                replaced = True
+                break
+        if not replaced:
+            insert_at = end_idx
+            while insert_at > mounts_idx + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            lines.insert(insert_at, entry_line)
+    return "\n".join(lines) + "\n"
+
+
+def mount_workbench(home: Path | str | None, workbench_path: Path | str) -> WorkbenchManifest:
+    cfg = KernelConfig.load(home)
+    manifest = WorkbenchManifest.load(workbench_path)
+    if manifest.root == cfg.home or manifest.root.is_relative_to(cfg.home) or cfg.home.is_relative_to(manifest.root):
+        raise ValueError(f"Workbench {manifest.root} must not overlap AGENTOS_HOME {cfg.home}")
+    cfg_path = cfg.home / "kernel.toml"
+    updated_toml = _upsert_mount_in_toml(cfg_path.read_text(encoding="utf-8"), manifest.id, manifest.root)
+    parsed = tomllib.loads(updated_toml)
+    if Path(str(_as_table(parsed.get("mounts")).get(manifest.id, ""))).resolve() != manifest.root:
+        raise RuntimeError("TOML mount update verification failed")
+    atomic_write_text(cfg_path, updated_toml, mode=0o600)
+    reloaded = KernelConfig.load(cfg.home)
+    atomic_write_text(cfg.home / "index.md", render_index_md(reloaded.mounts), mode=0o600)
+    return manifest
+
+
 def init_agentos_home(home: Path | str | None = None) -> InitReport:
     root = resolve_agentos_home(home)
-    for rel in (
-        "",
-        "identity",
-        "global",
-        "runtime",
-        "runtime/sockets",
-        "runtime/staging/skills",
-        "runtime/tasks",
-        "logs",
-        "logs/epochs",
-    ):
+    subdirs = (
+        "", "identity", "global", "runtime", "runtime/sockets", "runtime/staging/skills", "runtime/tasks", "logs",
+        "logs/epochs"
+    )
+    for rel in subdirs:
         d = root / rel if rel else root
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(d, 0o700)
-
     seeds = (
         (root / "kernel.toml", _read_template("kernel.example.toml", '[root]\nprovider = "anthropic"\n')),
         (root / "identity" / "SOUL.md", _read_template("SOUL.example.md", "# SOUL\nDirect systems peer.\n")),
@@ -283,18 +383,15 @@ def init_agentos_home(home: Path | str | None = None) -> InitReport:
         if not path.exists():
             atomic_write_text(path, content, mode=0o600)
             created.append(path)
-
     cfg = KernelConfig.load(root)
     index_path = root / "index.md"
     if not index_path.exists():
         atomic_write_text(index_path, render_index_md(cfg.mounts), mode=0o600)
         created.append(index_path)
-
     db_path = root / "runtime" / "kernel.sqlite"
     db_existed = db_path.exists()
     with KernelDB(db_path, ui_log_jsonl_path=root / "logs" / "ui_log.jsonl"):
         pass
     if not db_existed:
         created.append(db_path)
-    detected = {name: shutil.which(binary) for name, binary in KNOWN_WORKER_BINARIES}
-    return InitReport(root, db_path, tuple(created), detected)
+    return InitReport(root, db_path, tuple(created), {n: shutil.which(b) for n, b in KNOWN_WORKER_BINARIES})

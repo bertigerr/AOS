@@ -54,12 +54,8 @@ class EpochMMU:
     """Manages immutable Zones A/B, append-only Zone C, telemetry footers, and epoch rotations."""
 
     def __init__(
-        self,
-        config: KernelConfig,
-        db: KernelDB,
-        *,
-        idle_tail_token_threshold: int = DEFAULT_IDLE_TAIL_TOKENS,
-        now_fn: Any = time.time,
+        self, config: KernelConfig, db: KernelDB, *, idle_tail_token_threshold: int = DEFAULT_IDLE_TAIL_TOKENS,
+        now_fn: Any = time.time
     ) -> None:
         self.config, self.db = config, db
         self.idle_tail_token_threshold = idle_tail_token_threshold
@@ -130,10 +126,8 @@ class EpochMMU:
         )
         return "\n\n".join(
             (
-                KERNEL_SYSTEM_CONSTITUTION.strip(),
-                f"<soul>\n{soul}\n</soul>",
-                f"<pilot>\n{pilot}\n</pilot>",
-                f"<node_index>\n{idx}\n</node_index>",
+                KERNEL_SYSTEM_CONSTITUTION.strip(), f"<soul>\n{soul}\n</soul>", f"<pilot>\n{pilot}\n</pilot>",
+                f"<node_index>\n{idx}\n</node_index>"
             )
         )
 
@@ -164,10 +158,8 @@ class EpochMMU:
     def format_telemetry_footer(self) -> str:
         running = ",".join(self.db.running_process_summaries()) or "none"
         parts = [
-            f"epoch={self.epoch_id}",
-            f"ctx={self.last_ctx_pct:.0f}%",
-            f"kv_hit={self.last_kv_hit_pct:.0f}%",
-            f"running={running}",
+            f"epoch={self.epoch_id}", f"ctx={self.last_ctx_pct:.0f}%", f"kv_hit={self.last_kv_hit_pct:.0f}%",
+            f"running={running}"
         ]
         if self.hard_oom_active:
             parts.append("notice=HARD_OOM_ROTATE_NOW")
@@ -186,11 +178,8 @@ class EpochMMU:
         state_p = self.config.home / "global" / "state.md"
         existing = state_p.read_text(encoding="utf-8") if state_p.is_file() else ""
         return self.rotate_epoch(
-            existing,
-            note=f"Idle {int(idle_sec)}s > TTL {int(ttl_sec)}s with >30k tail",
-            reason="idle_cache_ttl_expired",
-            allow_emergency_clamp=True,
-            now_ts=current_ts,
+            existing, note=f"Idle {int(idle_sec)}s > TTL {int(ttl_sec)}s with >30k tail",
+            reason="idle_cache_ttl_expired", allow_emergency_clamp=True, now_ts=current_ts
         )
 
     def append_user_turn(self, content: str, *, now_ts: float | None = None) -> RotationRecord | None:
@@ -242,13 +231,8 @@ class EpochMMU:
         return normalized
 
     def rotate_epoch(
-        self,
-        new_global_state_md: str,
-        *,
-        note: str = "",
-        reason: str = "session_rotate",
-        allow_emergency_clamp: bool = False,
-        now_ts: float | None = None,
+        self, new_global_state_md: str, *, note: str = "", reason: str = "session_rotate",
+        allow_emergency_clamp: bool = False, now_ts: float | None = None
     ) -> RotationRecord:
         normalized = self.normalize_global_state(new_global_state_md, allow_emergency_clamp=allow_emergency_clamp)
         if normalized:
@@ -263,16 +247,11 @@ class EpochMMU:
         epochs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         archive_path = epochs_dir / f"epoch_{epoch_id:04d}.jsonl"
         header = {
-            "type": "epoch_meta",
-            "epoch_id": epoch_id,
-            "closed_at": utc_now_iso(),
-            "reason": reason,
-            "note": note,
-            "last_ctx_pct": self.last_ctx_pct,
-            "last_kv_hit_pct": self.last_kv_hit_pct,
+            "type": "epoch_meta", "epoch_id": epoch_id, "closed_at": utc_now_iso(), "reason": reason,
+            "note": note, "last_ctx_pct": self.last_ctx_pct, "last_kv_hit_pct": self.last_kv_hit_pct,
             "zone_a_sha256": hashlib.sha256(self.zone_a.encode("utf-8")).hexdigest(),
             "zone_b_sha256": hashlib.sha256(self.zone_b.encode("utf-8")).hexdigest(),
-            "zone_b_snapshot": self.zone_b,
+            "zone_b_snapshot": self.zone_b
         }
         rows = [json.dumps(header, ensure_ascii=False)]
         rows.extend(
@@ -284,16 +263,11 @@ class EpochMMU:
 
     def _persist_active_epoch(self) -> None:
         payload = {
-            "epoch_id": self.epoch_id,
-            "zone_a": self.zone_a,
-            "zone_b": self.zone_b,
-            "zone_c": [asdict(m) for m in self._zone_c],
-            "started_at_ts": self.started_at_ts,
-            "last_activity_ts": self.last_activity_ts,
-            "last_ctx_pct": self.last_ctx_pct,
-            "last_kv_hit_pct": self.last_kv_hit_pct,
-            "measured_tail_tokens": self.measured_tail_tokens,
-            "hot_rotate_requested": self.hot_rotate_requested,
+            "epoch_id": self.epoch_id, "zone_a": self.zone_a, "zone_b": self.zone_b,
+            "zone_c": [asdict(m) for m in self._zone_c], "started_at_ts": self.started_at_ts,
+            "last_activity_ts": self.last_activity_ts, "last_ctx_pct": self.last_ctx_pct,
+            "last_kv_hit_pct": self.last_kv_hit_pct, "measured_tail_tokens": self.measured_tail_tokens,
+            "hot_rotate_requested": self.hot_rotate_requested
         }
         atomic_write_text(self._active_snapshot_path, json.dumps(payload, ensure_ascii=False), mode=0o600)
 
@@ -327,20 +301,16 @@ def _deserialize_msg(raw: Any) -> ChatMessage:
     role: Any = r_str if r_str in {"user", "assistant", "tool"} else "user"
     tcs = tuple(
         ToolCall(
-            str(x.get("call_id", "")),
-            str(x.get("name", "")),
+            str(x.get("call_id", "")), str(x.get("name", "")),
             dict(x["arguments"]) if isinstance(x.get("arguments"), dict) else {},
-            str(x.get("thought_signature", "")),
+            str(x.get("thought_signature", ""))
         )
         for x in (raw.get("tool_calls") or [])
         if isinstance(x, dict)
     )
     trs = tuple(
         ToolResult(
-            str(x.get("call_id", "")),
-            str(x.get("name", "")),
-            str(x.get("output", "")),
-            bool(x.get("is_error", False)),
+            str(x.get("call_id", "")), str(x.get("name", "")), str(x.get("output", "")), bool(x.get("is_error", False))
         )
         for x in (raw.get("tool_results") or [])
         if isinstance(x, dict)

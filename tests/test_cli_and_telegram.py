@@ -202,9 +202,7 @@ def test_telegram_transient_send_failure_preserves_offset_and_delivers_on_retry(
     delivered_chunks: list[str] = []
     send_attempt = [0]
 
-    def flaky_tg_transport(
-        _m: str, url: str, _h: Mapping[str, str], body: bytes, _t: float
-    ) -> tuple[int, bytes]:
+    def flaky_tg_transport(_m: str, url: str, _h: Mapping[str, str], body: bytes, _t: float) -> tuple[int, bytes]:
         payload = json.loads(body.decode("utf-8"))
         if url.endswith("/getUpdates"):
             if int(payload.get("offset", 0)) <= 200:

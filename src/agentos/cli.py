@@ -8,7 +8,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import TextIO
 
-from agentos.config import init_agentos_home
+from agentos.config import KernelConfig, WorkbenchManifest, init_agentos_home, mount_workbench
 from agentos.daemon import KernelRuntime, RuntimeBusyError
 from agentos.llm import LLMClient, LLMError
 from agentos.telegram import TelegramPoller
@@ -24,6 +24,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("prompt", nargs="*", help="Optional single-turn prompt (combines with piped stdin)")
     p_chat.add_argument("--home", default=None)
     sub.add_parser("telegram", help="Run stdlib Telegram Long-Polling bridge").add_argument("--home", default=None)
+    p_wb = sub.add_parser("workbench", help="Manage external workbench cartridges")
+    wb_sub = p_wb.add_subparsers(dest="wb_command", required=True)
+    p_wb_mount = wb_sub.add_parser("mount", help="Mount an external workbench by its workbench.toml")
+    p_wb_mount.add_argument("path", help="Path to external workbench directory")
+    p_wb_mount.add_argument("--home", default=None)
+    p_wb_list = wb_sub.add_parser("list", help="List mounted workbenches")
+    p_wb_list.add_argument("--home", default=None)
     return parser
 
 
@@ -42,14 +49,8 @@ def _cmd_init(home: str | None, *, stdout: TextIO) -> int:
 
 
 def run_chat_cli(
-    *,
-    home: str | None,
-    prompt_parts: Sequence[str],
-    stdin: TextIO,
-    stdout: TextIO,
-    stderr: TextIO,
-    llm: LLMClient | None = None,
-    input_fn: Callable[[str], str] | None = None,
+    *, home: str | None, prompt_parts: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO,
+    llm: LLMClient | None = None, input_fn: Callable[[str], str] | None = None
 ) -> int:
     prompt_arg = " ".join(p for p in prompt_parts if p).strip()
     is_interactive = stdin.isatty() or input_fn is not None
@@ -101,10 +102,8 @@ def run_chat_cli(
             if line == "/rotate" or line.startswith("/rotate "):
                 note = rt.scrubber.scrub(line.removeprefix("/rotate").strip() or "manual CLI hot-rotate")
                 rt.db.enqueue_inbox(
-                    priority=0,
-                    source="cli",
-                    event_type="hot_rotate",
-                    payload=json.dumps({"note": note}, ensure_ascii=False),
+                    priority=0, source="cli", event_type="hot_rotate",
+                    payload=json.dumps({"note": note}, ensure_ascii=False)
                 )
                 for notice in rt.process_p0_interrupts():
                     stdout.write(f"{notice}\n")
@@ -143,6 +142,27 @@ def _cmd_telegram(home: str | None, *, stdout: TextIO, stderr: TextIO) -> int:
         return 0
 
 
+def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) -> int:
+    try:
+        if args.wb_command == "mount":
+            mf = mount_workbench(args.home, args.path)
+            stdout.write(f"Mounted workbench '{mf.id}' ({mf.name}) -> {mf.root}\n")
+            return 0
+        if args.wb_command == "list":
+            cfg = KernelConfig.load(args.home)
+            if not cfg.mounts:
+                stdout.write("No workbenches mounted.\n")
+                return 0
+            for wb_id, wb_path in sorted(cfg.mounts.items()):
+                mf = WorkbenchManifest.load_optional(wb_id, wb_path)
+                stdout.write(f"{wb_id}\t{mf.default_profile}\t{wb_path}\n")
+            return 0
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        stderr.write(f"Error: {exc}\n")
+        return 1
+    return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -154,4 +174,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.command == "telegram":
         return _cmd_telegram(args.home, stdout=sys.stdout, stderr=sys.stderr)
+    if args.command == "workbench":
+        return _cmd_workbench(args, stdout=sys.stdout, stderr=sys.stderr)
     parser.error(f"Unknown command: {args.command}")

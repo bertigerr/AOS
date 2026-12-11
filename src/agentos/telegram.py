@@ -66,13 +66,9 @@ class TelegramPoller:
     """Long-polling Telegram bridge (`getUpdates` / `sendMessage`) over stdlib HTTPS."""
 
     def __init__(
-        self,
-        config: TelegramConfig,
-        *,
-        bot_credential: str | None = None,
-        api_base: str = "https://api.telegram.org",
-        poll_timeout_sec: int = 25,
-        transport: TransportFn = stdlib_http_transport,
+        self, config: TelegramConfig, *, bot_credential: str | None = None,
+        api_base: str = "https://api.telegram.org", poll_timeout_sec: int = 25,
+        transport: TransportFn = stdlib_http_transport
     ) -> None:
         if config.allowed_user_id <= 0:
             raise ValueError("channels.telegram.allowed_user_id must be > 0 (fail-closed authorization)")
@@ -83,9 +79,7 @@ class TelegramPoller:
         self._transport = transport
 
     def _call_api(self, method: str, payload: Mapping[str, Any], *, http_timeout: float) -> Any:
-        cred = (
-            self._explicit_cred if self._explicit_cred is not None else resolve_secret_ref(self.config.bot_token_ref)
-        )
+        cred = self._explicit_cred if self._explicit_cred is not None else resolve_secret_ref(self.config.bot_token_ref)
         url = f"{self._api_base}/bot{cred}/{method}"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
@@ -110,14 +104,8 @@ class TelegramPoller:
             self._call_api("sendMessage", {"chat_id": chat_id, "text": chunk}, http_timeout=30.0)
 
     def _deliver_and_commit_offset(
-        self,
-        runtime: KernelRuntime,
-        *,
-        upd_id: int,
-        chat_id: int,
-        chunks: list[str],
-        sent_chunks: int = 0,
-        persist_outbox: bool = True,
+        self, runtime: KernelRuntime, *, upd_id: int, chat_id: int, chunks: list[str], sent_chunks: int = 0,
+        persist_outbox: bool = True
     ) -> None:
         if persist_outbox:
             state = {"update_id": upd_id, "chat_id": chat_id, "chunks": chunks, "sent_chunks": sent_chunks}
@@ -136,21 +124,17 @@ class TelegramPoller:
         pending = _load_pending_reply(runtime)
         if pending is not None:
             self._deliver_and_commit_offset(
-                runtime,
-                upd_id=int(pending["update_id"]),
-                chat_id=int(pending["chat_id"]),
-                chunks=[str(c) for c in pending["chunks"]],
-                sent_chunks=int(pending.get("sent_chunks", 0) or 0),
-                persist_outbox=True,
+                runtime, upd_id=int(pending["update_id"]), chat_id=int(pending["chat_id"]),
+                chunks=[str(c) for c in pending["chunks"]], sent_chunks=int(pending.get("sent_chunks", 0) or 0),
+                persist_outbox=True
             )
             handled += 1
 
         raw_offset = runtime.db.get_meta(OFFSET_META_KEY, "0")
         offset = int(raw_offset) if raw_offset is not None else 0
         updates = self._call_api(
-            "getUpdates",
-            {"offset": offset, "timeout": self.poll_timeout_sec, "allowed_updates": ["message"]},
-            http_timeout=float(self.poll_timeout_sec + 10),
+            "getUpdates", {"offset": offset, "timeout": self.poll_timeout_sec, "allowed_updates": ["message"]},
+            http_timeout=float(self.poll_timeout_sec + 10)
         )
         if not isinstance(updates, list):
             return handled
@@ -183,12 +167,8 @@ class TelegramPoller:
                 persist_outbox = False
 
             self._deliver_and_commit_offset(
-                runtime,
-                upd_id=upd_id,
-                chat_id=self.config.allowed_user_id,
-                chunks=chunks,
-                sent_chunks=0,
-                persist_outbox=persist_outbox,
+                runtime, upd_id=upd_id, chat_id=self.config.allowed_user_id, chunks=chunks, sent_chunks=0,
+                persist_outbox=persist_outbox
             )
             handled += 1
         return handled

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import json
@@ -25,69 +26,40 @@ from agentos.sandbox import (
     safe_read_file,
 )
 
-FS_LIST_TOOL = ToolSpec(
-    name="fs_list",
-    description="Read-only directory listing inside a mounted workbench (or scratch workspace). Hides .creds/.",
-    input_schema={
-        "type": "object",
-        "properties": {"workbench": {"type": "string"}, "path": {"type": "string"}},
-    },
+
+def make_tool_spec(name: str, description: str, props: dict[str, str], required: tuple[str, ...] = ()) -> ToolSpec:
+    schema: dict[str, Any] = {"type": "object", "properties": {k: {"type": v} for k, v in props.items()}}
+    if required:
+        schema["required"] = list(required)
+    return ToolSpec(name=name, description=description, input_schema=schema)
+
+
+FS_LIST_TOOL = make_tool_spec(
+    "fs_list", "Read-only directory listing inside a mounted workbench (or scratch workspace). Hides .creds/.",
+    {"workbench": "string", "path": "string"}
 )
-FS_READ_TOOL = ToolSpec(
-    name="fs_read",
-    description="Read-only UTF-8 file reader bounded to a mounted workbench (or scratch workspace). Blocks .creds/.",
-    input_schema={
-        "type": "object",
-        "properties": {
-            "path": {"type": "string"},
-            "workbench": {"type": "string"},
-            "start_line": {"type": "integer"},
-            "max_lines": {"type": "integer"},
-        },
-        "required": ["path"],
-    },
+FS_READ_TOOL = make_tool_spec(
+    "fs_read",
+    "Read-only UTF-8 file reader bounded to a mounted workbench (or scratch workspace). Blocks .creds/.",
+    {"path": "string", "workbench": "string", "start_line": "integer", "max_lines": "integer"}, ("path",)
 )
-BWRAP_BASH_TOOL = ToolSpec(
-    name="bash",
-    description=(
-        "Execute a diagnostic command inside OS-enforced Linux bubblewrap "
-        "(read-only filesystem, empty tmpfs over .creds/ and AGENTOS_HOME, isolated network)."
-    ),
-    input_schema={
-        "type": "object",
-        "properties": {"cmd": {"type": "string"}, "workbench": {"type": "string"}, "timeout": {"type": "integer"}},
-        "required": ["cmd"],
-    },
+BWRAP_BASH_TOOL = make_tool_spec(
+    "bash",
+    "Execute a diagnostic command inside OS-enforced Linux bubblewrap (read-only FS, empty tmpfs over .creds/ & home).",
+    {"cmd": "string", "workbench": "string", "timeout": "integer"},
+    ("cmd",),
 )
-HOST_UNSANDBOXED_BASH_TOOL = ToolSpec(
-    name="bash",
-    description=(
-        "Execute a command in UNSANDBOXED host bash running with full operator filesystem permissions "
-        "(no OS isolation). Never mutate files unless explicitly requested by the Pilot."
-    ),
-    input_schema={
-        "type": "object",
-        "properties": {"cmd": {"type": "string"}, "workbench": {"type": "string"}, "timeout": {"type": "integer"}},
-        "required": ["cmd"],
-    },
+HOST_UNSANDBOXED_BASH_TOOL = make_tool_spec(
+    "bash", "Execute a command in UNSANDBOXED host bash with full operator permissions (no OS isolation).",
+    {"cmd": "string", "workbench": "string", "timeout": "integer"}, ("cmd",)
 )
-STATE_UPDATE_TOOL = ToolSpec(
-    name="state_update",
-    description="Atomically update local <workbench>/state.md without mutating the current ROOT prefix.",
-    input_schema={
-        "type": "object",
-        "properties": {"workbench": {"type": "string"}, "new_state_md": {"type": "string"}},
-        "required": ["workbench", "new_state_md"],
-    },
+STATE_UPDATE_TOOL = make_tool_spec(
+    "state_update", "Atomically update local <workbench>/state.md without mutating the current ROOT prefix.",
+    {"workbench": "string", "new_state_md": "string"}, ("workbench", "new_state_md")
 )
-SESSION_ROTATE_TOOL = ToolSpec(
-    name="session_rotate",
-    description="Atomically write global/state.md (< 120 lines), archive current epoch, and reboot prefix.",
-    input_schema={
-        "type": "object",
-        "properties": {"new_global_state_md": {"type": "string"}, "note": {"type": "string"}},
-        "required": ["new_global_state_md"],
-    },
+SESSION_ROTATE_TOOL = make_tool_spec(
+    "session_rotate", "Atomically write global/state.md (< 120 lines), archive current epoch, and reboot prefix.",
+    {"new_global_state_md": "string", "note": "string"}, ("new_global_state_md",)
 )
 
 
@@ -104,21 +76,16 @@ class HomeRuntimeLock:
 
     @classmethod
     def acquire(cls, home: Path, *, owner: str = "kernel") -> HomeRuntimeLock:
-        runtime_dir = home / "runtime"
-        runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_path = runtime_dir / "kernel.lock"
+        (home / "runtime").mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_path = home / "runtime" / "kernel.lock"
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             os.chmod(lock_path, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             holder = "unknown owner"
-            try:
-                raw = os.pread(fd, 512, 0).decode("utf-8", errors="replace").strip()
-                if raw:
-                    holder = raw
-            except OSError:
-                pass
+            with contextlib.suppress(OSError):
+                holder = os.pread(fd, 512, 0).decode("utf-8", errors="replace").strip() or holder
             os.close(fd)
             if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
                 raise RuntimeBusyError(
@@ -126,7 +93,6 @@ class HomeRuntimeLock:
                     "Close the other CLI/Telegram process before opening a new runtime."
                 ) from None
             raise
-
         meta = json.dumps({"pid": os.getpid(), "owner": owner, "acquired_at": utc_now_iso()}, ensure_ascii=False)
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
@@ -135,16 +101,14 @@ class HomeRuntimeLock:
         return cls(fd, lock_path)
 
     def release(self) -> None:
-        if self._fd is None:
-            return
-        fd = self._fd
-        self._fd = None
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        finally:
-            os.close(fd)
+        if self._fd is not None:
+            fd, self._fd = self._fd, None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,32 +125,20 @@ class KernelRuntime:
     """Deterministic single-threaded ROOT supervisor loop (single-owner locked, P0 + P1..P3)."""
 
     def __init__(
-        self,
-        config: KernelConfig,
-        db: KernelDB,
-        llm: LLMClient,
-        *,
-        mmu: EpochMMU | None = None,
-        scrubber: SecretScrubber | None = None,
-        max_tool_steps: int = 12,
-        before_io_hook: Callable[[], None] | None = None,
-        owner: str = "kernel",
-        _lock: HomeRuntimeLock | None = None,
-        _owns_db: bool = True,
+        self, config: KernelConfig, db: KernelDB, llm: LLMClient, *, mmu: EpochMMU | None = None,
+        scrubber: SecretScrubber | None = None, max_tool_steps: int = 12,
+        before_io_hook: Callable[[], None] | None = None, owner: str = "kernel",
+        _lock: HomeRuntimeLock | None = None, _owns_db: bool = True
     ) -> None:
         self._lock = _lock if _lock is not None else HomeRuntimeLock.acquire(config.home, owner=owner)
-        self._owns_db = _owns_db
-        self._closed = False
+        self._owns_db, self._closed = _owns_db, False
         try:
             self.config, self.db, self.llm = config, db, llm
             if scrubber is not None:
                 self.scrubber = scrubber
             else:
-                extra = [
-                    v
-                    for ref in (config.root.api_key_ref, config.telegram.bot_token_ref)
-                    if (v := resolve_secret_ref(ref, required=False))
-                ]
+                refs = (config.root.api_key_ref, config.telegram.bot_token_ref)
+                extra = [v for r in refs if (v := resolve_secret_ref(r, required=False))]
                 self.scrubber = SecretScrubber.from_environment_and_mounts(config.mounts, extra_secrets=extra)
             self.db.scrub_fn = self.scrubber.scrub
             self.mmu = mmu if mmu is not None else EpochMMU(config, db)
@@ -197,22 +149,16 @@ class KernelRuntime:
             raise
 
     @classmethod
-    def open(
-        cls,
-        home: Path | str | None = None,
-        *,
-        llm: LLMClient | None = None,
-        owner: str = "cli",
-    ) -> KernelRuntime:
+    def open(cls, home: Path | str | None = None, *, llm: LLMClient | None = None, owner: str = "cli") -> KernelRuntime:
         cfg = KernelConfig.load(home)
-        # Acquire single-owner lock BEFORE opening KernelDB so contenders never reset PROCESSING rows
         lock = HomeRuntimeLock.acquire(cfg.home, owner=owner)
         try:
             db = KernelDB(cfg.home / "runtime" / "kernel.sqlite", ui_log_jsonl_path=cfg.home / "logs" / "ui_log.jsonl")
         except Exception:
             lock.release()
             raise
-        return cls(cfg, db, llm if llm is not None else HttpLLMClient(cfg.root), owner=owner, _lock=lock, _owns_db=True)
+        client = llm if llm is not None else HttpLLMClient(cfg.root)
+        return cls(cfg, db, client, owner=owner, _lock=lock, _owns_db=True)
 
     def __enter__(self) -> KernelRuntime:
         return self
@@ -221,23 +167,22 @@ class KernelRuntime:
         self.close()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            if self._owns_db:
-                self.db.close()
-        finally:
-            self._lock.release()
+        if not self._closed:
+            self._closed = True
+            try:
+                if self._owns_db:
+                    self.db.close()
+            finally:
+                self._lock.release()
 
     def active_tools(self) -> tuple[ToolSpec, ...]:
-        base: list[ToolSpec] = [FS_LIST_TOOL, FS_READ_TOOL]
+        tools: list[ToolSpec] = [FS_LIST_TOOL, FS_READ_TOOL]
         if self.config.security.bash_mode == "bwrap":
-            base.append(BWRAP_BASH_TOOL)
+            tools.append(BWRAP_BASH_TOOL)
         elif self.config.security.bash_mode == "host_unsandboxed":
-            base.append(HOST_UNSANDBOXED_BASH_TOOL)
-        base.extend((STATE_UPDATE_TOOL, SESSION_ROTATE_TOOL))
-        return tuple(base)
+            tools.append(HOST_UNSANDBOXED_BASH_TOOL)
+        tools.extend((STATE_UPDATE_TOOL, SESSION_ROTATE_TOOL))
+        return tuple(tools)
 
     def _release_wal_before_io(self) -> None:
         if self.db.conn.in_transaction:
@@ -246,9 +191,8 @@ class KernelRuntime:
             self._before_io_hook()
 
     def process_p0_interrupts(self) -> list[str]:
-        p0_events = self.db.claim_pending_inbox(min_priority=0, max_priority=0, limit=32)
         notices: list[str] = []
-        for ev in p0_events:
+        for ev in self.db.claim_pending_inbox(min_priority=0, max_priority=0, limit=32):
             payload = _parse_json_dict(ev.payload)
             if ev.event_type == "kill":
                 pid = str(payload.get("pid", "")).strip()
@@ -262,10 +206,10 @@ class KernelRuntime:
             elif ev.event_type == "hot_rotate":
                 state_p = self.config.home / "global" / "state.md"
                 cur_state = state_p.read_text(encoding="utf-8") if state_p.is_file() else ""
-                clean_state = self.scrubber.scrub(str(payload.get("new_global_state_md") or cur_state))
-                clean_note = self.scrubber.scrub(str(payload.get("note", "P0 hot-rotate")))
                 rec = self.mmu.rotate_epoch(
-                    clean_state, note=clean_note, reason="p0_hot_rotate", allow_emergency_clamp=True
+                    self.scrubber.scrub(str(payload.get("new_global_state_md") or cur_state)),
+                    note=self.scrubber.scrub(str(payload.get("note", "P0 hot-rotate"))), reason="p0_hot_rotate",
+                    allow_emergency_clamp=True
                 )
                 notice = f"[P0 interrupt] Hot-rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}"
             else:
@@ -276,19 +220,15 @@ class KernelRuntime:
         return notices
 
     def enqueue_user_message(self, text: str, *, channel: str = "cli") -> int:
-        scrubbed_text = self.scrubber.scrub(text)
-        return self.db.enqueue_inbox(
-            priority=1,
-            source="user",
-            event_type="message",
-            payload=json.dumps({"channel": channel, "text": scrubbed_text}, ensure_ascii=False),
-        )
+        payload = json.dumps({"channel": channel, "text": self.scrubber.scrub(text)}, ensure_ascii=False)
+        return self.db.enqueue_inbox(priority=1, source="user", event_type="message", payload=payload)
 
     def handle_user_message(self, text: str, *, channel: str = "cli") -> TurnResult:
         self.process_p0_interrupts()
         self.enqueue_user_message(text, channel=channel)
-        res = self.process_next_turn()
-        return res or TurnResult("", self.mmu.epoch_id, self.mmu.last_ctx_pct, self.mmu.last_kv_hit_pct, 0)
+        return self.process_next_turn() or TurnResult(
+            "", self.mmu.epoch_id, self.mmu.last_ctx_pct, self.mmu.last_kv_hit_pct, 0
+        )
 
     def process_next_turn(self) -> TurnResult | None:
         self.process_p0_interrupts()
@@ -313,7 +253,6 @@ class KernelRuntime:
                 last_clean = self.scrubber.scrub(resp.text).strip()
                 self.mmu.append_assistant_turn(last_clean, resp.tool_calls, resp.usage)
                 oom_triggered = oom_triggered or self.mmu.hard_oom_active
-
                 if not resp.tool_calls:
                     final_reply = last_clean
                     break
@@ -324,11 +263,10 @@ class KernelRuntime:
                     tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=last_clean)
                     total_tools += 1
                     if rot is not None:
-                        rotated_to = rot.new_epoch_id
+                        rotated_to, reply_logged = rot.new_epoch_id, True
                         final_reply = (
                             last_clean or f"[Session rotated: epoch {rot.closed_epoch_id} -> {rot.new_epoch_id}]"
                         )
-                        reply_logged = True
                         break
                     step_results.append(tr)
                 if rotated_to is not None:
@@ -339,14 +277,14 @@ class KernelRuntime:
 
             if (oom_triggered or self.mmu.hard_oom_active) and rotated_to is None:
                 closing_epoch = self.mmu.epoch_id
-                notice = f"[Kernel OOM guard rotated epoch {closing_epoch} -> {closing_epoch + 1}]"
-                final_reply = f"{final_reply}\n{notice}".strip()
+                final_reply = (
+                    f"{final_reply}\n[Kernel OOM guard rotated epoch {closing_epoch} -> {closing_epoch + 1}]".strip()
+                )
                 self.db.append_ui_log(
                     sender="assistant", channel=reply_channel, epoch_id=closing_epoch, content=final_reply
                 )
                 reply_logged = True
-                rec = self._emergency_oom_rotate()
-                rotated_to = rec.new_epoch_id
+                rotated_to = self._emergency_oom_rotate().new_epoch_id
 
             if not reply_logged:
                 self.db.append_ui_log(
@@ -363,9 +301,7 @@ class KernelRuntime:
             self.db.complete_inbox([ev.id for ev in events])
 
     def _coalesce_and_log_inputs(self, events: list[InboxEvent]) -> tuple[str, str]:
-        reply_channel = "cli"
-        user_chunks: list[str] = []
-        bg_chunks: list[str] = []
+        reply_channel, user_chunks, bg_chunks = "cli", [], []
         for idx, ev in enumerate(events):
             data = _parse_json_dict(ev.payload)
             if ev.priority == 1 and ev.event_type == "message":
@@ -428,44 +364,33 @@ class KernelRuntime:
         scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
         all_secret_dirs = [resolve_workbench_secrets_dir(p) for p in self.config.mounts.values()]
         if wb_arg is not None and str(wb_arg).strip():
-            base = self._resolve_mounted_workbench(str(wb_arg))
-            return base, tuple([self.config.home, *all_secret_dirs])
+            return self._resolve_mounted_workbench(str(wb_arg)), tuple([self.config.home, *all_secret_dirs])
         return scratch, tuple(all_secret_dirs)
 
     def _syscall_fs_list(self, args: dict[str, Any]) -> str:
         base, excluded = self._resolve_fs_scope(args.get("workbench"))
-        rel = str(args.get("path", ".") or ".")
-        return safe_list_dir(base, rel, excluded_dirs=excluded, scrubber=self.scrubber)
+        return safe_list_dir(base, str(args.get("path", ".") or "."), excluded_dirs=excluded, scrubber=self.scrubber)
 
     def _syscall_fs_read(self, args: dict[str, Any]) -> str:
         base, excluded = self._resolve_fs_scope(args.get("workbench"))
-        rel = str(args.get("path", ""))
-        start_line = int(args.get("start_line", 1) or 1)
-        max_lines = int(args.get("max_lines", 200) or 200)
         return safe_read_file(
-            base, rel, excluded_dirs=excluded, scrubber=self.scrubber, start_line=start_line, max_lines=max_lines
+            base, str(args.get("path", "")), excluded_dirs=excluded, scrubber=self.scrubber,
+            start_line=int(args.get("start_line", 1) or 1), max_lines=int(args.get("max_lines", 200) or 200)
         )
 
     def _syscall_bash(self, args: dict[str, Any]) -> tuple[str, bool]:
-        cmd = str(args.get("cmd", ""))
-        wb_arg = args.get("workbench")
         scratch = self.config.home / "runtime" / "scratch"
         cwd, secrets_dir_name = scratch, ".creds"
         secret_paths = [resolve_workbench_secrets_dir(p) for p in self.config.mounts.values()]
+        wb_arg = args.get("workbench")
         if wb_arg is not None and str(wb_arg).strip():
             cwd = self._resolve_mounted_workbench(str(wb_arg))
             secrets_dir_name = resolve_workbench_secrets_dir(cwd).name
         res = run_configured_bash(
-            cmd,
-            mode=self.config.security.bash_mode,
-            cwd=cwd,
-            scratch_home=scratch,
-            agentos_home=self.config.home,
-            scrubber=self.scrubber,
-            hidden_secret_dirs=secret_paths,
-            secrets_dir_name=secrets_dir_name,
-            extra_forbidden_dirs={p.name for p in secret_paths},
-            timeout_sec=int(args.get("timeout", 30) or 30),
+            str(args.get("cmd", "")), mode=self.config.security.bash_mode, cwd=cwd, scratch_home=scratch,
+            agentos_home=self.config.home, scrubber=self.scrubber, hidden_secret_dirs=secret_paths,
+            secrets_dir_name=secrets_dir_name, extra_forbidden_dirs={p.name for p in secret_paths},
+            timeout_sec=int(args.get("timeout", 30) or 30)
         )
         return f"[exit_code={res.exit_code}]\n{res.output}".rstrip(), res.exit_code != 0
 
@@ -494,8 +419,7 @@ class KernelRuntime:
         reply_for_log = closing_text or f"[Session rotated: epoch {closing_epoch} -> {closing_epoch + 1}]"
         self.db.append_ui_log(sender="assistant", channel=reply_channel, epoch_id=closing_epoch, content=reply_for_log)
         reason = "hard_oom_rotate" if self.mmu.hard_oom_active else "session_rotate"
-        clean_note = self.scrubber.scrub(str(args.get("note", "")))
-        return self.mmu.rotate_epoch(raw_global, note=clean_note, reason=reason)
+        return self.mmu.rotate_epoch(raw_global, note=self.scrubber.scrub(str(args.get("note", ""))), reason=reason)
 
 
 def _parse_json_dict(raw: str) -> dict[str, Any]:

@@ -1,0 +1,325 @@
+"""Stage 1.2 tests: stateless ROOT HTTP LLM client (anthropic, openai_compat, gemini + base_url)."""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Mapping
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any
+
+import pytest
+
+from agentos.config import RootConfig
+from agentos.llm import (
+    ChatMessage,
+    HttpLLMClient,
+    LLMError,
+    LLMRequest,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+)
+
+SAMPLE_TOOL = ToolSpec(
+    name="session_rotate",
+    description="Rotate epoch and persist global state",
+    input_schema={
+        "type": "object",
+        "properties": {"new_global_state_md": {"type": "string"}},
+        "required": ["new_global_state_md"],
+    },
+)
+
+
+def test_anthropic_cache_breakpoints_custom_base_url_and_kv_hit() -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_transport(
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        timeout: float,
+    ) -> tuple[int, bytes]:
+        captured["method"] = method
+        captured["url"] = url
+        captured["headers"] = dict(headers)
+        captured["payload"] = json.loads(body.decode("utf-8"))
+        captured["timeout"] = timeout
+        resp = {
+            "content": [
+                {"type": "text", "text": "Rotating session now."},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01",
+                    "name": "session_rotate",
+                    "input": {"new_global_state_md": "# Global\nClean."},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "usage": {
+                "input_tokens": 400,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 9600,
+                "output_tokens": 200,
+            },
+        }
+        return 200, json.dumps(resp).encode("utf-8")
+
+    cfg = RootConfig(
+        provider="anthropic",
+        base_url="https://llm-gateway.acme.internal/anthropic",
+        model="claude-sonnet-4-5",
+        context_window_tokens=100_000,
+    )
+    client = HttpLLMClient(cfg, api_key="test-anthropic-key", transport=fake_transport)
+    req = LLMRequest(
+        zone_a="ZONE_A_IMMUTABLE",
+        zone_b="ZONE_B_IMMUTABLE",
+        messages=(
+            ChatMessage(role="user", content="check status"),
+            ChatMessage(
+                role="assistant",
+                content="",
+                tool_calls=(ToolCall(call_id="c0", name="bash", arguments={"cmd": "pwd"}),),
+            ),
+            ChatMessage(
+                role="tool",
+                tool_results=(ToolResult(call_id="c0", name="bash", output="/workspace"),),
+            ),
+        ),
+        tools=(SAMPLE_TOOL,),
+        force_tool_name="session_rotate",
+    )
+    res = client.complete(req)
+
+    assert captured["url"] == "https://llm-gateway.acme.internal/anthropic/v1/messages"
+    assert captured["headers"]["x-api-key"] == "test-anthropic-key"
+    sys_blocks = captured["payload"]["system"]
+    assert len(sys_blocks) == 2
+    assert sys_blocks[0] == {
+        "type": "text",
+        "text": "ZONE_A_IMMUTABLE",
+        "cache_control": {"type": "ephemeral"},
+    }
+    assert sys_blocks[1] == {
+        "type": "text",
+        "text": "ZONE_B_IMMUTABLE",
+        "cache_control": {"type": "ephemeral"},
+    }
+    assert captured["payload"]["tool_choice"] == {"type": "tool", "name": "session_rotate"}
+
+    # Total input = 400 + 0 + 9600 = 10 000 -> kv_hit = 96.0%; total ctx = 10 200 / 100 000 = 10.2%
+    assert res.usage.input_tokens == 10_000
+    assert res.usage.cached_tokens == 9_600
+    assert res.usage.kv_hit_pct == 96.0
+    assert res.usage.ctx_pct == 10.2
+    assert len(res.tool_calls) == 1
+    assert res.tool_calls[0].name == "session_rotate"
+    assert res.tool_calls[0].arguments == {"new_global_state_md": "# Global\nClean."}
+
+
+def test_openai_compat_custom_gateway_tool_calls_and_cached_tokens() -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_transport(
+        _method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        _timeout: float,
+    ) -> tuple[int, bytes]:
+        captured["url"] = url
+        captured["headers"] = dict(headers)
+        captured["payload"] = json.loads(body.decode("utf-8"))
+        resp = {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_99",
+                                "type": "function",
+                                "function": {
+                                    "name": "session_rotate",
+                                    "arguments": '{"new_global_state_md": "# Updated"}',
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 20_000,
+                "completion_tokens": 5_000,
+                "prompt_tokens_details": {"cached_tokens": 18_000},
+            },
+        }
+        return 200, json.dumps(resp).encode("utf-8")
+
+    cfg = RootConfig(
+        provider="openai_compat",
+        base_url="https://llm-gateway.acme.internal/v1",
+        model="deepseek-v3-corp",
+        context_window_tokens=100_000,
+    )
+    client = HttpLLMClient(cfg, api_key="corp-gateway-key", transport=fake_transport)
+    res = client.complete(
+        LLMRequest(
+            zone_a="ZA",
+            zone_b="ZB",
+            messages=(ChatMessage(role="user", content="rotate"),),
+            tools=(SAMPLE_TOOL,),
+            force_tool_name="session_rotate",
+        )
+    )
+
+    assert captured["url"] == "https://llm-gateway.acme.internal/v1/chat/completions"
+    assert captured["headers"]["authorization"] == "Bearer corp-gateway-key"
+    assert captured["payload"]["messages"][0] == {"role": "system", "content": "ZA\n\nZB"}
+    assert captured["payload"]["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "session_rotate"},
+    }
+    assert res.usage.kv_hit_pct == 90.0
+    assert res.usage.ctx_pct == 25.0
+    assert res.tool_calls[0].call_id == "call_99"
+    assert res.tool_calls[0].arguments["new_global_state_md"] == "# Updated"
+
+
+def test_gemini_rest_header_auth_function_call_and_telemetry() -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_transport(
+        _method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        _timeout: float,
+    ) -> tuple[int, bytes]:
+        captured["url"] = url
+        captured["headers"] = dict(headers)
+        captured["payload"] = json.loads(body.decode("utf-8"))
+        resp = {
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "Done."},
+                            {
+                                "functionCall": {
+                                    "name": "session_rotate",
+                                    "args": {"new_global_state_md": "# Gemini State"},
+                                }
+                            },
+                        ],
+                    },
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 50_000,
+                "cachedContentTokenCount": 45_000,
+                "candidatesTokenCount": 1_000,
+            },
+        }
+        return 200, json.dumps(resp).encode("utf-8")
+
+    cfg = RootConfig(
+        provider="gemini",
+        base_url="",
+        model="gemini-2.5-pro",
+        context_window_tokens=100_000,
+    )
+    client = HttpLLMClient(cfg, api_key="gemini-header-only-key", transport=fake_transport)
+    res = client.complete(
+        LLMRequest(
+            zone_a="ZA",
+            zone_b="ZB",
+            messages=(ChatMessage(role="user", content="hello"),),
+            tools=(SAMPLE_TOOL,),
+            force_tool_name="session_rotate",
+        )
+    )
+
+    assert captured["url"] == (
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+    )
+    # Credentials must travel in header, never in URL query parameters
+    assert "key=" not in captured["url"]
+    assert captured["headers"]["x-goog-api-key"] == "gemini-header-only-key"
+    assert captured["payload"]["systemInstruction"] == {"parts": [{"text": "ZA"}, {"text": "ZB"}]}
+    assert captured["payload"]["toolConfig"] == {
+        "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["session_rotate"]}
+    }
+    assert res.text == "Done."
+    assert res.tool_calls[0].name == "session_rotate"
+    assert res.usage.kv_hit_pct == 90.0
+    assert res.usage.ctx_pct == 51.0
+
+
+def test_real_stdlib_http_transport_over_loopback_and_error_handling() -> None:
+    class _StubHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if "/fail" in self.path:
+                self.send_response(502)
+                self.end_headers()
+                self.wfile.write(b'{"error":"upstream gateway error"}')
+                return
+            body = json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": "loopback-ok"}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _StubHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        ok_client = HttpLLMClient(
+            RootConfig(
+                provider="openai_compat",
+                base_url=f"http://127.0.0.1:{port}/v1",
+                model="local-vllm",
+                context_window_tokens=10_000,
+            ),
+            api_key="ephemeral-test-credential",
+        )
+        res = ok_client.complete(
+            LLMRequest(zone_a="A", zone_b="B", messages=(ChatMessage(role="user", content="ping"),))
+        )
+        assert res.text == "loopback-ok"
+
+        err_client = HttpLLMClient(
+            RootConfig(
+                provider="openai_compat",
+                base_url=f"http://127.0.0.1:{port}/fail/chat/completions",
+                model="local-vllm",
+            ),
+            api_key="ephemeral-test-credential",
+        )
+        with pytest.raises(LLMError, match="HTTP 502") as exc_info:
+            err_client.complete(
+                LLMRequest(zone_a="A", zone_b="B", messages=(ChatMessage(role="user", content="ping"),))
+            )
+        assert "ephemeral-test-credential" not in str(exc_info.value)
+    finally:
+        server.shutdown()
+        server.server_close()

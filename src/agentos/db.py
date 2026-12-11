@@ -131,9 +131,10 @@ class KernelDB:
         return str(row["value"]) if row is not None else default
 
     def set_meta(self, key: str, value: str) -> None:
+        clean_val = self.scrub_fn(value) if self.scrub_fn is not None else value
         self.conn.execute(
             "INSERT INTO kernel_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
+            (key, clean_val),
         )
         self.conn.commit()
 

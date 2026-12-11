@@ -1,4 +1,4 @@
-"""Stdlib Telegram Long-Polling adapter with fail-closed `allowed_user_id` check (~125 LoC)."""
+"""Stdlib Telegram Long-Polling adapter with fail-closed auth and post-delivery offset commit."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from agentos.llm import LLMError, TransportFn, stdlib_http_transport
 
 MAX_TELEGRAM_TEXT_LEN = 4000
 OFFSET_META_KEY = "telegram_update_offset"
+PENDING_REPLY_META_KEY = "telegram_pending_reply"
 
 
 class TelegramError(RuntimeError):
@@ -41,6 +42,26 @@ def split_telegram_chunks(text: str, *, max_len: int = MAX_TELEGRAM_TEXT_LEN) ->
     return chunks
 
 
+def _load_pending_reply(runtime: KernelRuntime) -> dict[str, Any] | None:
+    raw = runtime.db.get_meta(PENDING_REPLY_META_KEY, "")
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("chunks"), list):
+        return None
+    return parsed
+
+
+def _advance_offset(runtime: KernelRuntime, next_offset: int) -> None:
+    cur_raw = runtime.db.get_meta(OFFSET_META_KEY, "0")
+    cur = int(cur_raw) if cur_raw is not None else 0
+    if next_offset > cur:
+        runtime.db.set_meta(OFFSET_META_KEY, str(next_offset))
+
+
 class TelegramPoller:
     """Long-polling Telegram bridge (`getUpdates` / `sendMessage`) over stdlib HTTPS."""
 
@@ -62,7 +83,9 @@ class TelegramPoller:
         self._transport = transport
 
     def _call_api(self, method: str, payload: Mapping[str, Any], *, http_timeout: float) -> Any:
-        cred = self._explicit_cred if self._explicit_cred is not None else resolve_secret_ref(self.config.bot_token_ref)
+        cred = (
+            self._explicit_cred if self._explicit_cred is not None else resolve_secret_ref(self.config.bot_token_ref)
+        )
         url = f"{self._api_base}/bot{cred}/{method}"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
@@ -86,7 +109,42 @@ class TelegramPoller:
         for chunk in split_telegram_chunks(text):
             self._call_api("sendMessage", {"chat_id": chat_id, "text": chunk}, http_timeout=30.0)
 
+    def _deliver_and_commit_offset(
+        self,
+        runtime: KernelRuntime,
+        *,
+        upd_id: int,
+        chat_id: int,
+        chunks: list[str],
+        sent_chunks: int = 0,
+        persist_outbox: bool = True,
+    ) -> None:
+        if persist_outbox:
+            state = {"update_id": upd_id, "chat_id": chat_id, "chunks": chunks, "sent_chunks": sent_chunks}
+            runtime.db.set_meta(PENDING_REPLY_META_KEY, json.dumps(state, ensure_ascii=False))
+        for idx in range(sent_chunks, len(chunks)):
+            self._call_api("sendMessage", {"chat_id": chat_id, "text": chunks[idx]}, http_timeout=30.0)
+            if persist_outbox and idx + 1 < len(chunks):
+                state = {"update_id": upd_id, "chat_id": chat_id, "chunks": chunks, "sent_chunks": idx + 1}
+                runtime.db.set_meta(PENDING_REPLY_META_KEY, json.dumps(state, ensure_ascii=False))
+        if persist_outbox:
+            runtime.db.set_meta(PENDING_REPLY_META_KEY, "")
+        _advance_offset(runtime, upd_id + 1)
+
     def poll_once(self, runtime: KernelRuntime) -> int:
+        handled = 0
+        pending = _load_pending_reply(runtime)
+        if pending is not None:
+            self._deliver_and_commit_offset(
+                runtime,
+                upd_id=int(pending["update_id"]),
+                chat_id=int(pending["chat_id"]),
+                chunks=[str(c) for c in pending["chunks"]],
+                sent_chunks=int(pending.get("sent_chunks", 0) or 0),
+                persist_outbox=True,
+            )
+            handled += 1
+
         raw_offset = runtime.db.get_meta(OFFSET_META_KEY, "0")
         offset = int(raw_offset) if raw_offset is not None else 0
         updates = self._call_api(
@@ -95,33 +153,44 @@ class TelegramPoller:
             http_timeout=float(self.poll_timeout_sec + 10),
         )
         if not isinstance(updates, list):
-            return 0
-        handled, next_offset = 0, offset
+            return handled
+
         for item in updates:
             if not isinstance(item, Mapping):
                 continue
             upd_id = int(item.get("update_id", 0) or 0)
-            if upd_id + 1 > next_offset:
-                next_offset = upd_id + 1
-                runtime.db.set_meta(OFFSET_META_KEY, str(next_offset))
             msg = item.get("message")
             sender = msg.get("from") if isinstance(msg, Mapping) else None
             chat = msg.get("chat") if isinstance(msg, Mapping) else None
-            if not isinstance(msg, Mapping) or not isinstance(sender, Mapping) or not isinstance(chat, Mapping):
+            authorized = (
+                isinstance(msg, Mapping)
+                and isinstance(sender, Mapping)
+                and isinstance(chat, Mapping)
+                and int(sender.get("id", 0) or 0) == self.config.allowed_user_id
+                and int(chat.get("id", 0) or 0) == self.config.allowed_user_id
+            )
+            user_text = str(msg.get("text", "")).strip() if (authorized and isinstance(msg, Mapping)) else ""
+            if not user_text:
+                _advance_offset(runtime, upd_id + 1)
                 continue
-            if int(sender.get("id", 0) or 0) != self.config.allowed_user_id:
-                continue
-            if int(chat.get("id", 0) or 0) != self.config.allowed_user_id:
-                continue
-            user_text = str(msg.get("text", "")).strip()
-            if user_text:
-                try:
-                    turn = runtime.handle_user_message(user_text, channel="telegram")
-                    reply = turn.reply_text
-                except (LLMError, ValueError):
-                    reply = "[kernel: temporary LLM error; please retry]"
-                self.send_message(self.config.allowed_user_id, reply)
-                handled += 1
+
+            try:
+                turn = runtime.handle_user_message(user_text, channel="telegram")
+                chunks = split_telegram_chunks(turn.reply_text)
+                persist_outbox = True
+            except (LLMError, ValueError):
+                chunks = ["[kernel: temporary LLM error; please retry]"]
+                persist_outbox = False
+
+            self._deliver_and_commit_offset(
+                runtime,
+                upd_id=upd_id,
+                chat_id=self.config.allowed_user_id,
+                chunks=chunks,
+                sent_chunks=0,
+                persist_outbox=persist_outbox,
+            )
+            handled += 1
         return handled
 
     def run_forever(

@@ -176,3 +176,78 @@ def test_telegram_message_chunking() -> None:
     chunks = split_telegram_chunks(text, max_len=1000)
     assert len(chunks) > 5
     assert all(len(c) <= 1000 for c in chunks)
+
+
+def test_telegram_transient_send_failure_preserves_offset_and_delivers_on_retry(tmp_path: Path) -> None:
+    home = tmp_path / "tg-retry-home"
+    init_agentos_home(home)
+
+    class TwoChunkLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, _request: LLMRequest) -> LLMResponse:
+            self.calls += 1
+            part1 = "A" * 3900
+            part2 = "B" * 500
+            return LLMResponse(
+                text=f"{part1}\n{part2}",
+                tool_calls=(),
+                usage=UsageStats.compute(
+                    input_tokens=1_000, cached_tokens=800, output_tokens=120, context_window_tokens=200_000
+                ),
+            )
+
+    llm = TwoChunkLLM()
+    delivered_chunks: list[str] = []
+    send_attempt = [0]
+
+    def flaky_tg_transport(
+        _m: str, url: str, _h: Mapping[str, str], body: bytes, _t: float
+    ) -> tuple[int, bytes]:
+        payload = json.loads(body.decode("utf-8"))
+        if url.endswith("/getUpdates"):
+            if int(payload.get("offset", 0)) <= 200:
+                upd = [{"update_id": 200, "message": {"from": {"id": 55}, "chat": {"id": 55}, "text": "report"}}]
+                return 200, json.dumps({"ok": True, "result": upd}).encode("utf-8")
+            return 200, b'{"ok":true,"result":[]}'
+        if url.endswith("/sendMessage"):
+            send_attempt[0] += 1
+            # Fail on 1st attempt (before any chunk) and on 3rd attempt (after chunk 1, before chunk 2!)
+            if send_attempt[0] in {1, 3}:
+                return 502, b'{"ok":false,"description":"Bad Gateway"}'
+            delivered_chunks.append(str(payload["text"]))
+            return 200, b'{"ok":true,"result":{"message_id":1}}'
+        return 500, b"unexpected"
+
+    poller = TelegramPoller(
+        TelegramConfig(enabled=True, allowed_user_id=55),
+        bot_credential="tg-retry-cred",
+        poll_timeout_sec=0,
+        transport=flaky_tg_transport,
+    )
+
+    with KernelRuntime.open(home, llm=llm) as rt:
+        # Poll 1: LLM runs once, sendMessage #1 fails (502) -> offset MUST NOT advance yet!
+        with pytest.raises(TelegramError, match="HTTP 502"):
+            poller.poll_once(rt)
+        assert llm.calls == 1
+        assert delivered_chunks == []
+        assert rt.db.get_meta("telegram_update_offset", "0") == "0"
+
+        # Poll 2: Sends chunk 1 (sendMessage #2 OK), fails on chunk 2 (sendMessage #3 502) -> offset STILL 0!
+        with pytest.raises(TelegramError, match="HTTP 502"):
+            poller.poll_once(rt)
+        assert llm.calls == 1
+        assert len(delivered_chunks) == 1
+        assert rt.db.get_meta("telegram_update_offset", "0") == "0"
+
+    # Restart KernelRuntime completely to prove crash-safe outbox persistence
+    with KernelRuntime.open(home, llm=llm) as rt2:
+        # Poll 3: Delivers remaining chunk 2 ONLY (no duplicate chunk 1 or LLM call) and commits offset 201!
+        handled = poller.poll_once(rt2)
+        assert handled == 1
+        assert llm.calls == 1
+        assert delivered_chunks == ["A" * 3900, "B" * 500]
+        assert rt2.db.get_meta("telegram_update_offset") == "201"
+        assert rt2.db.get_meta("telegram_pending_reply") == ""

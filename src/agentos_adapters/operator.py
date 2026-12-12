@@ -17,6 +17,7 @@ from agentos.db import KernelDB, utc_now_iso
 from agentos.llm import LLMError
 from agentos.sandbox import SecretScrubber
 from agentos.telegram import TelegramError, TelegramPoller
+from agentos.watch import add_watch, cancel_watch
 
 COMMANDS = {
     "up": "Own the node and process queued commands, tasks and optional Telegram updates",
@@ -40,13 +41,17 @@ def service_owner(cfg: KernelConfig) -> bool:
         return False
 
 
+def node_scrubber(cfg: KernelConfig) -> SecretScrubber:
+    refs = (cfg.root.api_key_ref, cfg.telegram.bot_token_ref)
+    return SecretScrubber.from_environment_and_mounts(
+        cfg.mounts, extra_secrets=(resolve_secret_ref(ref, required=False) for ref in refs)
+    )
+
+
 def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: TextIO) -> int:
     if not service_owner(cfg):
         raise RuntimeBusyError("Start agentos up for background work")
-    refs = (cfg.root.api_key_ref, cfg.telegram.bot_token_ref)
-    scrubber = SecretScrubber.from_environment_and_mounts(
-        cfg.mounts, extra_secrets=(resolve_secret_ref(ref, required=False) for ref in refs)
-    )
+    scrubber = node_scrubber(cfg)
     clean = {key: scrubber.scrub(val) for key, val in payload.items()}
     with KernelDB(cfg.home / "runtime/kernel.sqlite", scrub_fn=scrubber.scrub, initialize=False) as db:
         eid = db.enqueue_inbox(
@@ -137,6 +142,19 @@ def operator_command(args: argparse.Namespace) -> int:
     if cmd in {"up", "telegram"}:
         return run_service(args.home, require_telegram=cmd == "telegram")
     cfg = KernelConfig.load(args.home)
+    if cmd == "watch":
+        with KernelDB(cfg.home / "runtime/kernel.sqlite", initialize=False) as db:
+            if args.action == "list":
+                for row in db.conn.execute("SELECT id,state,workbench,path,context,target FROM watches ORDER BY id"):
+                    print(*row, sep="\t")
+            elif args.action == "cancel":
+                cancel_watch(db, args.id)
+                print(f"Cancelled watch {args.id}")
+            else:
+                wid = add_watch(db, cfg, node_scrubber(cfg), args.workbench, args.path, args.reason, args.decision,
+                                args.next_step, args.every, args.telegram)
+                print(f"Watch {wid} saved. Checks run while agentos up is active.")
+        return 0
     pid = getattr(args, "pid", "")
     if cmd in {"ps", "inbox", "result"}:
         return inspect_node(cfg, cmd, pid)

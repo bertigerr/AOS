@@ -173,7 +173,7 @@ def safe_list_dir(
 
 def safe_read_file(
     base_dir: Path, rel_path: str, *, excluded_dirs: Iterable[Path] = (), scrubber: SecretScrubber,
-    start_line: int = 1, max_lines: int = 200
+    start_line: int = 1, max_lines: int = 200, whole: bool = False
 ) -> str:
     if not rel_path.strip():
         raise ValueError("fs_read requires a non-empty file path")
@@ -189,6 +189,10 @@ def safe_read_file(
         raw_bytes = os.read(fd, MAX_READ_FILE_BYTES)
     finally:
         os.close(fd)
+    if whole:
+        if len(raw_bytes) > MAX_OUTPUT_CHARS or b"\0" in raw_bytes:
+            raise ValueError("Watch a UTF-8 text file of at most 16000 bytes")
+        return scrubber.scrub(raw_bytes.decode("utf-8"))
     text = raw_bytes.decode("utf-8", errors="replace")
     all_lines = text.splitlines()
     s_idx = max(1, int(start_line))

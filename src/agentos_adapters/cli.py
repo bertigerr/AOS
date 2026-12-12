@@ -31,6 +31,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_wb_mount.add_argument("--home", default=None)
     p_wb_list = wb_sub.add_parser("list", help="List mounted workbenches")
     p_wb_list.add_argument("--home", default=None)
+    watch = sub.add_parser("watch", help="Return once when a local text file changes")
+    watch.add_argument("--home")
+    actions = watch.add_subparsers(dest="action", required=True)
+    actions.add_parser("list")
+    actions.add_parser("cancel").add_argument("id", type=int)
+    add = actions.add_parser("add")
+    add.add_argument("workbench")
+    add.add_argument("path")
+    for option in ("--reason", "--decision", "--next-step"):
+        add.add_argument(option, required=True)
+    add.add_argument("--every", type=int, default=60, help="Poll interval in seconds")
+    add.add_argument("--telegram", action="store_true", help="Send the diff to the configured Telegram owner")
     for command, help_text in COMMANDS.items():
         client = sub.add_parser(command, help=help_text)
         client.add_argument("--home")
@@ -166,7 +178,7 @@ def _run(argv: Sequence[str] | None = None) -> int:
     if args.command == "chat":
         return run_chat_cli(
             home=args.home, prompt_parts=args.prompt, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
-    if args.command in COMMANDS or args.command == "telegram":
+    if args.command in COMMANDS or args.command in {"telegram", "watch"}:
         return operator_command(args)
     if args.command == "workbench":
         return _cmd_workbench(args, stdout=sys.stdout, stderr=sys.stderr)

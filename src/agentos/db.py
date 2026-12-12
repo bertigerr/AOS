@@ -20,6 +20,12 @@ CREATE TABLE IF NOT EXISTS inbox_queue (
     event_type TEXT NOT NULL, payload TEXT NOT NULL, status TEXT DEFAULT 'PENDING', created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_status_prio ON inbox_queue(status, priority, id);
+CREATE TABLE IF NOT EXISTS watches (
+    id INTEGER PRIMARY KEY, workbench TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL,
+    context TEXT NOT NULL, baseline TEXT NOT NULL, interval INTEGER NOT NULL, next_check REAL NOT NULL,
+    target TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'WAITING'
+);
+CREATE INDEX IF NOT EXISTS idx_watch_due ON watches(state,next_check);
 CREATE TABLE IF NOT EXISTS deliveries (
     event_id INTEGER PRIMARY KEY REFERENCES inbox_queue(id), target TEXT NOT NULL, body TEXT NOT NULL,
     sent_chunks INTEGER NOT NULL DEFAULT 0, delivered_at TEXT

@@ -26,6 +26,7 @@ from agentos.sandbox import (
     safe_list_dir,
     safe_read_file,
 )
+from agentos.watch import check_watches
 
 
 def _spec(name: str, desc: str, props: dict[str, str], req: tuple[str, ...] = ()) -> ToolSpec:
@@ -50,6 +51,8 @@ SESSION_ROTATE_TOOL = _spec("session_rotate", "Atomically write global/state.md 
 PROC_SPAWN_TOOL = _spec("proc_spawn", "Asynchronously spawn an isolated CLI worker and return pid.",
                         {"workbench": "string", "brief": "string", "brief_path": "string", "profile": "string"},
                         ("workbench",))
+WATCH_TOOL = _spec("watch_list", "Read operator file watches and decisions for one workbench.",
+                   {"workbench": "string"}, ("workbench",))
 PROC_CTL_TOOL = _spec("proc_ctl", "Worker status, result, steer, resume (questions only), kill.",
                       {"pid": "string", "action": "string", "payload": "string"}, ("pid", "action"))
 ESCALATE_TOOL = _spec("escalate", "Request explicit Pilot approval or decision before a sensitive action.",
@@ -171,7 +174,7 @@ class KernelRuntime:
             tools.append(HOST_BASH_TOOL)
         if self.owner != "cli:chat":
             tools.append(PROC_SPAWN_TOOL)
-        return (*tools, PROC_CTL_TOOL, STATE_UPDATE_TOOL, SESSION_ROTATE_TOOL, ESCALATE_TOOL)
+        return (*tools, WATCH_TOOL, PROC_CTL_TOOL, STATE_UPDATE_TOOL, SESSION_ROTATE_TOOL, ESCALATE_TOOL)
 
     def _release_wal_before_io(self) -> None:
         self.db.conn.commit()
@@ -232,6 +235,7 @@ class KernelRuntime:
     def pump(self) -> None:
         """Advance each queue independently so steady user traffic cannot starve task delivery."""
         self.process_p0_interrupts()
+        check_watches(self.db, self.config, self.scrubber)
         for priority in (2, 1, 3):
             self.process_next_turn(publish=True, priority=priority)
 
@@ -403,6 +407,15 @@ class KernelRuntime:
     ) -> tuple[ToolResult, RotationRecord | None]:
         a = tc.arguments
         try:
+            if tc.name == "watch_list":
+                key = str(a.get("workbench", ""))
+                root = self._resolve_mounted_workbench(key)
+                rows = self.db.conn.execute(
+                    "SELECT id,path,state,context FROM watches WHERE workbench=? AND root=? ORDER BY id DESC LIMIT 20",
+                    (key, str(root)),
+                )
+                text = json.dumps([dict(row) for row in rows], ensure_ascii=False)
+                return ToolResult(tc.call_id, tc.name, self.scrubber.scrub(text)[:16000]), None
             if tc.name == "fs_list":
                 b, ex = self._resolve_fs_scope(a.get("workbench"))
                 out = safe_list_dir(b, str(a.get("path", ".") or "."), excluded_dirs=ex, scrubber=self.scrubber)

@@ -10,7 +10,6 @@ import os
 import re
 import shutil
 import socket
-import subprocess
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from agentos.config import WorkbenchManifest
+from agentos.guard import capture
 from agentos.sandbox import (
     MAX_OUTPUT_CHARS,
     SandboxViolationError,
@@ -146,6 +146,8 @@ class WorkerSocketBroker:
         if not isinstance(req, dict) or not hmac.compare_digest(str(req.get("auth_token", "")), self._auth_token):
             return {"ok": False, "error": "unauthorized"}
         op = str(req.get("op", ""))
+        if self._stop.is_set():
+            return {"ok": False, "error": "broker closed"}
         if op == "run_skill":
             return self._op_run_skill(req)
         if op == "escalate":
@@ -185,16 +187,8 @@ class WorkerSocketBroker:
             d.mkdir(parents=True, exist_ok=True, mode=0o700)
         child_env = {**build_sanitized_env(self.scratch_home), **cred_env, "WORKBENCH_RUNTIME": str(wb_runtime)}
         runner = sys.executable if entrypoint.suffix == ".py" else (shutil.which("bash") or "/bin/bash")
-        try:
-            proc = subprocess.run(
-                [runner, str(entrypoint), *skill_args], cwd=entrypoint.parent, env=child_env,
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=self.skill_timeout_sec, check=False,
-            )
-            combined, rc = "\n".join(p for p in (proc.stdout, proc.stderr) if p).strip(), proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            p_out = exc.stdout if isinstance(exc.stdout, str) else ""
-            p_err = exc.stderr if isinstance(exc.stderr, str) else ""
-            combined, rc = f"[skill timeout after {self.skill_timeout_sec}s]\n{p_out}\n{p_err}".strip(), 124
+        rc, combined = capture([runner, str(entrypoint), *skill_args], entrypoint.parent, child_env,
+                               self.skill_timeout_sec, cancelled=self._stop)
         scrubbed = scrubber.scrub(combined)
         if len(scrubbed) > MAX_OUTPUT_CHARS:
             scrubbed = scrubbed[:MAX_OUTPUT_CHARS] + "\n...[truncated by broker]"
@@ -206,6 +200,7 @@ class WorkerSocketBroker:
             return {"ok": False, "error": "invalid_escalation"}
         scrubber = SecretScrubber([*self._base_secrets, self._auth_token])
         if self._on_escalate is not None:
+            self._stop.set()
             self._on_escalate(kind, scrubber.scrub(msg), scrubber.scrub(str(req.get("diff_path", "")).strip()))
         return {"ok": True, "state": f"BLOCKED_{kind.upper()}"}
 

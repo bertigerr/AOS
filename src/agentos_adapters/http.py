@@ -18,7 +18,7 @@ def stdlib_http_transport(
 ) -> tuple[int, bytes]:
     parsed = urlsplit(url)
     if parsed.scheme not in {"https", "http"} or not parsed.hostname:
-        raise LLMError(f"Unsupported or invalid LLM endpoint URL: {url!r}")
+        raise LLMError("Unsupported or invalid LLM endpoint URL")
     path = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
     conn: http.client.HTTPConnection
     if parsed.scheme == "https":
@@ -29,9 +29,12 @@ def stdlib_http_transport(
     try:
         conn.request(method, path, body=body, headers=dict(headers))
         resp = conn.getresponse()
-        return resp.status, resp.read()
-    except OSError as exc:
-        raise LLMError(f"LLM transport error contacting {parsed.hostname}: {exc}") from exc
+        data = resp.read(16_777_217)
+        if len(data) > 16_777_216:
+            raise LLMError("Oversized API response")
+        return resp.status, data
+    except (OSError, http.client.HTTPException) as exc:
+        raise LLMError(f"LLM transport error contacting {parsed.hostname}: {type(exc).__name__}") from None
     finally:
         conn.close()
 
@@ -60,11 +63,11 @@ class HttpLLMClient:
         status, raw = self._transport("POST", url, headers, body, self._timeout_sec)
         text = raw.decode("utf-8", errors="replace")
         if not (200 <= status < 300):
-            raise LLMError(f"LLM HTTP {status} from {self.config.provider}: {text[:400]}")
+            raise LLMError(f"LLM HTTP {status} from {self.config.provider}")
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise LLMError(f"Invalid JSON from {self.config.provider}: {text[:200]}") from exc
+            raise LLMError(f"Invalid JSON from {self.config.provider}") from exc
         if not isinstance(parsed, Mapping):
             raise LLMError(f"Expected JSON object from {self.config.provider}")
         return parsed

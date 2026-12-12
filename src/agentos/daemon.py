@@ -39,7 +39,7 @@ FS_LIST_TOOL = _spec("fs_list", "Read-only dir listing inside workbench/scratch 
 FS_READ_TOOL = _spec("fs_read", "Read-only UTF-8 file reader bounded to workbench/scratch (blocks .creds/).",
                      {"path": "string", "workbench": "string", "start_line": "integer", "max_lines": "integer"},
                      ("path",))
-BWRAP_BASH_TOOL = _spec("bash", "Execute command inside Linux bwrap (RO FS, empty tmpfs over .creds/ & home).",
+BWRAP_BASH_TOOL = _spec("bash", "Execute command inside Linux bwrap (filtered read-only copy, offline).",
                         {"cmd": "string", "workbench": "string", "timeout": "integer"}, ("cmd",))
 HOST_BASH_TOOL = _spec("bash", "Execute command in UNSANDBOXED host bash with operator permissions.",
                        {"cmd": "string", "workbench": "string", "timeout": "integer"}, ("cmd",))
@@ -131,6 +131,8 @@ class KernelRuntime:
             )
             self.max_tool_steps, self._before_io_hook = max(1, max_tool_steps), before_io_hook
         except Exception:
+            if self._owns_db:
+                db.close()
             self._lock.release()
             raise
 
@@ -182,6 +184,10 @@ class KernelRuntime:
             payload = _parse_json_dict(ev.payload)
             if ev.event_type in {"kill", "approve", "review", "resume", "dismiss"}:
                 try:
+                    if ev.event_type != "kill" and ev.source != "operator":
+                        raise ValueError("Only local operator requests are accepted")
+                    if ev.event_type in {"approve", "resume", "dismiss"}:
+                        self._mark_dispatch(ev.id)
                     if ev.event_type == "dismiss":
                         self.db.set_meta("approval_hold", "")
                         result = "Request dismissed. No action was authorized."
@@ -273,12 +279,14 @@ class KernelRuntime:
                 message = "Turn interrupted after tool dispatch. Check task status before retrying. No replay."
                 if ev.event_type == "spawn" and isinstance(exc, (ValueError, OSError)):
                     message = f"Error: {self.scrubber.scrub(str(exc))}"
-            elif not publish or ev.priority > 1:
+            elif not publish:
                 with self.db.conn:
                     self.db.conn.execute("UPDATE inbox_queue SET status='PENDING' WHERE id=?", (ev.id,))
                 raise
             else:
                 message = "[kernel: temporary LLM error, no action taken. Please retry.]"
+                if ev.priority > 1:
+                    message += f" Event {ev.id} ({ev.source}) could not be processed: {ev.payload[:1200]}"
             self.db.queue_delivery(ev.id, channel, message)
             if not publish or not isinstance(exc, (LLMError, ValueError, OSError, TypeError)):
                 raise
@@ -443,7 +451,7 @@ class KernelRuntime:
                 msg = f"Rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}"
                 return ToolResult(tc.call_id, tc.name, msg, False), rec
             return ToolResult(tc.call_id, tc.name, f"Unknown syscall: {tc.name!r}", True), None
-        except (ValueError, SandboxViolationError, OSError) as exc:
+        except (ValueError, TypeError, KeyError, OSError) as exc:
             return ToolResult(tc.call_id, tc.name, f"Error: {self.scrubber.scrub(str(exc))}", True), None
 
     def _syscall_bash(self, args: dict[str, Any]) -> tuple[str, bool]:

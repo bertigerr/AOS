@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from collections.abc import Callable, Sequence
 from typing import TextIO
@@ -11,7 +12,7 @@ from typing import TextIO
 from agentos.config import KernelConfig, WorkbenchManifest, init_agentos_home, mount_workbench
 from agentos.daemon import KernelRuntime, RuntimeBusyError
 from agentos.llm import LLMClient, LLMError
-from agentos.telegram import TelegramPoller
+from agentos_adapters.operator import COMMANDS, operator_command, request, service_owner
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,6 +31,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_wb_mount.add_argument("--home", default=None)
     p_wb_list = wb_sub.add_parser("list", help="List mounted workbenches")
     p_wb_list.add_argument("--home", default=None)
+    for command, help_text in COMMANDS.items():
+        client = sub.add_parser(command, help=help_text)
+        client.add_argument("--home")
+        if command in {"result", "kill", "review", "approve", "resume"}:
+            client.add_argument("pid")
+        if command in {"approve", "resume"}:
+            client.add_argument("answer", metavar="revision" if command == "approve" else "answer")
+        if command == "submit":
+            client.add_argument("workbench")
+            client.add_argument("brief")
+            client.add_argument("--profile", default="")
     return parser
 
 def _cmd_init(home: str | None, *, stdout: TextIO) -> int:
@@ -52,18 +64,32 @@ def run_chat_cli(
     prompt_arg = " ".join(p for p in prompt_parts if p).strip()
     is_interactive = stdin.isatty() or input_fn is not None
     piped_text = "" if is_interactive else stdin.read().strip()
+    combined = (
+        f"{prompt_arg}\n\n<stdin>\n{piped_text}\n</stdin>"
+        if (prompt_arg and piped_text)
+        else (prompt_arg or piped_text)
+    )
     try:
         rt_ctx = KernelRuntime.open(home, llm=llm, owner="cli:chat")
     except (RuntimeBusyError, FileNotFoundError, ValueError) as exc:
+        if isinstance(exc, RuntimeBusyError) and service_owner(cfg := KernelConfig.load(home)):
+            if combined:
+                return request(cfg, "message", {"text": combined}, stdout)
+            if is_interactive:
+                reader = input_fn or input
+                while True:
+                    try:
+                        line = reader("pilot> ").strip()
+                    except (KeyboardInterrupt, EOFError):
+                        return 0
+                    if line in {"/quit", "/exit"}:
+                        return 0
+                    if line:
+                        request(cfg, "message", {"text": line}, stdout)
         stderr.write(f"Error: {exc}\n")
         return 1
     with rt_ctx as rt:
         if prompt_arg or piped_text or not is_interactive:
-            combined = (
-                f"{prompt_arg}\n\n<stdin>\n{piped_text}\n</stdin>"
-                if (prompt_arg and piped_text)
-                else (prompt_arg or piped_text)
-            )
             if not combined:
                 stderr.write("Error: empty chat input.\n")
                 return 1
@@ -112,25 +138,6 @@ def run_chat_cli(
                 continue
             stdout.write(f"\n{turn.reply_text}\n{rt.mmu.format_telemetry_footer()}\n\n")
 
-def _cmd_telegram(home: str | None, *, stdout: TextIO, stderr: TextIO) -> int:
-    try:
-        rt_ctx = KernelRuntime.open(home, owner="daemon:telegram")
-    except (RuntimeBusyError, FileNotFoundError, ValueError) as exc:
-        stderr.write(f"Error: {exc}\n")
-        return 1
-    with rt_ctx as rt:
-        if not rt.config.telegram.enabled:
-            stderr.write("Error: channels.telegram.enabled is false in kernel.toml.\n")
-            return 1
-        poller = TelegramPoller(rt.config.telegram)
-        stdout.write(
-            f"Starting Telegram Long-Polling bridge (allowed_user_id={rt.config.telegram.allowed_user_id})...\n")
-        try:
-            poller.run_forever(rt)
-        except KeyboardInterrupt:
-            stdout.write("\nTelegram bridge stopped.\n")
-        return 0
-
 def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) -> int:
     try:
         if args.wb_command == "mount":
@@ -151,7 +158,7 @@ def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) 
         return 1
     return 1
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _run(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "init":
@@ -159,8 +166,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "chat":
         return run_chat_cli(
             home=args.home, prompt_parts=args.prompt, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
-    if args.command == "telegram":
-        return _cmd_telegram(args.home, stdout=sys.stdout, stderr=sys.stderr)
+    if args.command in COMMANDS or args.command == "telegram":
+        return operator_command(args)
     if args.command == "workbench":
         return _cmd_workbench(args, stdout=sys.stdout, stderr=sys.stderr)
     parser.error(f"Unknown command: {args.command}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return _run(argv)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted. Check agentos inbox before retrying.", file=sys.stderr)
+        return 130

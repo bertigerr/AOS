@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import math
 import os
 import secrets
 import shlex
-import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -24,14 +21,15 @@ from typing import Any
 from agentos.config import HarnessConfig, KernelConfig, ProfileConfig, WorkbenchManifest, atomic_write_text
 from agentos.ctl import WorkerSocketBroker
 from agentos.db import KernelDB, utc_now_iso
+from agentos.guard import capture, guarded, stop_group
 from agentos.llm import ChatMessage, HttpLLMClient, LLMClient, LLMRequest
 from agentos.sandbox import (
     SandboxViolationError,
     SecretScrubber,
     build_sanitized_env,
+    copy_workspace,
     ensure_within_directory,
     resolve_workbench_secrets_dir,
-    sensitive_path,
     worker_command,
 )
 
@@ -65,18 +63,6 @@ class _WorkerRun:
     killed_event: threading.Event = field(default_factory=threading.Event)
     escalated_state: str = ""
     done_event: threading.Event = field(default_factory=threading.Event)
-
-def _kill_process_group(proc: subprocess.Popen[str] | None) -> None:
-    if proc is None:
-        return
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGTERM)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=0.5)
-    # Descendants may keep stdout open after the group leader has exited.
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    proc.wait()
 
 def _revision(task: Path, message: str) -> str:
     digest = hashlib.sha256(message.encode())
@@ -120,8 +106,6 @@ class ProcessManager:
 
     def _resolve_profile(self, wb: WorkbenchManifest, explicit: str | None) -> ProfileConfig:
         name = (explicit or "").strip() or wb.default_profile
-        if not explicit and not self.config.profiles:
-            return ProfileConfig(name, "native_lite", 1.0, 900)
         if name not in self.config.profiles:
             raise ValueError(f"Unknown worker profile {name!r}; available: {sorted(self.config.profiles)}")
         return self.config.profiles[name]
@@ -132,22 +116,6 @@ class ProcessManager:
         if (h := self.config.harnesses.get(name)) is None or not h.enabled or not h.cmd:
             raise ValueError(f"Worker harness {name!r} is missing or disabled in kernel.toml")
         return h
-
-    def _prepare_work_dir(self, wb: WorkbenchManifest, work_dir: Path) -> None:
-        # A detached worktree can expose tracked credentials and symlinks,
-        # and links back to the original repository through .git.
-        def ignore(parent: str, names: list[str]) -> set[str]:
-            skipped = set()
-            for name in names:
-                path = Path(parent) / name
-                if (sensitive_path(Path(name)) or path.is_symlink() or path == wb.root / wb.secrets_dir
-                        or not (path.is_dir() or (path.is_file() and path.stat().st_nlink == 1))):
-                    skipped.add(name)
-            return skipped
-        shutil.copytree(wb.root, work_dir, ignore=ignore)
-        for name in ("AGENTS.md", "state.md"):
-            if (work_dir / name).is_file():
-                os.chmod(work_dir / name, 0o444)
 
     def _validate_verifier_cmd(self, verifier_cmd: str, wb_root: Path) -> list[str]:
         if not (argv := shlex.split(verifier_cmd)):
@@ -178,6 +146,7 @@ class ProcessManager:
 
     def _launch_run(self, run: _WorkerRun) -> None:
         run.thread = threading.Thread(target=self._supervise_worker, args=(run,), name=f"worker-{run.pid}", daemon=True)
+        self._handles = {pid: r for pid, r in self._handles.items() if not r.done_event.is_set()}
         self._handles[run.pid] = run
         run.thread.start()
 
@@ -208,8 +177,12 @@ class ProcessManager:
             last = db.conn.execute("SELECT MAX(CAST(SUBSTR(pid, 6) AS INTEGER)) FROM proc_table").fetchone()[0]
             pid, auth_tok = f"task_{(last or 0) + 1:04d}", secrets.token_hex(24)
             task_dir = self.config.home / "runtime" / "tasks" / pid
+            while task_dir.exists() or task_dir.is_symlink():
+                last = (last or 0) + 1
+                pid = f"task_{last + 1:04d}"
+                task_dir = task_dir.parent / pid
             work_dir, brief_path = task_dir / "work", task_dir / "brief.md"
-            task_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            task_dir.mkdir(parents=True, mode=0o700)
             tail = db.recent_ui_log(limit=max(1, self.config.root.ui_tail_messages))
             lref = f"lines {tail[0].id}..{tail[-1].id}" if tail else "lines 0..0"
             atomic_write_text(
@@ -244,7 +217,7 @@ class ProcessManager:
 
         def _on_escalate(kind: str, message: str, diff_path: str) -> None:
             run.escalated_state = "BLOCKED_APPROVAL" if kind == "approval" else "BLOCKED_QUESTION"
-            _kill_process_group(run.proc)
+            stop_group(run.proc)
             detail = message + (f" (diff: {diff_path})" if diff_path else "")
             with self._open_db() as db:
                 db.transition(run.pid, run.escalated_state, detail)
@@ -257,7 +230,9 @@ class ProcessManager:
         run.broker = broker
         try:
             if not run.work_dir.exists():
-                self._prepare_work_dir(run.wb, run.work_dir)
+                copy_workspace(run.wb.root, run.work_dir, {run.wb.root / run.wb.secrets_dir})
+            if run.killed_event.is_set():
+                return
             scratch.mkdir(mode=0o700, exist_ok=True)
             broker.start()
             sid, prompt, last_out = run.initial_sid, run.initial_prompt, ""
@@ -313,6 +288,8 @@ class ProcessManager:
         self, run: _WorkerRun, sock_path: Path, scratch: Path, t_scrub: SecretScrubber,
         prompt: str, sid: str, use_resume: bool,
     ) -> tuple[int, str, str, str]:
+        if run.deadline_ts <= time.time():
+            return 124, "", sid, "deadline_exceeded"
         if run.harness_cfg is None:
             try:
                 req = LLMRequest("AgentOS native_lite worker.", "", (ChatMessage(role="user", content=prompt),))
@@ -326,7 +303,9 @@ class ProcessManager:
             except Exception as exc:
                 return 1, self.scrubber.scrub(str(exc)), sid, "native_lite_error"
         r_cmd = run.harness_cfg.resume_cmd
-        tmpl = r_cmd if (use_resume and r_cmd and (sid or "{sid}" not in " ".join(r_cmd))) else run.harness_cfg.cmd
+        if use_resume and (not r_cmd or (not sid and "{sid}" in " ".join(r_cmd))):
+            return 1, "", sid, "missing_resume_command_or_session"
+        tmpl = r_cmd if use_resume else run.harness_cfg.cmd
         argv = [p.replace("{prompt}", prompt).replace("{sid}", sid) for p in tmpl]
         if (rem := run.deadline_ts - time.time()) <= 0:
             return 124, "Deadline exceeded", sid, "deadline_exceeded"
@@ -339,19 +318,19 @@ class ProcessManager:
             env["OPENAI_BASE_URL"] = run.profile.base_url
         if run.profile.model:
             env["AGENTOS_WORKER_MODEL"] = run.profile.model
-        if run.wb.sandbox == "bwrap":
-            argv = worker_command(argv, run.work_dir, env, socket=sock_path)
+        argv = (worker_command(argv, run.work_dir, env, socket=sock_path)
+                if run.wb.sandbox == "bwrap" else guarded(argv))
         proc = subprocess.Popen(
             argv, cwd=str(run.work_dir), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, start_new_session=True,
         )
         run.proc = proc
         if run.killed_event.is_set():
-            _kill_process_group(proc)
+            stop_group(proc)
         timed_out = threading.Event()
         def expire() -> None:
             timed_out.set()
-            _kill_process_group(proc)
+            stop_group(proc)
         timer = threading.Timer(rem, expire)
         timer.daemon = True
         timer.start()
@@ -366,7 +345,7 @@ class ProcessManager:
                         total += len(raw_ln)
                         if len(raw_ln) > 262144 or total > 4_194_304:
                             breach = "output_limit"
-                            _kill_process_group(proc)
+                            stop_group(proc)
                             break
                         clean_ln = self.scrubber.scrub(t_scrub.scrub(raw_ln.rstrip("\n")))
                         fh.write(clean_ln + "\n")
@@ -377,7 +356,7 @@ class ProcessManager:
                         tot_t, tot_c = self._add_usage(run.pid, t_d, c_d, sid)
                         if tot_t > run.max_tokens or tot_c > run.profile.max_cost_usd:
                             breach = "budget_exceeded"
-                            _kill_process_group(proc)
+                            stop_group(proc)
                             break
             rc = proc.wait()
         finally:
@@ -385,7 +364,7 @@ class ProcessManager:
             run.proc = None
             if proc.stdout:
                 proc.stdout.close()
-            _kill_process_group(proc)
+            stop_group(proc)
         if timed_out.is_set():
             return 124, "\n".join(texts), sid, "deadline_exceeded"
         return rc, "\n".join(texts).strip(), sid, breach
@@ -406,24 +385,16 @@ class ProcessManager:
     def _run_verifier(self, run: _WorkerRun, scratch: Path, t_scrub: SecretScrubber) -> tuple[bool, str]:
         self._db_exec(
             "UPDATE proc_table SET state = 'VERIFYING', heartbeat_at = ? WHERE pid=? AND state='RUNNING'",
-                    (utc_now_iso(), run.pid)
+            (utc_now_iso(), run.pid)
         )
         argv, env = shlex.split(run.verifier_cmd), build_sanitized_env(scratch)
         if run.wb.sandbox == "bwrap":
             argv = worker_command(argv, run.work_dir, env, socket=None)
         if run.killed_event.is_set() or run.deadline_ts <= time.time():
             raise TimeoutError("deadline_exceeded")
-        proc = subprocess.Popen(argv, cwd=run.work_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        run.proc = proc
-        try:
-            if run.killed_event.is_set():
-                _kill_process_group(proc)
-            out = proc.communicate(timeout=min(120, run.deadline_ts - time.time()))[0]
-            return proc.returncode == 0, self.scrubber.scrub(t_scrub.scrub(out))[:4000]
-        finally:
-            run.proc = None
-            _kill_process_group(proc)
+        rc, output = capture(argv, run.work_dir, env, min(120, run.deadline_ts - time.time()),
+                             cancelled=run.killed_event)
+        return rc == 0, self.scrubber.scrub(t_scrub.scrub(output))[:4000]
 
     def _finalize_task(self, pid: str, task_dir: Path, final_state: str, result_body: str) -> None:
         body = self.scrubber.scrub(result_body).strip()
@@ -448,7 +419,9 @@ class ProcessManager:
             if row["state"] == "BLOCKED_APPROVAL":
                 if not operator or act not in {"review", "approve"} or not self.wait_unlocked(pid):
                     raise ValueError("Only the operator can review and approve a stopped task")
-                revision = _revision(task_dir, row["blocked_reason"] + row["auth_token"])
+                manifest = WorkbenchManifest.load_optional(row["workbench"], self.config.mounts[row["workbench"]])
+                policy = repr((manifest, self.config.security, self.config.harnesses, self.config.profiles))
+                revision = _revision(task_dir, row["blocked_reason"] + row["auth_token"] + policy)
                 if act == "review":
                     return f"{row['blocked_reason']}\nRevision: {revision}\nExpires: {row['deadline_at']}"
                 if clean_payload != revision or datetime.fromisoformat(row["deadline_at"]) <= datetime.now(UTC):
@@ -479,6 +452,8 @@ class ProcessManager:
                 profile = self._resolve_profile(wb, str(row["profile"]))
                 harness_cfg = self._resolve_harness(str(row["harness"]))
                 dl_dt = datetime.now(UTC) + timedelta(seconds=profile.timeout_sec)
+                if harness_cfg and not harness_cfg.resume_cmd:
+                    raise ValueError("No resume command configured")
                 token = secrets.token_hex(24)
                 atomic_write_text(inbox_p, f"{prev}[{utc_now_iso()}] RESUME: {clean_payload}\n")
                 db.conn.execute(
@@ -505,7 +480,9 @@ class ProcessManager:
                 raise ValueError(f"Unknown or inactive process: {pid}")
             if (run := self._handles.get(pid)) and not run.done_event.is_set():
                 run.killed_event.set()
-                _kill_process_group(run.proc)
+                stop_group(run.proc)
+                if run.broker:
+                    run.broker.close()
         return f"Killed {pid}."
 
     def wait(self, pid: str, timeout: float = 10.0) -> bool:
@@ -519,7 +496,7 @@ class ProcessManager:
         for run in runs:
             if not run.done_event.is_set():
                 run.killed_event.set()
-                _kill_process_group(run.proc)
+                stop_group(run.proc)
         with self._open_db() as db:
             for run in runs:
                 if run.thread:

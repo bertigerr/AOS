@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 import stat
-import subprocess
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote, quote_plus
 
 from agentos.config import WorkbenchManifest
+from agentos.guard import capture
 
 REDACTED = "***REDACTED***"
 MIN_SECRET_LEN = 6
@@ -219,36 +219,19 @@ def _check_command_excludes_secrets_dirs(cmd: str, forbidden_names: Iterable[str
         if re.search(rf"{boundary}{re.escape(stem)}{tail}", cmd) or name in cmd:
             raise SandboxViolationError(f"Direct access to secrets directory '{name}' is forbidden in bash syscall.")
 
-def _build_bwrap_argv(
-    cmd: str, *, bash_bin: str, cwd: Path, scratch_home: Path, agentos_home: Path, hidden_dirs: Iterable[Path]
-) -> list[str]:
-    bwrap_bin = shutil.which("bwrap")
-    if bwrap_bin is None:
-        raise SandboxViolationError("bwrap binary is not installed; refusing to fall back to unsandboxed bash.")
-    home_resolved = agentos_home.resolve()
-    tmp_root = Path(tempfile.gettempdir()).resolve()
-    sandbox_scratch = f"{tmp_root}/aos-scratch"
-    argv = [
-        bwrap_bin, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", str(tmp_root), "--dir",
-        sandbox_scratch, "--tmpfs", str(home_resolved)]
-    seen = {tmp_root, home_resolved}
-    for h_dir in hidden_dirs:
-        resolved = h_dir.resolve()
-        if resolved not in seen and resolved.is_dir():
-            argv.extend(["--tmpfs", str(resolved)])
-            seen.add(resolved)
-    cwd_resolved = cwd.resolve()
-    target_chdir = (
-        sandbox_scratch
-        if (cwd_resolved == scratch_home.resolve() or cwd_resolved.is_relative_to(home_resolved))
-        else str(cwd_resolved)
-    )
-    argv.extend(
-        [
-            "--setenv", "HOME", sandbox_scratch, "--setenv", "TMPDIR", sandbox_scratch, "--unshare-all",
-            "--die-with-parent", "--chdir", target_chdir, "--", bash_bin, "-c", cmd]
-    )
-    return argv
+def copy_workspace(source: Path, work: Path, hidden: set[Path]) -> None:
+    def ignore(parent: str, names: list[str]) -> set[str]:
+        skipped = set()
+        for name in names:
+            path = Path(parent) / name
+            if (sensitive_path(Path(name)) or path.is_symlink() or path in hidden
+                    or not (path.is_dir() or (path.is_file() and path.stat().st_nlink == 1))):
+                skipped.add(name)
+        return skipped
+    shutil.copytree(source, work, ignore=ignore)
+    for name in ("AGENTS.md", "state.md"):
+        if (work / name).is_file():
+            os.chmod(work / name, 0o444)
 
 def run_configured_bash(
     cmd: str, *, mode: str, cwd: Path, scratch_home: Path, agentos_home: Path, scrubber: SecretScrubber,
@@ -268,34 +251,30 @@ def run_configured_bash(
     scratch_home.mkdir(parents=True, exist_ok=True, mode=0o700)
     clamped = max(1, min(int(timeout_sec), 120))
     bash_bin = shutil.which("bash") or "/bin/bash"
+    env = build_sanitized_env(scratch_home)
+    argv = [bash_bin, "-c", cmd]
     if mode == "bwrap":
-        argv = _build_bwrap_argv(
-            cmd, bash_bin=bash_bin, cwd=cwd, scratch_home=scratch_home, agentos_home=agentos_home,
-            hidden_dirs=hidden_secret_dirs)
+        if not shutil.which("bwrap"):
+            raise SandboxViolationError("bwrap unavailable, refusing to fall back to the host.")
+        with tempfile.TemporaryDirectory(dir=agentos_home / "runtime") as directory:
+            work = Path(directory) / "work"
+            copy_workspace(cwd, work, {*hidden_secret_dirs, agentos_home})
+            argv = worker_command(argv, work, env, socket=None)
+            rc, output = capture(argv, work, env, clamped)
     else:
-        argv = [bash_bin, "-c", cmd]
-    try:
-        proc = subprocess.run(
-            argv, cwd=str(cwd), env=build_sanitized_env(scratch_home), stdin=subprocess.DEVNULL, capture_output=True,
-            text=True, timeout=clamped, check=False)
-    except subprocess.TimeoutExpired as exc:
-        p_out = exc.stdout if isinstance(exc.stdout, str) else ""
-        p_err = exc.stderr if isinstance(exc.stderr, str) else ""
-        out = f"{p_out}\n{p_err}".strip()
-        return BashResult(124, f"[timeout after {clamped}s]\n{scrubber.scrub(out)}".strip()[:MAX_OUTPUT_CHARS])
-    if mode == "bwrap" and proc.returncode != 0 and (proc.stderr or "").lstrip().startswith("bwrap:"):
-        err_msg = scrubber.scrub(proc.stderr.strip().splitlines()[0])
-        raise SandboxViolationError(f"OS bwrap sandbox unavailable ({err_msg}); refusing unsandboxed fallback.")
-    combined = scrubber.scrub("\n".join(p for p in (proc.stdout, proc.stderr) if p).strip())
+        rc, output = capture(argv, cwd, env, clamped)
+    combined = scrubber.scrub(output)
+    if mode == "bwrap" and rc and combined.startswith("bwrap:"):
+        raise SandboxViolationError(f"OS bwrap sandbox unavailable ({combined.splitlines()[0]}).")
     if len(combined) > MAX_OUTPUT_CHARS:
         combined = combined[:MAX_OUTPUT_CHARS] + "\n...[truncated by kernel]"
-    return BashResult(proc.returncode, combined)
+    return BashResult(rc, combined)
 
 def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: Path | None) -> list[str]:
     """Minimal Linux root. No host home, host /tmp, network or parent processes."""
     binary = shutil.which("bwrap")
     if not binary:
-        raise SandboxViolationError("bwrap unavailable. No host fallback.")
+        raise SandboxViolationError("bwrap unavailable, refusing to fall back to the host.")
     args = [binary, "--die-with-parent", "--unshare-all", "--new-session", "--dev", "/dev", "--proc", "/proc",
             "--tmpfs", "/scratch", "--dir", "/worker"]
     for path in ("/usr", "/bin", "/lib", "/lib64"):

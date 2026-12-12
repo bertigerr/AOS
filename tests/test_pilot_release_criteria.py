@@ -14,7 +14,7 @@ from agentos.cli import run_chat_cli
 from agentos.config import KernelConfig, atomic_write_text, init_agentos_home
 from agentos.daemon import KernelRuntime, RuntimeBusyError
 from agentos.llm import LLMRequest, LLMResponse, ToolCall, UsageStats
-from agentos.sandbox import SandboxViolationError, SecretScrubber, _build_bwrap_argv, run_configured_bash
+from agentos.sandbox import SandboxViolationError, SecretScrubber, run_configured_bash, worker_command
 
 
 class _ScriptedLLM:
@@ -244,20 +244,12 @@ def test_fs_read_denies_creds_and_symlinks_and_bwrap_fails_closed(
         assert all(tr.is_error is True for tr in results)
         assert "priv_signing_secret_909090" not in "\n".join(tr.output for tr in results)
 
-    # Verify bwrap argv masks AGENTOS_HOME and workbench .creds with empty tmpfs on read-only root
+    # The sandbox now starts with an empty root, exposing only a filtered copy and system binaries.
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else "/bin/bash")
-    bwrap_argv = _build_bwrap_argv(
-        "ls -la",
-        bash_bin="/bin/bash",
-        cwd=wb,
-        scratch_home=home / "runtime" / "scratch",
-        agentos_home=home,
-        hidden_dirs=[wb / ".creds"],
-    )
-    joined = " ".join(bwrap_argv)
-    assert "--ro-bind / /" in joined
-    assert f"--tmpfs {home.resolve()}" in joined
-    assert f"--tmpfs {(wb / '.creds').resolve()}" in joined
+    joined = " ".join(worker_command(["/bin/bash", "-c", "ls"], tmp_path / "copy", {}, socket=None))
+    assert "--ro-bind / /" not in joined
+    assert str(wb) not in joined and str(home) not in joined
+    assert f"--ro-bind {tmp_path / 'copy'} /work" in joined
     assert "--unshare-all" in joined
 
     # bwrap mode must fail closed (never fall back to host shell) when bwrap is missing or userns unavailable

@@ -32,10 +32,8 @@ SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 MAX_RPC_BYTES = 65_536
 EscalateCallback = Callable[[str, str, str], None]
 
-
 class BrokerError(RuntimeError):
     """Raised when `agentos-ctl` cannot complete an RPC with the supervisor socket."""
-
 
 def _open_unix_addr(sock_path: Path) -> tuple[str, int | None]:
     raw = str(sock_path)
@@ -44,25 +42,19 @@ def _open_unix_addr(sock_path: Path) -> tuple[str, int | None]:
     dir_fd = os.open(sock_path.parent, os.O_RDONLY | os.O_DIRECTORY)
     return f"/proc/self/fd/{dir_fd}/{sock_path.name}", dir_fd
 
-
 def _resolve_skill_entrypoint(skill_dir: Path, skill_name: str) -> Path:
     alt = skill_name.replace("-", "_")
     for rel in (
         f"scripts/{skill_name}.py", f"scripts/{alt}.py", "scripts/run.py", "run.py", "scripts/run.sh", "run.sh"
     ):
-        cand = skill_dir / rel
-        if cand.is_file() and not cand.is_symlink():
+        if (cand := skill_dir / rel).is_file() and not cand.is_symlink():
             return ensure_within_directory(cand, skill_dir)
-    scripts_dir = skill_dir / "scripts"
-    if scripts_dir.is_dir() and not scripts_dir.is_symlink():
-        found = [
-            p for p in sorted(scripts_dir.iterdir())
-            if not p.is_symlink() and p.is_file() and p.suffix in {".py", ".sh"}
-        ]
+    if (scripts_dir := skill_dir / "scripts").is_dir() and not scripts_dir.is_symlink():
+        found = [p for p in sorted(scripts_dir.iterdir())
+                 if not p.is_symlink() and p.is_file() and p.suffix in {".py", ".sh"}]
         if len(found) == 1:
             return ensure_within_directory(found[0], skill_dir)
     raise FileNotFoundError(f"No executable skill script found in {skill_dir}")
-
 
 class WorkerSocketBroker:
     """Per-worker Unix socket RPC server brokering `.creds/` skills and escalations out-of-process."""
@@ -77,8 +69,7 @@ class WorkerSocketBroker:
         self.pid, self.sock_path, self._auth_token = pid, sock_path, auth_token
         self.workbench, self.work_dir, self.scratch_home = workbench, work_dir, scratch_home
         self._base_secrets = tuple(base_secrets)
-        default_tb = Path(__file__).resolve().parents[2] / "toolbox"
-        self.toolbox_root = toolbox_root if toolbox_root is not None else default_tb
+        self.toolbox_root = toolbox_root or (Path(__file__).resolve().parents[2] / "toolbox")
         self._on_escalate = on_escalate
         self.skill_timeout_sec = max(1, min(skill_timeout_sec, 120))
         self._server_sock: socket.socket | None = None
@@ -160,15 +151,13 @@ class WorkerSocketBroker:
         if not SKILL_NAME_RE.match(skill_name):
             raise SandboxViolationError(f"Invalid skill name: {skill_name!r}")
         wb_skills_root = self.workbench.root / "skills"
-        wb_cand = wb_skills_root / skill_name
-        if wb_cand.exists():
+        if (wb_cand := wb_skills_root / skill_name).exists():
             if wb_cand.is_symlink() or not wb_cand.is_dir():
                 raise SandboxViolationError(f"Workbench skill {skill_name!r} must be a regular directory")
             return ensure_within_directory(wb_cand, wb_skills_root)
         if skill_name not in self.workbench.toolbox_allow:
             raise SandboxViolationError(f"Skill {skill_name!r} not in workbench and not permitted by toolbox.allow")
-        tb_cand = self.toolbox_root / skill_name
-        if tb_cand.is_symlink() or not tb_cand.is_dir():
+        if (tb_cand := self.toolbox_root / skill_name).is_symlink() or not tb_cand.is_dir():
             raise FileNotFoundError(f"Allowed toolbox skill {skill_name!r} is not installed")
         return ensure_within_directory(tb_cand, self.toolbox_root)
 
@@ -182,7 +171,6 @@ class WorkerSocketBroker:
             entrypoint = _resolve_skill_entrypoint(self._resolve_skill_dir(skill_name), skill_name)
         except (SandboxViolationError, FileNotFoundError, ValueError) as exc:
             return {"ok": False, "exit_code": 126, "output": scrubber.scrub(str(exc))}
-
         wb_runtime = (self.workbench.root / ".runtime").resolve()
         for d in (wb_runtime, self.work_dir, self.scratch_home):
             d.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -204,16 +192,13 @@ class WorkerSocketBroker:
         return {"ok": True, "exit_code": rc, "output": scrubbed}
 
     def _op_escalate(self, req: dict[str, Any]) -> dict[str, Any]:
-        kind = str(req.get("kind", "question")).strip().lower()
-        msg = str(req.get("message", "")).strip()
+        kind, msg = str(req.get("kind", "question")).strip().lower(), str(req.get("message", "")).strip()
         if kind not in {"question", "approval"} or not msg:
             return {"ok": False, "error": "invalid_escalation"}
         scrubber = SecretScrubber([*self._base_secrets, self._auth_token])
-        clean_msg, clean_diff = scrubber.scrub(msg), scrubber.scrub(str(req.get("diff_path", "")).strip())
         if self._on_escalate is not None:
-            self._on_escalate(kind, clean_msg, clean_diff)
+            self._on_escalate(kind, scrubber.scrub(msg), scrubber.scrub(str(req.get("diff_path", "")).strip()))
         return {"ok": True, "state": f"BLOCKED_{kind.upper()}"}
-
 
 def rpc_call(sock_path: Path, payload: dict[str, Any], *, timeout_sec: float = 125.0) -> dict[str, Any]:
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -237,7 +222,6 @@ def rpc_call(sock_path: Path, payload: dict[str, Any], *, timeout_sec: float = 1
         raise BrokerError("Unexpected reply type from supervisor broker")
     return parsed
 
-
 def build_ctl_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentos-ctl", description="AgentOS worker sandbox RPC client")
     parser.add_argument("--socket", default=None)
@@ -247,12 +231,10 @@ def build_ctl_parser() -> argparse.ArgumentParser:
     p_run.add_argument("skill_args", nargs=argparse.REMAINDER)
     p_esc = sub.add_parser("escalate", help="Pause worker and escalate a question or approval")
     p_esc.add_argument("--kind", choices=("question", "approval"), default=None)
-    p_esc.add_argument("--message", default=None)
-    p_esc.add_argument("--question", default=None)
-    p_esc.add_argument("--approval", default=None)
+    for opt in ("--message", "--question", "--approval"):
+        p_esc.add_argument(opt, default=None)
     p_esc.add_argument("--diff", default="")
     return parser
-
 
 def run_ctl(
     argv: Sequence[str], *, environ: dict[str, str] | None = None,
@@ -279,19 +261,18 @@ def run_ctl(
         if out_text:
             stdout.write(f"{out_text}\n")
         return int(resp.get("exit_code", 0) or 0)
-
-    if args.question:
-        kind, msg = "question", str(args.question)
-    elif args.approval:
-        kind, msg = "approval", str(args.approval)
-    else:
-        kind, msg = str(args.kind or "question"), str(args.message or "")
+    kind, msg = (
+        ("question", str(args.question)) if args.question
+        else ("approval", str(args.approval)) if args.approval
+        else (str(args.kind or "question"), str(args.message or ""))
+    )
     if not msg.strip():
         stderr.write("Error: escalate requires --question, --approval, or --message.\n")
         return 2
-    esc_req = {"auth_token": auth_val, "op": "escalate", "kind": kind, "message": msg, "diff_path": str(args.diff)}
     try:
-        resp = rpc_call(sock_path, esc_req)
+        resp = rpc_call(
+            sock_path, {"auth_token": auth_val, "op": "escalate", "kind": kind, "message": msg, "diff_path": args.diff}
+        )
     except BrokerError as exc:
         stderr.write(f"Error: {exc}\n")
         return 1
@@ -300,7 +281,6 @@ def run_ctl(
         return 1
     stdout.write(f"Escalated ({resp.get('state', 'BLOCKED')}).\n")
     return 0
-
 
 def main(argv: Sequence[str] | None = None) -> int:
     return run_ctl(sys.argv[1:] if argv is None else argv)

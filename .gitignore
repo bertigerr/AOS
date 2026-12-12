@@ -32,3 +32,6 @@ raw-docs/
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Local provider invocation example
+/gemini-api-curl-example.txt

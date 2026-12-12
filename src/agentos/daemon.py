@@ -1,4 +1,4 @@
-"""Single-threaded sequential ROOT Event Loop, single-owner lock, and Stage 1 syscall dispatcher."""
+"""Single-threaded sequential ROOT Event Loop, single-owner lock, and Stage 2 syscall dispatcher."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from agentos.config import KernelConfig, atomic_write_text, resolve_secret_ref
 from agentos.db import InboxEvent, KernelDB, utc_now_iso
 from agentos.llm import HttpLLMClient, LLMClient, ToolCall, ToolResult, ToolSpec
 from agentos.mmu import EpochMMU, RotationRecord
+from agentos.procmgr import ProcessManager
 from agentos.sandbox import (
     SandboxViolationError,
     SecretScrubber,
@@ -27,52 +28,41 @@ from agentos.sandbox import (
 )
 
 
-def make_tool_spec(name: str, description: str, props: dict[str, str], required: tuple[str, ...] = ()) -> ToolSpec:
+def _spec(name: str, desc: str, props: dict[str, str], req: tuple[str, ...] = ()) -> ToolSpec:
     schema: dict[str, Any] = {"type": "object", "properties": {k: {"type": v} for k, v in props.items()}}
-    if required:
-        schema["required"] = list(required)
-    return ToolSpec(name=name, description=description, input_schema=schema)
+    if req:
+        schema["required"] = list(req)
+    return ToolSpec(name=name, description=desc, input_schema=schema)
 
-
-FS_LIST_TOOL = make_tool_spec(
-    "fs_list", "Read-only directory listing inside a mounted workbench (or scratch workspace). Hides .creds/.",
-    {"workbench": "string", "path": "string"}
-)
-FS_READ_TOOL = make_tool_spec(
-    "fs_read",
-    "Read-only UTF-8 file reader bounded to a mounted workbench (or scratch workspace). Blocks .creds/.",
-    {"path": "string", "workbench": "string", "start_line": "integer", "max_lines": "integer"}, ("path",)
-)
-BWRAP_BASH_TOOL = make_tool_spec(
-    "bash",
-    "Execute a diagnostic command inside OS-enforced Linux bubblewrap (read-only FS, empty tmpfs over .creds/ & home).",
-    {"cmd": "string", "workbench": "string", "timeout": "integer"},
-    ("cmd",),
-)
-HOST_UNSANDBOXED_BASH_TOOL = make_tool_spec(
-    "bash", "Execute a command in UNSANDBOXED host bash with full operator permissions (no OS isolation).",
-    {"cmd": "string", "workbench": "string", "timeout": "integer"}, ("cmd",)
-)
-STATE_UPDATE_TOOL = make_tool_spec(
-    "state_update", "Atomically update local <workbench>/state.md without mutating the current ROOT prefix.",
-    {"workbench": "string", "new_state_md": "string"}, ("workbench", "new_state_md")
-)
-SESSION_ROTATE_TOOL = make_tool_spec(
-    "session_rotate", "Atomically write global/state.md (< 120 lines), archive current epoch, and reboot prefix.",
-    {"new_global_state_md": "string", "note": "string"}, ("new_global_state_md",)
-)
-
+FS_LIST_TOOL = _spec("fs_list", "Read-only dir listing inside workbench/scratch (hides .creds/).",
+                     {"workbench": "string", "path": "string"})
+FS_READ_TOOL = _spec("fs_read", "Read-only UTF-8 file reader bounded to workbench/scratch (blocks .creds/).",
+                     {"path": "string", "workbench": "string", "start_line": "integer", "max_lines": "integer"},
+                     ("path",))
+BWRAP_BASH_TOOL = _spec("bash", "Execute command inside Linux bwrap (RO FS, empty tmpfs over .creds/ & home).",
+                        {"cmd": "string", "workbench": "string", "timeout": "integer"}, ("cmd",))
+HOST_BASH_TOOL = _spec("bash", "Execute command in UNSANDBOXED host bash with operator permissions.",
+                       {"cmd": "string", "workbench": "string", "timeout": "integer"}, ("cmd",))
+STATE_UPDATE_TOOL = _spec("state_update", "Atomically update local <workbench>/state.md without touching Zone A/B.",
+                          {"workbench": "string", "new_state_md": "string"}, ("workbench", "new_state_md"))
+SESSION_ROTATE_TOOL = _spec("session_rotate", "Atomically write global/state.md (<120 lines), archive & reboot epoch.",
+                            {"new_global_state_md": "string", "note": "string"}, ("new_global_state_md",))
+PROC_SPAWN_TOOL = _spec("proc_spawn", "Asynchronously spawn an isolated CLI worker and return pid.",
+                        {"workbench": "string", "brief": "string", "brief_path": "string", "profile": "string"},
+                        ("workbench",))
+PROC_CTL_TOOL = _spec("proc_ctl", "Inspect or control worker: action in {'status', 'steer', 'resume', 'kill'}.",
+                      {"pid": "string", "action": "string", "payload": "string"}, ("pid", "action"))
+ESCALATE_TOOL = _spec("escalate", "Request explicit Pilot approval or decision before a sensitive action.",
+                      {"kind": "string", "message": "string", "diff_path": "string"}, ("kind", "message"))
 
 class RuntimeBusyError(RuntimeError):
     """Raised when another live KernelRuntime already holds the exclusive AGENTOS_HOME lock."""
-
 
 class HomeRuntimeLock:
     """Process-lifetime exclusive OS flock preventing split-brain EpochMMU mutations."""
 
     def __init__(self, fd: int, lock_path: Path) -> None:
-        self._fd: int | None = fd
-        self.lock_path = lock_path
+        self._fd, self.lock_path = fd, lock_path
 
     @classmethod
     def acquire(cls, home: Path, *, owner: str = "kernel") -> HomeRuntimeLock:
@@ -89,8 +79,7 @@ class HomeRuntimeLock:
             os.close(fd)
             if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
                 raise RuntimeBusyError(
-                    f"AgentOS home {home} is already owned by an active runtime ({holder}). "
-                    "Close the other CLI/Telegram process before opening a new runtime."
+                    f"AgentOS home {home} is already owned by an active runtime ({holder})."
                 ) from None
             raise
         meta = json.dumps({"pid": os.getpid(), "owner": owner, "acquired_at": utc_now_iso()}, ensure_ascii=False)
@@ -101,15 +90,12 @@ class HomeRuntimeLock:
         return cls(fd, lock_path)
 
     def release(self) -> None:
-        if self._fd is not None:
-            fd, self._fd = self._fd, None
-            try:
+        if getattr(self, "_fd", None) is not None:
+            fd = self._fd
+            self._fd = None  # type: ignore[assignment]
+            with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            finally:
-                os.close(fd)
-
+            os.close(fd)
 
 @dataclass(frozen=True, slots=True)
 class TurnResult:
@@ -120,7 +106,6 @@ class TurnResult:
     tool_calls_executed: int
     rotated_to_epoch: int | None = None
 
-
 class KernelRuntime:
     """Deterministic single-threaded ROOT supervisor loop (single-owner locked, P0 + P1..P3)."""
 
@@ -128,22 +113,21 @@ class KernelRuntime:
         self, config: KernelConfig, db: KernelDB, llm: LLMClient, *, mmu: EpochMMU | None = None,
         scrubber: SecretScrubber | None = None, max_tool_steps: int = 12,
         before_io_hook: Callable[[], None] | None = None, owner: str = "kernel",
-        _lock: HomeRuntimeLock | None = None, _owns_db: bool = True
+        _lock: HomeRuntimeLock | None = None, _owns_db: bool = True,
     ) -> None:
         self._lock = _lock if _lock is not None else HomeRuntimeLock.acquire(config.home, owner=owner)
         self._owns_db, self._closed = _owns_db, False
         try:
             self.config, self.db, self.llm = config, db, llm
-            if scrubber is not None:
-                self.scrubber = scrubber
-            else:
-                refs = (config.root.api_key_ref, config.telegram.bot_token_ref)
-                extra = [v for r in refs if (v := resolve_secret_ref(r, required=False))]
-                self.scrubber = SecretScrubber.from_environment_and_mounts(config.mounts, extra_secrets=extra)
+            refs = (config.root.api_key_ref, config.telegram.bot_token_ref)
+            extra = [v for r in refs if (v := resolve_secret_ref(r, required=False))]
+            self.scrubber = scrubber or SecretScrubber.from_environment_and_mounts(config.mounts, extra_secrets=extra)
             self.db.scrub_fn = self.scrubber.scrub
-            self.mmu = mmu if mmu is not None else EpochMMU(config, db)
-            self.max_tool_steps = max(1, max_tool_steps)
-            self._before_io_hook = before_io_hook
+            self.mmu = mmu or EpochMMU(config, db)
+            self.procmgr = ProcessManager(
+                config, self.scrubber, base_secrets=tuple(extra), llm_factory=lambda: self.llm
+            )
+            self.max_tool_steps, self._before_io_hook = max(1, max_tool_steps), before_io_hook
         except Exception:
             self._lock.release()
             raise
@@ -157,8 +141,7 @@ class KernelRuntime:
         except Exception:
             lock.release()
             raise
-        client = llm if llm is not None else HttpLLMClient(cfg.root)
-        return cls(cfg, db, client, owner=owner, _lock=lock, _owns_db=True)
+        return cls(cfg, db, llm or HttpLLMClient(cfg.root), owner=owner, _lock=lock, _owns_db=True)
 
     def __enter__(self) -> KernelRuntime:
         return self
@@ -170,6 +153,7 @@ class KernelRuntime:
         if not self._closed:
             self._closed = True
             try:
+                self.procmgr.shutdown(mark_interrupted=True)
                 if self._owns_db:
                     self.db.close()
             finally:
@@ -180,13 +164,11 @@ class KernelRuntime:
         if self.config.security.bash_mode == "bwrap":
             tools.append(BWRAP_BASH_TOOL)
         elif self.config.security.bash_mode == "host_unsandboxed":
-            tools.append(HOST_UNSANDBOXED_BASH_TOOL)
-        tools.extend((STATE_UPDATE_TOOL, SESSION_ROTATE_TOOL))
-        return tuple(tools)
+            tools.append(HOST_BASH_TOOL)
+        return (*tools, PROC_SPAWN_TOOL, PROC_CTL_TOOL, STATE_UPDATE_TOOL, SESSION_ROTATE_TOOL, ESCALATE_TOOL)
 
     def _release_wal_before_io(self) -> None:
-        if self.db.conn.in_transaction:
-            self.db.conn.commit()
+        self.db.conn.commit()
         if self._before_io_hook is not None:
             self._before_io_hook()
 
@@ -197,19 +179,15 @@ class KernelRuntime:
             if ev.event_type == "kill":
                 pid = str(payload.get("pid", "")).strip()
                 if pid:
-                    self.db.conn.execute(
-                        "UPDATE proc_table SET state = 'KILLED', blocked_reason = ? WHERE pid = ?",
-                        ("Killed by P0 supervisor interrupt", pid),
-                    )
-                    self.db.conn.commit()
+                    self.procmgr.kill(pid, reason="Killed by P0 supervisor interrupt")
                 notice = f"[P0 interrupt] Killed process {pid or 'unknown'}"
             elif ev.event_type == "hot_rotate":
-                state_p = self.config.home / "global" / "state.md"
-                cur_state = state_p.read_text(encoding="utf-8") if state_p.is_file() else ""
+                sp = self.config.home / "global" / "state.md"
+                cur = sp.read_text(encoding="utf-8") if sp.is_file() else ""
                 rec = self.mmu.rotate_epoch(
-                    self.scrubber.scrub(str(payload.get("new_global_state_md") or cur_state)),
-                    note=self.scrubber.scrub(str(payload.get("note", "P0 hot-rotate"))), reason="p0_hot_rotate",
-                    allow_emergency_clamp=True
+                    self.scrubber.scrub(str(payload.get("new_global_state_md") or cur)),
+                    note=self.scrubber.scrub(str(payload.get("note", "P0 hot-rotate"))),
+                    reason="p0_hot_rotate", allow_emergency_clamp=True,
                 )
                 notice = f"[P0 interrupt] Hot-rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}"
             else:
@@ -232,10 +210,8 @@ class KernelRuntime:
 
     def process_next_turn(self) -> TurnResult | None:
         self.process_p0_interrupts()
-        events = self.db.claim_pending_inbox(min_priority=1, max_priority=3, limit=16)
-        if not events:
+        if not (events := self.db.claim_pending_inbox(min_priority=1, max_priority=3, limit=16)):
             return None
-
         zone_c_checkpoint = len(self.mmu.zone_c)
         try:
             self.mmu.check_idle_ttl_rollover()
@@ -245,7 +221,6 @@ class KernelRuntime:
             oom_triggered = self.mmu.hard_oom_active
             total_tools, rotated_to, final_reply, last_clean, reply_logged = 0, None, "", "", False
             tools = self.active_tools()
-
             for _step in range(self.max_tool_steps):
                 self.process_p0_interrupts()
                 self._release_wal_before_io()
@@ -256,7 +231,6 @@ class KernelRuntime:
                 if not resp.tool_calls:
                     final_reply = last_clean
                     break
-
                 step_results: list[ToolResult] = []
                 for tc in resp.tool_calls:
                     self._release_wal_before_io()
@@ -264,9 +238,7 @@ class KernelRuntime:
                     total_tools += 1
                     if rot is not None:
                         rotated_to, reply_logged = rot.new_epoch_id, True
-                        final_reply = (
-                            last_clean or f"[Session rotated: epoch {rot.closed_epoch_id} -> {rot.new_epoch_id}]"
-                        )
+                        final_reply = last_clean or f"[Session rotated: epoch {rot.closed_epoch_id}->{rotated_to}]"
                         break
                     step_results.append(tr)
                 if rotated_to is not None:
@@ -274,18 +246,16 @@ class KernelRuntime:
                 self.mmu.append_tool_results(step_results)
             else:
                 final_reply = last_clean or "[kernel: max syscall steps reached for this turn]"
-
             if (oom_triggered or self.mmu.hard_oom_active) and rotated_to is None:
-                closing_epoch = self.mmu.epoch_id
-                final_reply = (
-                    f"{final_reply}\n[Kernel OOM guard rotated epoch {closing_epoch} -> {closing_epoch + 1}]".strip()
-                )
-                self.db.append_ui_log(
-                    sender="assistant", channel=reply_channel, epoch_id=closing_epoch, content=final_reply
-                )
+                ce = self.mmu.epoch_id
+                final_reply = f"{final_reply}\n[Kernel OOM guard rotated epoch {ce} -> {ce + 1}]".strip()
+                self.db.append_ui_log(sender="assistant", channel=reply_channel, epoch_id=ce, content=final_reply)
+                sp = self.config.home / "global" / "state.md"
+                cur = sp.read_text(encoding="utf-8") if sp.is_file() else ""
+                rotated_to = self.mmu.rotate_epoch(
+                    cur, note="Emergency OOM fallback", reason="hard_oom_fallback", allow_emergency_clamp=True
+                ).new_epoch_id
                 reply_logged = True
-                rotated_to = self._emergency_oom_rotate().new_epoch_id
-
             if not reply_logged:
                 self.db.append_ui_log(
                     sender="assistant", channel=reply_channel, epoch_id=self.mmu.epoch_id, content=final_reply
@@ -321,35 +291,6 @@ class KernelRuntime:
             sections.append("<inbox_events>\n" + "\n".join(bg_chunks) + "\n</inbox_events>")
         return reply_channel, "\n\n".join(sections)
 
-    def _emergency_oom_rotate(self) -> RotationRecord:
-        state_p = self.config.home / "global" / "state.md"
-        existing = state_p.read_text(encoding="utf-8") if state_p.is_file() else ""
-        return self.mmu.rotate_epoch(
-            existing, note="Emergency OOM fallback", reason="hard_oom_fallback", allow_emergency_clamp=True
-        )
-
-    def _execute_syscall(
-        self, tc: ToolCall, *, reply_channel: str, closing_text: str
-    ) -> tuple[ToolResult, RotationRecord | None]:
-        try:
-            if tc.name == "fs_list":
-                return ToolResult(tc.call_id, tc.name, self._syscall_fs_list(tc.arguments), False), None
-            if tc.name == "fs_read":
-                return ToolResult(tc.call_id, tc.name, self._syscall_fs_read(tc.arguments), False), None
-            if tc.name == "bash":
-                out, is_err = self._syscall_bash(tc.arguments)
-                return ToolResult(tc.call_id, tc.name, out, is_err), None
-            if tc.name == "state_update":
-                return ToolResult(tc.call_id, tc.name, self._syscall_state_update(tc.arguments), False), None
-            if tc.name == "session_rotate":
-                rec = self._syscall_session_rotate(tc.arguments, reply_channel=reply_channel, closing_text=closing_text)
-                return ToolResult(
-                    tc.call_id, tc.name, f"Rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}", False
-                ), rec
-            return ToolResult(tc.call_id, tc.name, f"Unknown syscall: {tc.name!r}", True), None
-        except (ValueError, SandboxViolationError, OSError) as exc:
-            return ToolResult(tc.call_id, tc.name, f"Error: {self.scrubber.scrub(str(exc))}", True), None
-
     def _resolve_mounted_workbench(self, workbench_id: str) -> Path:
         wb_key = workbench_id.strip()
         if wb_key not in self.config.mounts:
@@ -362,37 +303,83 @@ class KernelRuntime:
     def _resolve_fs_scope(self, wb_arg: Any) -> tuple[Path, tuple[Path, ...]]:
         scratch = self.config.home / "runtime" / "scratch"
         scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
-        all_secret_dirs = [resolve_workbench_secrets_dir(p) for p in self.config.mounts.values()]
+        all_s = [resolve_workbench_secrets_dir(p) for p in self.config.mounts.values()]
         if wb_arg is not None and str(wb_arg).strip():
-            return self._resolve_mounted_workbench(str(wb_arg)), tuple([self.config.home, *all_secret_dirs])
-        return scratch, tuple(all_secret_dirs)
+            return self._resolve_mounted_workbench(str(wb_arg)), (self.config.home, *all_s)
+        return scratch, tuple(all_s)
 
-    def _syscall_fs_list(self, args: dict[str, Any]) -> str:
-        base, excluded = self._resolve_fs_scope(args.get("workbench"))
-        return safe_list_dir(base, str(args.get("path", ".") or "."), excluded_dirs=excluded, scrubber=self.scrubber)
-
-    def _syscall_fs_read(self, args: dict[str, Any]) -> str:
-        base, excluded = self._resolve_fs_scope(args.get("workbench"))
-        return safe_read_file(
-            base, str(args.get("path", "")), excluded_dirs=excluded, scrubber=self.scrubber,
-            start_line=int(args.get("start_line", 1) or 1), max_lines=int(args.get("max_lines", 200) or 200)
-        )
+    def _execute_syscall(
+        self, tc: ToolCall, *, reply_channel: str, closing_text: str
+    ) -> tuple[ToolResult, RotationRecord | None]:
+        a = tc.arguments
+        try:
+            if tc.name == "fs_list":
+                b, ex = self._resolve_fs_scope(a.get("workbench"))
+                out = safe_list_dir(b, str(a.get("path", ".") or "."), excluded_dirs=ex, scrubber=self.scrubber)
+                return ToolResult(tc.call_id, tc.name, out, False), None
+            if tc.name == "fs_read":
+                b, ex = self._resolve_fs_scope(a.get("workbench"))
+                out = safe_read_file(
+                    b, str(a.get("path", "")), excluded_dirs=ex, scrubber=self.scrubber,
+                    start_line=int(a.get("start_line", 1) or 1), max_lines=int(a.get("max_lines", 200) or 200),
+                )
+                return ToolResult(tc.call_id, tc.name, out, False), None
+            if tc.name == "bash":
+                out, is_err = self._syscall_bash(a)
+                return ToolResult(tc.call_id, tc.name, out, is_err), None
+            if tc.name == "proc_spawn":
+                return ToolResult(tc.call_id, tc.name, self._syscall_proc_spawn(a), False), None
+            if tc.name == "proc_ctl":
+                out = self.procmgr.control(str(a.get("pid", "")), str(a.get("action", "")), str(a.get("payload") or ""))
+                return ToolResult(tc.call_id, tc.name, out, False), None
+            if tc.name == "escalate":
+                kind = str(a.get("kind", "approval")).strip().lower()
+                msg = self.scrubber.scrub(str(a.get("message", "")).strip())
+                diff = self.scrubber.scrub(str(a.get("diff_path", "")).strip())
+                if kind not in {"question", "approval"} or not msg:
+                    raise ValueError("escalate requires kind in {'question', 'approval'} and non-empty message")
+                notice = f"[ESCALATE:{kind.upper()}] {msg}" + (f" (diff: {diff})" if diff else "")
+                self.db.append_ui_log(sender="system_notice", channel="kernel", epoch_id=self.mmu.epoch_id,
+                                      content=notice)
+                return ToolResult(tc.call_id, tc.name, f"Recorded {kind} escalation for Pilot review.", False), None
+            if tc.name == "state_update":
+                return ToolResult(tc.call_id, tc.name, self._syscall_state_update(a), False), None
+            if tc.name == "session_rotate":
+                rec = self._syscall_session_rotate(a, reply_channel=reply_channel, closing_text=closing_text)
+                msg = f"Rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}"
+                return ToolResult(tc.call_id, tc.name, msg, False), rec
+            return ToolResult(tc.call_id, tc.name, f"Unknown syscall: {tc.name!r}", True), None
+        except (ValueError, SandboxViolationError, OSError) as exc:
+            return ToolResult(tc.call_id, tc.name, f"Error: {self.scrubber.scrub(str(exc))}", True), None
 
     def _syscall_bash(self, args: dict[str, Any]) -> tuple[str, bool]:
         scratch = self.config.home / "runtime" / "scratch"
-        cwd, secrets_dir_name = scratch, ".creds"
-        secret_paths = [resolve_workbench_secrets_dir(p) for p in self.config.mounts.values()]
-        wb_arg = args.get("workbench")
-        if wb_arg is not None and str(wb_arg).strip():
+        cwd, s_name = scratch, ".creds"
+        s_paths = [resolve_workbench_secrets_dir(p) for p in self.config.mounts.values()]
+        if (wb_arg := args.get("workbench")) is not None and str(wb_arg).strip():
             cwd = self._resolve_mounted_workbench(str(wb_arg))
-            secrets_dir_name = resolve_workbench_secrets_dir(cwd).name
+            s_name = resolve_workbench_secrets_dir(cwd).name
         res = run_configured_bash(
             str(args.get("cmd", "")), mode=self.config.security.bash_mode, cwd=cwd, scratch_home=scratch,
-            agentos_home=self.config.home, scrubber=self.scrubber, hidden_secret_dirs=secret_paths,
-            secrets_dir_name=secrets_dir_name, extra_forbidden_dirs={p.name for p in secret_paths},
-            timeout_sec=int(args.get("timeout", 30) or 30)
+            agentos_home=self.config.home, scrubber=self.scrubber, hidden_secret_dirs=s_paths,
+            secrets_dir_name=s_name, extra_forbidden_dirs={p.name for p in s_paths},
+            timeout_sec=int(args.get("timeout", 30) or 30),
         )
         return f"[exit_code={res.exit_code}]\n{res.output}".rstrip(), res.exit_code != 0
+
+    def _syscall_proc_spawn(self, args: dict[str, Any]) -> str:
+        wb_id = str(args.get("workbench", "")).strip()
+        if "verifier_cmd" in args:
+            raise ValueError("Only a workbench manifest can configure a verifier")
+        brief = str(args.get("brief") or "").strip()
+        if not brief and (path := args.get("brief_path")):
+            base, excluded = self._resolve_fs_scope(wb_id)
+            brief = safe_read_file(base, str(path), excluded_dirs=excluded, scrubber=self.scrubber, max_lines=400)
+        pid = self.procmgr.spawn(
+            workbench_id=wb_id, brief_text=brief, parent_epoch=self.mmu.epoch_id,
+            profile_name=str(args["profile"]) if args.get("profile") else None,
+        )
+        return json.dumps({"pid": pid, "state": "RUNNING"}, ensure_ascii=False)
 
     def _syscall_state_update(self, args: dict[str, Any]) -> str:
         wb_id = str(args.get("workbench", "")).strip()
@@ -400,12 +387,11 @@ class KernelRuntime:
             raise ValueError("state_update requires 'workbench' and 'new_state_md'")
         new_content = self.scrubber.scrub(str(args["new_state_md"])).rstrip() + "\n"
         wb_root = self._resolve_mounted_workbench(wb_id)
-        raw_state_path = wb_root / "state.md"
-        if raw_state_path.is_symlink():
+        if (raw_state := wb_root / "state.md").is_symlink():
             raise SandboxViolationError("Refusing to write workbench state.md through a symlink.")
-        target = ensure_within_directory(raw_state_path, wb_root)
-        secrets_dir = resolve_workbench_secrets_dir(wb_root)
-        if target == secrets_dir or target.is_relative_to(secrets_dir):
+        target = ensure_within_directory(raw_state, wb_root)
+        s_dir = resolve_workbench_secrets_dir(wb_root)
+        if target == s_dir or target.is_relative_to(s_dir):
             raise SandboxViolationError("state.md cannot resolve inside workbench secrets_dir.")
         atomic_write_text(target, new_content, mode=0o600)
         return f"Updated {wb_id}/state.md ({len(new_content.splitlines())} lines)."
@@ -415,16 +401,15 @@ class KernelRuntime:
             raise ValueError("session_rotate requires 'new_global_state_md'")
         raw_global = self.scrubber.scrub(str(args["new_global_state_md"]))
         _ = self.mmu.normalize_global_state(raw_global)
-        closing_epoch = self.mmu.epoch_id
-        reply_for_log = closing_text or f"[Session rotated: epoch {closing_epoch} -> {closing_epoch + 1}]"
-        self.db.append_ui_log(sender="assistant", channel=reply_channel, epoch_id=closing_epoch, content=reply_for_log)
+        ce = self.mmu.epoch_id
+        self.db.append_ui_log(
+            sender="assistant", channel=reply_channel, epoch_id=ce,
+            content=closing_text or f"[Session rotated: epoch {ce} -> {ce + 1}]",
+        )
         reason = "hard_oom_rotate" if self.mmu.hard_oom_active else "session_rotate"
         return self.mmu.rotate_epoch(raw_global, note=self.scrubber.scrub(str(args.get("note", ""))), reason=reason)
 
-
 def _parse_json_dict(raw: str) -> dict[str, Any]:
-    if not raw.strip():
-        return {}
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:

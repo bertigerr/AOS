@@ -17,21 +17,17 @@ MAX_TELEGRAM_TEXT_LEN = 4000
 OFFSET_META_KEY = "telegram_update_offset"
 PENDING_REPLY_META_KEY = "telegram_pending_reply"
 
-
 class TelegramError(RuntimeError):
     """Raised on Telegram Bot API failures without exposing the bot credential."""
-
 
 def _redact_cred(text: str, cred: str) -> str:
     if not cred:
         return text
     return text.replace(cred, "***REDACTED***").replace(quote(cred, safe=""), "***REDACTED***")
 
-
 def split_telegram_chunks(text: str, *, max_len: int = MAX_TELEGRAM_TEXT_LEN) -> list[str]:
-    cleaned = text.strip() or "(empty reply)"
     chunks: list[str] = []
-    remaining = cleaned
+    remaining = text.strip() or "(empty reply)"
     while len(remaining) > max_len:
         cut = remaining.rfind("\n", 0, max_len)
         cut = max_len if cut <= 0 else cut
@@ -40,7 +36,6 @@ def split_telegram_chunks(text: str, *, max_len: int = MAX_TELEGRAM_TEXT_LEN) ->
     if remaining:
         chunks.append(remaining)
     return chunks
-
 
 def _load_pending_reply(runtime: KernelRuntime) -> dict[str, Any] | None:
     raw = runtime.db.get_meta(PENDING_REPLY_META_KEY, "")
@@ -54,13 +49,10 @@ def _load_pending_reply(runtime: KernelRuntime) -> dict[str, Any] | None:
         return None
     return parsed
 
-
 def _advance_offset(runtime: KernelRuntime, next_offset: int) -> None:
-    cur_raw = runtime.db.get_meta(OFFSET_META_KEY, "0")
-    cur = int(cur_raw) if cur_raw is not None else 0
+    cur = int(runtime.db.get_meta(OFFSET_META_KEY) or 0)
     if next_offset > cur:
         runtime.db.set_meta(OFFSET_META_KEY, str(next_offset))
-
 
 class TelegramPoller:
     """Long-polling Telegram bridge (`getUpdates` / `sendMessage`) over stdlib HTTPS."""
@@ -86,7 +78,6 @@ class TelegramPoller:
             status, raw = self._transport("POST", url, {"content-type": "application/json"}, body, http_timeout)
         except LLMError as exc:
             raise TelegramError(f"Telegram network failure during {method}: {_redact_cred(str(exc), cred)}") from None
-
         text = _redact_cred(raw.decode("utf-8", errors="replace"), cred)
         if not (200 <= status < 300):
             raise TelegramError(f"Telegram HTTP {status} on {method}: {text[:200]}")
@@ -126,19 +117,14 @@ class TelegramPoller:
             self._deliver_and_commit_offset(
                 runtime, upd_id=int(pending["update_id"]), chat_id=int(pending["chat_id"]),
                 chunks=[str(c) for c in pending["chunks"]], sent_chunks=int(pending.get("sent_chunks", 0) or 0),
-                persist_outbox=True
-            )
+                persist_outbox=True)
             handled += 1
-
-        raw_offset = runtime.db.get_meta(OFFSET_META_KEY, "0")
-        offset = int(raw_offset) if raw_offset is not None else 0
+        offset = int(runtime.db.get_meta(OFFSET_META_KEY) or 0)
         updates = self._call_api(
             "getUpdates", {"offset": offset, "timeout": self.poll_timeout_sec, "allowed_updates": ["message"]},
-            http_timeout=float(self.poll_timeout_sec + 10)
-        )
+            http_timeout=float(self.poll_timeout_sec + 10))
         if not isinstance(updates, list):
             return handled
-
         for item in updates:
             if not isinstance(item, Mapping):
                 continue
@@ -157,7 +143,6 @@ class TelegramPoller:
             if not user_text:
                 _advance_offset(runtime, upd_id + 1)
                 continue
-
             try:
                 turn = runtime.handle_user_message(user_text, channel="telegram")
                 chunks = split_telegram_chunks(turn.reply_text)
@@ -165,11 +150,9 @@ class TelegramPoller:
             except (LLMError, ValueError):
                 chunks = ["[kernel: temporary LLM error; please retry]"]
                 persist_outbox = False
-
             self._deliver_and_commit_offset(
                 runtime, upd_id=upd_id, chat_id=self.config.allowed_user_id, chunks=chunks, sent_chunks=0,
-                persist_outbox=persist_outbox
-            )
+                persist_outbox=persist_outbox)
             handled += 1
         return handled
 

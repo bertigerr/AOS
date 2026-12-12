@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -55,9 +57,17 @@ def _repo_root() -> Path:
 
 
 def _iter_repo_files(repo_root: Path) -> list[Path]:
+    # A local ignored credential file must never be read. Staged/tracked files
+    # are not ignored by git check-ignore and still fail the filename check.
+    git = shutil.which("git")
+    local_env = git and (repo_root / ".git").exists() and subprocess.run(
+        [git, "check-ignore", "-q", "--", ".env"], cwd=repo_root, check=False
+    ).returncode == 0
     collected: list[Path] = []
     for path in repo_root.rglob("*"):
         rel_parts = path.relative_to(repo_root).parts
+        if rel_parts == (".env",) and local_env:
+            continue
         if any(part in SKIP_DIRS for part in rel_parts):
             continue
         if path.is_file():

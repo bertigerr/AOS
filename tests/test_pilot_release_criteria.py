@@ -93,7 +93,8 @@ def test_clean_install_multi_turn_restart_continuation_and_second_interface_refu
         assert "v2 token migration plan" in r1.reply_text
         # Default bash_mode='disabled' must NOT expose bash tool to the model
         exposed_names = {t.name for t in llm_session_1.requests[0].tools}
-        assert exposed_names == {"fs_list", "fs_read", "state_update", "session_rotate"}
+        assert "bash" not in exposed_names
+        assert {"fs_list", "fs_read", "proc_spawn", "proc_ctl", "state_update", "session_rotate"} <= exposed_names
         # fs_list output must hide .creds and symlinks into .creds
         fs_list_out = llm_session_1.requests[1].messages[-1].tool_results[0].output
         assert ".creds" not in fs_list_out

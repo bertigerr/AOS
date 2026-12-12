@@ -51,10 +51,8 @@ END;
 CREATE TABLE IF NOT EXISTS kernel_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
-
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
-
 
 @dataclass(frozen=True, slots=True)
 class UILogEntry:
@@ -65,7 +63,6 @@ class UILogEntry:
     epoch_id: int
     content: str
 
-
 @dataclass(frozen=True, slots=True)
 class InboxEvent:
     id: int
@@ -75,7 +72,6 @@ class InboxEvent:
     payload: str
     status: str
     created_at: str
-
 
 class KernelDB:
     """Deterministic SQLite WAL store. Commits every write transaction immediately before I/O."""
@@ -88,8 +84,7 @@ class KernelDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         self.conn.row_factory = sqlite3.Row
-        if self.db_path.exists():
-            os.chmod(self.db_path, 0o600)
+        os.chmod(self.db_path, 0o600)
         for pragma in (
             "journal_mode=WAL", "synchronous=NORMAL", "foreign_keys=ON", "busy_timeout=5000", "secure_delete=ON"
         ):
@@ -115,8 +110,7 @@ class KernelDB:
         self.conn.close()
 
     def journal_mode(self) -> str:
-        row = self.conn.execute("PRAGMA journal_mode;").fetchone()
-        return str(row[0]).lower() if row is not None else ""
+        return str(self.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
 
     def get_meta(self, key: str, default: str | None = None) -> str | None:
         row = self.conn.execute("SELECT value FROM kernel_meta WHERE key = ?", (key,)).fetchone()
@@ -126,13 +120,11 @@ class KernelDB:
         clean_val = self.scrub_fn(value) if self.scrub_fn is not None else value
         self.conn.execute(
             "INSERT INTO kernel_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, clean_val),
-        )
+            (key, clean_val))
         self.conn.commit()
 
     def current_epoch_id(self) -> int:
-        raw = self.get_meta("current_epoch_id", "1")
-        return int(raw) if raw is not None else 1
+        return int(self.get_meta("current_epoch_id") or 1)
 
     def set_current_epoch_id(self, epoch_id: int) -> None:
         if epoch_id < 1:
@@ -146,8 +138,7 @@ class KernelDB:
         stamp = ts or utc_now_iso()
         cur = self.conn.execute(
             "INSERT INTO ui_log(ts, sender, channel, epoch_id, content) VALUES (?, ?, ?, ?, ?)",
-            (stamp, sender, channel, epoch_id, clean_content),
-        )
+            (stamp, sender, channel, epoch_id, clean_content))
         self.conn.commit()
         entry = UILogEntry(int(cur.lastrowid or 0), stamp, sender, channel, epoch_id, clean_content)
         if self.ui_log_jsonl_path is not None:
@@ -183,38 +174,22 @@ class KernelDB:
         return int(cur.lastrowid or 0)
 
     def claim_pending_inbox(self, *, min_priority: int = 0, max_priority: int = 3, limit: int = 32) -> list[InboxEvent]:
-        if self.conn.in_transaction:
-            self.conn.commit()
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self.conn:
             rows = self.conn.execute(
-                "SELECT id, priority, source, event_type, payload, 'PROCESSING' AS status, created_at FROM inbox_queue "
-                "WHERE status = 'PENDING' AND priority >= ? AND priority <= ? ORDER BY priority ASC, id ASC LIMIT ?",
+                "UPDATE inbox_queue SET status='PROCESSING' WHERE id IN (SELECT id FROM inbox_queue "
+                "WHERE status='PENDING' AND priority BETWEEN ? AND ? ORDER BY priority, id LIMIT ?) "
+                "RETURNING id, priority, source, event_type, payload, status, created_at",
                 (min_priority, max_priority, limit),
             ).fetchall()
-            if not rows:
-                self.conn.commit()
-                return []
-            events = [InboxEvent(*r) for r in rows]
-            self.conn.executemany(
-                "UPDATE inbox_queue SET status = 'PROCESSING' WHERE id = ? AND status = 'PENDING'",
-                [(e.id,) for e in events],
-            )
-            self.conn.commit()
-            return events
-        except Exception:
-            self.conn.rollback()
-            raise
+        return sorted((InboxEvent(*r) for r in rows), key=lambda e: (e.priority, e.id))
 
     def complete_inbox(self, event_ids: Sequence[int]) -> None:
         if event_ids:
             self.conn.executemany(
-                "UPDATE inbox_queue SET status = 'DONE', payload = '' WHERE id = ?", [(eid,) for eid in event_ids]
-            )
+                "UPDATE inbox_queue SET status = 'DONE', payload = '' WHERE id = ?", [(eid,) for eid in event_ids])
             self.conn.commit()
 
     def running_process_summaries(self) -> list[str]:
         rows = self.conn.execute(
-            "SELECT pid, harness FROM proc_table WHERE state = 'RUNNING' ORDER BY pid ASC"
-        ).fetchall()
+            "SELECT pid, harness FROM proc_table WHERE state = 'RUNNING' ORDER BY pid ASC").fetchall()
         return [f"{r['pid']}({r['harness']})" for r in rows]

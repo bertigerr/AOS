@@ -15,17 +15,14 @@ from agentos.config import RootConfig, resolve_secret_ref
 Role = Literal["user", "assistant", "tool"]
 TransportFn = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
 
-
 class LLMError(RuntimeError):
     """Raised when an LLM HTTP call fails or returns a malformed payload."""
-
 
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
     name: str
     description: str
     input_schema: Mapping[str, Any]
-
 
 @dataclass(frozen=True, slots=True)
 class ToolCall:
@@ -34,7 +31,6 @@ class ToolCall:
     arguments: dict[str, Any]
     thought_signature: str = ""
 
-
 @dataclass(frozen=True, slots=True)
 class ToolResult:
     call_id: str
@@ -42,14 +38,12 @@ class ToolResult:
     output: str
     is_error: bool = False
 
-
 @dataclass(frozen=True, slots=True)
 class ChatMessage:
     role: Role
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     tool_results: tuple[ToolResult, ...] = ()
-
 
 @dataclass(frozen=True, slots=True)
 class UsageStats:
@@ -71,7 +65,6 @@ class UsageStats:
         ctx = round((100.0 * (safe_in + safe_out)) / max(1, context_window_tokens), 1)
         return cls(safe_in, safe_cached, max(0, cache_write_tokens), safe_out, ctx, kv_hit)
 
-
 @dataclass(frozen=True, slots=True)
 class LLMRequest:
     zone_a: str
@@ -80,7 +73,6 @@ class LLMRequest:
     tools: tuple[ToolSpec, ...] = ()
     force_tool_name: str | None = None
 
-
 @dataclass(frozen=True, slots=True)
 class LLMResponse:
     text: str
@@ -88,10 +80,8 @@ class LLMResponse:
     usage: UsageStats
     stop_reason: str = ""
 
-
 class LLMClient(Protocol):
     def complete(self, request: LLMRequest) -> LLMResponse: ...
-
 
 def stdlib_http_transport(
     method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_sec: float = 120.0
@@ -115,7 +105,6 @@ def stdlib_http_transport(
     finally:
         conn.close()
 
-
 class HttpLLMClient:
     """Stateless HTTP client for ROOT session calls across anthropic, openai_compat, and gemini."""
 
@@ -123,15 +112,11 @@ class HttpLLMClient:
         self, config: RootConfig, *, api_key: str | None = None, transport: TransportFn = stdlib_http_transport,
         timeout_sec: float = 120.0
     ) -> None:
-        self.config, self._explicit_api_key = config, api_key
+        self.config, self._key = config, api_key
         self._transport, self._timeout_sec = transport, timeout_sec
 
     def complete(self, request: LLMRequest) -> LLMResponse:
-        key = (
-            self._explicit_api_key
-            if self._explicit_api_key is not None
-            else resolve_secret_ref(self.config.api_key_ref)
-        )
+        key = self._key if self._key is not None else resolve_secret_ref(self.config.api_key_ref)
         if self.config.provider == "anthropic":
             return self._parse_anthropic(self._post_json(*self._build_anthropic(request, key)))
         if self.config.provider == "openai_compat":
@@ -155,14 +140,10 @@ class HttpLLMClient:
         return parsed
 
     def _build_anthropic(self, req: LLMRequest, api_key: str) -> tuple[str, dict[str, str], dict[str, Any]]:
-        base = (self.config.base_url or "https://api.anthropic.com").rstrip("/")
-        url = (
-            base
-            if base.endswith("/v1/messages")
-            else (f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages")
-        )
+        b = (self.config.base_url or "https://api.anthropic.com").rstrip("/")
+        url = b if b.endswith("/v1/messages") else (f"{b}/messages" if b.endswith("/v1") else f"{b}/v1/messages")
         headers = {"content-type": "application/json", "x-api-key": api_key, "anthropic-version": "2023-06-01"}
-        sys_blocks = [
+        sys_b = [
             {"type": "text", "text": z, "cache_control": {"type": "ephemeral"}} for z in (req.zone_a, req.zone_b) if z
         ]
         wire_msgs: list[dict[str, Any]] = []
@@ -190,9 +171,8 @@ class HttpLLMClient:
                 else:
                     wire_msgs.append({"role": "user", "content": trs})
         payload: dict[str, Any] = {
-            "model": self.config.model, "max_tokens": self.config.max_output_tokens, "system": sys_blocks,
-            "messages": wire_msgs
-        }
+            "model": self.config.model, "max_tokens": self.config.max_output_tokens, "system": sys_b,
+            "messages": wire_msgs}
         if req.tools:
             payload["tools"] = [
                 {"name": t.name, "description": t.description, "input_schema": dict(t.input_schema)} for t in req.tools
@@ -210,28 +190,25 @@ class HttpLLMClient:
                 texts.append(str(blk.get("text", "")))
             elif blk.get("type") == "tool_use":
                 calls.append(
-                    ToolCall(str(blk.get("id", "")), str(blk.get("name", "")), dict(_as_map(blk.get("input"))))
-                )
+                    ToolCall(str(blk.get("id", "")), str(blk.get("name", "")), dict(_as_map(blk.get("input")))))
         u = _as_map(data.get("usage"))
         uncached, c_write, c_read = (
             int(u.get("input_tokens", 0) or 0), int(u.get("cache_creation_input_tokens", 0) or 0),
-            int(u.get("cache_read_input_tokens", 0) or 0)
-        )
+            int(u.get("cache_read_input_tokens", 0) or 0))
         usage = UsageStats.compute(
             input_tokens=uncached + c_write + c_read, cached_tokens=c_read, cache_write_tokens=c_write,
-            output_tokens=int(u.get("output_tokens", 0) or 0),
-            context_window_tokens=self.config.context_window_tokens
+            output_tokens=int(u.get("output_tokens", 0) or 0), context_window_tokens=self.config.context_window_tokens
         )
         return LLMResponse("\n".join(p for p in texts if p), tuple(calls), usage, str(data.get("stop_reason", "")))
 
     def _build_openai_compat(self, req: LLMRequest, api_key: str) -> tuple[str, dict[str, str], dict[str, Any]]:
-        base = (self.config.base_url or "https://api.openai.com/v1").rstrip("/")
-        url = (
-            base
-            if base.endswith("/chat/completions")
-            else (f"{base}/v1/chat/completions" if not urlsplit(base).path.strip("/") else f"{base}/chat/completions")
+        b = (self.config.base_url or "https://api.openai.com/v1").rstrip("/")
+        sfx = (
+            ""
+            if b.endswith("/chat/completions")
+            else ("/v1/chat/completions" if not urlsplit(b).path.strip("/") else "/chat/completions")
         )
-        headers = {"content-type": "application/json", "authorization": f"Bearer {api_key}"}
+        url, headers = f"{b}{sfx}", {"content-type": "application/json", "authorization": f"Bearer {api_key}"}
         sys_prefix = "\n\n".join(p for p in (req.zone_a, req.zone_b) if p)
         wire_msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_prefix}] if sys_prefix else []
         for msg in req.messages:
@@ -239,31 +216,25 @@ class HttpLLMClient:
                 wire_msgs.append({"role": "user", "content": msg.content})
             elif msg.role == "assistant":
                 entry: dict[str, Any] = {
-                    "role": "assistant", "content": (msg.content or None) if msg.tool_calls else msg.content
-                }
+                    "role": "assistant", "content": (msg.content or None) if msg.tool_calls else msg.content}
                 if msg.tool_calls:
                     entry["tool_calls"] = [
                         {
-                            "id": tc.call_id,
-                            "type": "function",
-                            "function": {"name": tc.name, "arguments": json.dumps(tc.arguments, ensure_ascii=False)},
-                        }
+                            "id": tc.call_id, "type": "function",
+                            "function": {"name": tc.name, "arguments": json.dumps(tc.arguments, ensure_ascii=False)}}
                         for tc in msg.tool_calls
                     ]
                 wire_msgs.append(entry)
             elif msg.role == "tool":
                 wire_msgs.extend(
-                    {"role": "tool", "tool_call_id": tr.call_id, "content": tr.output} for tr in msg.tool_results
-                )
+                    {"role": "tool", "tool_call_id": tr.call_id, "content": tr.output} for tr in msg.tool_results)
         payload: dict[str, Any] = {
-            "model": self.config.model, "max_tokens": self.config.max_output_tokens, "messages": wire_msgs
-        }
+            "model": self.config.model, "max_tokens": self.config.max_output_tokens, "messages": wire_msgs}
         if req.tools:
             payload["tools"] = [
                 {
                     "type": "function",
-                    "function": {"name": t.name, "description": t.description, "parameters": dict(t.input_schema)},
-                }
+                    "function": {"name": t.name, "description": t.description, "parameters": dict(t.input_schema)}}
                 for t in req.tools
             ]
             if req.force_tool_name:
@@ -281,38 +252,23 @@ class HttpLLMClient:
                 continue
             fn = _as_map(item.get("function"))
             raw_args = fn.get("arguments", "{}")
-            args: dict[str, Any] = {}
-            if isinstance(raw_args, str) and raw_args.strip():
-                try:
-                    args = dict(_as_map(json.loads(raw_args)))
-                except json.JSONDecodeError:
-                    args = {}
-            elif isinstance(raw_args, Mapping):
-                args = dict(raw_args)
+            args = dict(raw_args) if isinstance(raw_args, Mapping) else _safe_json_obj(raw_args)
             calls.append(ToolCall(str(item.get("id") or f"call_{idx}"), str(fn.get("name", "")), args))
         u = _as_map(data.get("usage"))
         cached = int(
-            _as_map(u.get("prompt_tokens_details")).get("cached_tokens", u.get("prompt_cache_hit_tokens", 0)) or 0
-        )
+            _as_map(u.get("prompt_tokens_details")).get("cached_tokens", u.get("prompt_cache_hit_tokens", 0)) or 0)
         prompt_tok = int(u.get("prompt_tokens", 0) or (cached + int(u.get("prompt_cache_miss_tokens", 0) or 0)))
         usage = UsageStats.compute(
             input_tokens=prompt_tok, cached_tokens=cached, output_tokens=int(u.get("completion_tokens", 0) or 0),
-            context_window_tokens=self.config.context_window_tokens
-        )
+            context_window_tokens=self.config.context_window_tokens)
         return LLMResponse(text, tuple(calls), usage, str(first.get("finish_reason", "")))
 
     def _build_gemini(self, req: LLMRequest, api_key: str) -> tuple[str, dict[str, str], dict[str, Any]]:
-        base = (self.config.base_url or "https://generativelanguage.googleapis.com").rstrip("/")
-        mid = self.config.model.removeprefix("models/")
-        url = (
-            base
-            if base.endswith(":generateContent")
-            else (
-                f"{base}/models/{mid}:generateContent"
-                if base.endswith(("/v1beta", "/v1"))
-                else f"{base}/v1beta/models/{mid}:generateContent"
-            )
-        )
+        b, mid = (
+            (self.config.base_url or "https://generativelanguage.googleapis.com").rstrip("/"),
+            self.config.model.removeprefix("models/"))
+        ver = "" if b.endswith(("/v1beta", "/v1")) else "/v1beta"
+        url = b if b.endswith(":generateContent") else f"{b}{ver}/models/{mid}:generateContent"
         headers = {"content-type": "application/json", "x-goog-api-key": api_key}
         contents: list[dict[str, Any]] = []
         for msg in req.messages:
@@ -333,20 +289,17 @@ class HttpLLMClient:
                 ]
                 _append_gemini_user_parts(contents, fr)
         payload: dict[str, Any] = {
-            "contents": contents, "generationConfig": {"maxOutputTokens": self.config.max_output_tokens}
-        }
+            "contents": contents, "generationConfig": {"maxOutputTokens": self.config.max_output_tokens}}
         sys_parts = [{"text": p} for p in (req.zone_a, req.zone_b) if p]
         if sys_parts:
             payload["systemInstruction"] = {"parts": sys_parts}
         if req.tools:
             decls = [
-                {"name": t.name, "description": t.description, "parameters": dict(t.input_schema)} for t in req.tools
-            ]
+                {"name": t.name, "description": t.description, "parameters": dict(t.input_schema)} for t in req.tools]
             payload["tools"] = [{"functionDeclarations": decls}]
             if req.force_tool_name:
                 payload["toolConfig"] = {
-                    "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [req.force_tool_name]}
-                }
+                    "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [req.force_tool_name]}}
         return url, headers, payload
 
     def _parse_gemini(self, data: Mapping[str, Any]) -> LLMResponse:
@@ -363,18 +316,15 @@ class HttpLLMClient:
                 calls.append(
                     ToolCall(
                         f"gemini_call_{idx}", str(fc.get("name", "")), dict(_as_map(fc.get("args"))),
-                        str(part.get("thoughtSignature", ""))
-                    )
+                        str(part.get("thoughtSignature", "")))
                 )
         meta = _as_map(data.get("usageMetadata"))
         usage = UsageStats.compute(
             input_tokens=int(meta.get("promptTokenCount", 0) or 0),
             cached_tokens=int(meta.get("cachedContentTokenCount", 0) or 0),
             output_tokens=int(meta.get("candidatesTokenCount", 0) or 0),
-            context_window_tokens=self.config.context_window_tokens,
-        )
+            context_window_tokens=self.config.context_window_tokens)
         return LLMResponse("\n".join(p for p in texts if p), tuple(calls), usage, str(first.get("finishReason", "")))
-
 
 def _append_gemini_user_parts(contents: list[dict[str, Any]], parts: list[dict[str, Any]]) -> None:
     if contents and contents[-1]["role"] == "user":
@@ -382,10 +332,16 @@ def _append_gemini_user_parts(contents: list[dict[str, Any]], parts: list[dict[s
     else:
         contents.append({"role": "user", "parts": parts})
 
+def _safe_json_obj(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        return dict(_as_map(json.loads(raw)))
+    except json.JSONDecodeError:
+        return {}
 
 def _as_map(val: Any) -> Mapping[str, Any]:
     return val if isinstance(val, Mapping) else {}
-
 
 def _as_list(val: Any) -> list[Any]:
     return val if isinstance(val, list) else []

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import math
 import os
 import secrets
 import shlex
@@ -29,6 +31,8 @@ from agentos.sandbox import (
     build_sanitized_env,
     ensure_within_directory,
     resolve_workbench_secrets_dir,
+    sensitive_path,
+    worker_command,
 )
 
 DEFAULT_MAX_TOKENS = 200_000
@@ -63,18 +67,27 @@ class _WorkerRun:
     done_event: threading.Event = field(default_factory=threading.Event)
 
 def _kill_process_group(proc: subprocess.Popen[str] | None) -> None:
-    if proc is None or proc.poll() is not None:
+    if proc is None:
         return
-    for sig, wait_s in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 1.0)):
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(proc.pid, sig)
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=wait_s)
-            return
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=0.5)
+    # Descendants may keep stdout open after the group leader has exited.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
 
-def _three_line_summary(text: str) -> str:
-    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
-    return "\n".join(lines[:3])[:400] if lines else "(no textual output)"
+def _revision(task: Path, message: str) -> str:
+    digest = hashlib.sha256(message.encode())
+    for path in sorted(task.rglob("*")):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError("Cannot approve a task with links or special files")
+        digest.update(str(path.relative_to(task)).encode() + b"\0")
+        if path.is_file():
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
 
 class ProcessManager:
     """Supervises isolated declarative CLI workers (`pi`, `claude_code`, `codex`, `agy`, `native_lite`)."""
@@ -91,13 +104,19 @@ class ProcessManager:
     def _open_db(self) -> KernelDB:
         return KernelDB(
             self.config.home / "runtime" / "kernel.sqlite",
-            ui_log_jsonl_path=self.config.home / "logs" / "ui_log.jsonl", scrub_fn=self.scrubber.scrub,
+            scrub_fn=self.scrubber.scrub, initialize=False,
         )
 
     def _db_exec(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         with self._open_db() as db:
             db.conn.execute(sql, params)
             db.conn.commit()
+
+    def _check_policy(self, wb: WorkbenchManifest, key: str) -> None:
+        if wb.id != key or wb.egress_allowlist or wb.sandbox == "docker":
+            raise ValueError("Mount id mismatch or unsupported egress/docker policy")
+        if wb.sandbox == "local" and key not in self.config.security.trusted_local_workers:
+            raise SandboxViolationError("Local worker requires explicit trusted_local_workers permission")
 
     def _resolve_profile(self, wb: WorkbenchManifest, explicit: str | None) -> ProfileConfig:
         name = (explicit or "").strip() or wb.default_profile
@@ -117,9 +136,14 @@ class ProcessManager:
     def _prepare_work_dir(self, wb: WorkbenchManifest, work_dir: Path) -> None:
         # A detached worktree can expose tracked credentials and symlinks,
         # and links back to the original repository through .git.
-        skip = {".git", ".creds", ".runtime", "SOUL.md", Path(wb.secrets_dir).parts[0]}
         def ignore(parent: str, names: list[str]) -> set[str]:
-            return {n for n in names if n in skip or n.startswith(".env") or (Path(parent) / n).is_symlink()}
+            skipped = set()
+            for name in names:
+                path = Path(parent) / name
+                if (sensitive_path(Path(name)) or path.is_symlink() or path == wb.root / wb.secrets_dir
+                        or not (path.is_dir() or (path.is_file() and path.stat().st_nlink == 1))):
+                    skipped.add(name)
+            return skipped
         shutil.copytree(wb.root, work_dir, ignore=ignore)
         for name in ("AGENTS.md", "state.md"):
             if (work_dir / name).is_file():
@@ -130,10 +154,9 @@ class ProcessManager:
             raise ValueError("Empty verifier_cmd")
         if any(".." in Path(tok).parts for tok in argv):
             raise SandboxViolationError("verifier_cmd must not contain '..' path traversal")
-        if not Path(argv[0]).is_absolute() and ("/" in argv[0] or argv[0].startswith(".")):
-            resolved = ensure_within_directory((wb_root / argv[0]).resolve(), wb_root)
-            s_dir = resolve_workbench_secrets_dir(wb_root)
-            if resolved == s_dir or resolved.is_relative_to(s_dir):
+        if "/" in argv[0] and not Path(argv[0]).is_absolute():
+            resolved = ensure_within_directory(wb_root / argv[0], wb_root)
+            if resolved.is_relative_to(resolve_workbench_secrets_dir(wb_root)):
                 raise SandboxViolationError("verifier_cmd cannot reference secrets_dir")
         return argv
 
@@ -160,7 +183,7 @@ class ProcessManager:
 
     def spawn(
         self, *, workbench_id: str, brief_text: str, parent_epoch: int, profile_name: str | None = None,
-        max_tokens: int = DEFAULT_MAX_TOKENS, depth: int = 1,
+        max_tokens: int = DEFAULT_MAX_TOKENS, depth: int = 1, target: str = "cli",
     ) -> str:
         wb_key = workbench_id.strip()
         if wb_key not in self.config.mounts:
@@ -170,6 +193,7 @@ class ProcessManager:
         if not brief_text.strip():
             raise ValueError("proc_spawn requires non-empty brief content")
         wb = WorkbenchManifest.load_optional(wb_key, self.config.mounts[wb_key].resolve())
+        self._check_policy(wb, wb_key)
         profile = self._resolve_profile(wb, profile_name)
         harness_cfg = self._resolve_harness(profile.harness)
         eff_verifier = wb.verifier_cmd
@@ -194,18 +218,17 @@ class ProcessManager:
                 mode=0o600,
             )
             atomic_write_text(task_dir / "inbox.md", "", mode=0o600)
-            self._prepare_work_dir(wb, work_dir)
             now_dt = datetime.now(UTC)
-            dl_dt, tok_cap = now_dt + timedelta(seconds=max(5, profile.timeout_sec)), max(1000, max_tokens)
+            dl_dt, tok_cap = now_dt + timedelta(seconds=profile.timeout_sec), max(1, max_tokens)
             s_iso = now_dt.isoformat(timespec="seconds")
             db.conn.execute(
                 "INSERT INTO proc_table(pid, auth_token, parent_epoch, workbench, profile, harness, state, "
                 "sandbox_path, brief_path, result_path, verifier_cmd, depth, tokens_used, max_tokens, cost_usd, "
-                "max_cost_usd, started_at, deadline_at, heartbeat_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?, ?, 0, ?, 0.0, ?, ?, ?, ?)",
+                "max_cost_usd, started_at, deadline_at, heartbeat_at, target) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?, ?, 0, ?, 0.0, ?, ?, ?, ?, ?)",
                 (pid, auth_tok, parent_epoch, wb.id, profile.name, profile.harness, str(work_dir), str(brief_path),
-                 str(task_dir / "result.md"), eff_verifier or None, depth, tok_cap, max(0.01, profile.max_cost_usd),
-                 s_iso, dl_dt.isoformat(timespec="seconds"), s_iso),
+                 str(task_dir / "result.md"), eff_verifier or None, depth, tok_cap, profile.max_cost_usd,
+                 s_iso, dl_dt.isoformat(timespec="seconds"), s_iso, target),
             )
             db.conn.commit()
             self._launch_run(_WorkerRun(
@@ -216,49 +239,49 @@ class ProcessManager:
 
     def _supervise_worker(self, run: _WorkerRun) -> None:
         sock_path = self.config.home / "runtime" / "sockets" / f"{run.pid}.sock"
-        scratch = self.config.home / "runtime" / "scratch"
+        scratch = run.task_dir / "scratch"
         t_scrub = SecretScrubber([*self._base_secrets, run.auth_token])
 
         def _on_escalate(kind: str, message: str, diff_path: str) -> None:
             run.escalated_state = "BLOCKED_APPROVAL" if kind == "approval" else "BLOCKED_QUESTION"
-            with self._open_db() as db:
-                db.conn.execute(
-                    "UPDATE proc_table SET state = ?, blocked_reason = ?, heartbeat_at = ? WHERE pid = ?",
-                    (run.escalated_state, message, utc_now_iso(), run.pid),
-                )
-                db.conn.commit()
-                ev_payload = json.dumps(
-                    {"pid": run.pid, "kind": kind, "message": message, "diff_path": diff_path}, ensure_ascii=False
-                )
-                db.enqueue_inbox(priority=2, source=run.pid, event_type="task_blocked", payload=ev_payload)
             _kill_process_group(run.proc)
+            detail = message + (f" (diff: {diff_path})" if diff_path else "")
+            with self._open_db() as db:
+                db.transition(run.pid, run.escalated_state, detail)
 
         broker = WorkerSocketBroker(
             pid=run.pid, sock_path=sock_path, auth_token=run.auth_token, workbench=run.wb, work_dir=run.work_dir,
-            scratch_home=scratch, base_secrets=self._base_secrets, on_escalate=_on_escalate,
+            allowed_skills=self.config.security.broker_skills,
+            scratch_home=run.task_dir / "broker", base_secrets=self._base_secrets, on_escalate=_on_escalate,
         )
         run.broker = broker
         try:
+            if not run.work_dir.exists():
+                self._prepare_work_dir(run.wb, run.work_dir)
+            scratch.mkdir(mode=0o700, exist_ok=True)
             broker.start()
             sid, prompt, last_out = run.initial_sid, run.initial_prompt, ""
             for attempt in range(MAX_VERIFY_RETRIES + 1):
-                if run.killed_event.is_set():
+                if run.killed_event.is_set() or run.escalated_state:
                     return
                 rc, out_txt, sid, fail_why = self._exec_attempt(
                     run, sock_path, scratch, t_scrub, prompt, sid, bool(run.initial_sid) or attempt > 0
                 )
-                last_out = out_txt or last_out
+                last_out = out_txt
                 if run.killed_event.is_set() or run.escalated_state:
                     return
                 if fail_why or rc != 0:
                     why = fail_why or f"exit_code={rc}"
                     self._finalize_task(run.pid, run.task_dir, "FAILED", f"Failed ({why}):\n{last_out}")
                     return
+                if not last_out.strip():
+                    self._finalize_task(run.pid, run.task_dir, "FAILED", "Worker produced no textual result.")
+                    return
                 if not run.verifier_cmd:
-                    self._finalize_task(run.pid, run.task_dir, "DONE", last_out or "Completed.")
+                    self._finalize_task(run.pid, run.task_dir, "DONE", last_out)
                     return
                 v_ok, v_out = self._run_verifier(run, scratch, t_scrub)
-                if run.killed_event.is_set():
+                if run.killed_event.is_set() or run.escalated_state:
                     return
                 if v_ok:
                     self._finalize_task(
@@ -271,12 +294,15 @@ class ProcessManager:
                     )
                     return
                 self._db_exec(
-                    "UPDATE proc_table SET state = 'RUNNING', heartbeat_at = ? WHERE pid = ?", (utc_now_iso(), run.pid)
+                    "UPDATE proc_table SET state = 'RUNNING', heartbeat_at = ? WHERE pid=? AND state='VERIFYING'",
+                    (utc_now_iso(), run.pid)
                 )
                 prompt = self._compose_prompt(
                     run.task_dir, f"Verifier `{run.verifier_cmd}` failed (attempt {attempt + 1}):\n{v_out}"
                 )
         except Exception as exc:
+            if run.killed_event.is_set() or run.escalated_state:
+                return
             err = self.scrubber.scrub(t_scrub.scrub(str(exc)))
             self._finalize_task(run.pid, run.task_dir, "FAILED", f"Supervisor error: {err}")
         finally:
@@ -291,36 +317,42 @@ class ProcessManager:
             try:
                 req = LLMRequest("AgentOS native_lite worker.", "", (ChatMessage(role="user", content=prompt),))
                 resp = self._llm_factory().complete(req)
-                self._add_usage(run.pid, resp.usage.input_tokens + resp.usage.output_tokens, 0.0, sid)
+                if run.killed_event.is_set():
+                    return 1, "", sid, "cancelled"
+                used, _ = self._add_usage(run.pid, resp.usage.input_tokens + resp.usage.output_tokens, 0.0, sid)
+                if used > run.max_tokens or time.time() > run.deadline_ts:
+                    return 1, "", sid, "budget_or_deadline_exceeded"
                 return 0, self.scrubber.scrub(t_scrub.scrub(resp.text)), sid, ""
             except Exception as exc:
                 return 1, self.scrubber.scrub(str(exc)), sid, "native_lite_error"
         r_cmd = run.harness_cfg.resume_cmd
         tmpl = r_cmd if (use_resume and r_cmd and (sid or "{sid}" not in " ".join(r_cmd))) else run.harness_cfg.cmd
         argv = [p.replace("{prompt}", prompt).replace("{sid}", sid) for p in tmpl]
-        if shutil.which(argv[0]) is None and not Path(argv[0]).is_file():
-            return 127, f"Harness binary not found: {argv[0]}", sid, "binary_not_found"
         if (rem := run.deadline_ts - time.time()) <= 0:
             return 124, "Deadline exceeded", sid, "deadline_exceeded"
-        wb_rt = (run.wb.root / ".runtime").resolve()
-        for d in (wb_rt, scratch):
-            d.mkdir(parents=True, exist_ok=True, mode=0o700)
         env = {
             **build_sanitized_env(scratch), "AGENTOS_PID": run.pid, "AGENTOS_SOCKET": str(sock_path),
-            "AGENTOS_AUTH_TOKEN": run.auth_token, "WORKBENCH_RUNTIME": str(wb_rt),
+            "AGENTOS_AUTH_TOKEN": run.auth_token, "WORKBENCH_RUNTIME": str(scratch),
         }
         env["PATH"] = f"{Path(sys.executable).absolute().parent}:{env.get('PATH', '/usr/bin:/bin')}"
         if run.profile.base_url:
             env["OPENAI_BASE_URL"] = run.profile.base_url
         if run.profile.model:
             env["AGENTOS_WORKER_MODEL"] = run.profile.model
+        if run.wb.sandbox == "bwrap":
+            argv = worker_command(argv, run.work_dir, env, socket=sock_path)
         proc = subprocess.Popen(
             argv, cwd=str(run.work_dir), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, start_new_session=True,
         )
         run.proc = proc
+        if run.killed_event.is_set():
+            _kill_process_group(proc)
         timed_out = threading.Event()
-        timer = threading.Timer(max(0.1, rem), lambda: (timed_out.set(), _kill_process_group(proc)))  # type: ignore[func-returns-value]
+        def expire() -> None:
+            timed_out.set()
+            _kill_process_group(proc)
+        timer = threading.Timer(rem, expire)
         timer.daemon = True
         timer.start()
         texts, breach, trace_p = [], "", run.task_dir / "trace.jsonl"
@@ -328,7 +360,14 @@ class ProcessManager:
             if proc.stdout is not None:
                 with trace_p.open("a", encoding="utf-8") as fh:
                     os.chmod(trace_p, 0o600)
-                    for raw_ln in proc.stdout:
+                    stream = proc.stdout
+                    total = 0
+                    while raw_ln := stream.readline(262145):
+                        total += len(raw_ln)
+                        if len(raw_ln) > 262144 or total > 4_194_304:
+                            breach = "output_limit"
+                            _kill_process_group(proc)
+                            break
                         clean_ln = self.scrubber.scrub(t_scrub.scrub(raw_ln.rstrip("\n")))
                         fh.write(clean_ln + "\n")
                         fh.flush()
@@ -340,15 +379,20 @@ class ProcessManager:
                             breach = "budget_exceeded"
                             _kill_process_group(proc)
                             break
-            rc = proc.wait(timeout=5.0)
+            rc = proc.wait()
         finally:
             timer.cancel()
+            run.proc = None
+            if proc.stdout:
+                proc.stdout.close()
             _kill_process_group(proc)
         if timed_out.is_set():
             return 124, "\n".join(texts), sid, "deadline_exceeded"
         return rc, "\n".join(texts).strip(), sid, breach
 
     def _add_usage(self, pid: str, tok_delta: int, cost_delta: float, sid: str) -> tuple[int, float]:
+        if not math.isfinite(cost_delta):
+            raise ValueError("Invalid reported cost")
         with self._open_db() as db:
             db.conn.execute(
                 "UPDATE proc_table SET tokens_used = tokens_used + ?, cost_usd = cost_usd + ?, "
@@ -361,43 +405,33 @@ class ProcessManager:
 
     def _run_verifier(self, run: _WorkerRun, scratch: Path, t_scrub: SecretScrubber) -> tuple[bool, str]:
         self._db_exec(
-            "UPDATE proc_table SET state = 'VERIFYING', heartbeat_at = ? WHERE pid = ?", (utc_now_iso(), run.pid)
+            "UPDATE proc_table SET state = 'VERIFYING', heartbeat_at = ? WHERE pid=? AND state='RUNNING'",
+                    (utc_now_iso(), run.pid)
         )
-        argv = shlex.split(run.verifier_cmd)
-        if not Path(argv[0]).is_absolute() and ("/" in argv[0] or argv[0].startswith(".")):
-            argv[0] = str(ensure_within_directory((run.work_dir / argv[0]).resolve(), run.work_dir))
+        argv, env = shlex.split(run.verifier_cmd), build_sanitized_env(scratch)
+        if run.wb.sandbox == "bwrap":
+            argv = worker_command(argv, run.work_dir, env, socket=None)
+        if run.killed_event.is_set() or run.deadline_ts <= time.time():
+            raise TimeoutError("deadline_exceeded")
+        proc = subprocess.Popen(argv, cwd=run.work_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        run.proc = proc
         try:
-            proc = subprocess.run(
-                argv, cwd=str(run.work_dir), env=build_sanitized_env(scratch), stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, timeout=max(1.0, min(120.0, run.deadline_ts - time.time())),
-                check=False,
-            )
-            out = "\n".join(p for p in (proc.stdout, proc.stderr) if p).strip()
+            if run.killed_event.is_set():
+                _kill_process_group(proc)
+            out = proc.communicate(timeout=min(120, run.deadline_ts - time.time()))[0]
             return proc.returncode == 0, self.scrubber.scrub(t_scrub.scrub(out))[:4000]
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            return False, f"Verifier execution failed: {self.scrubber.scrub(str(exc))}"
+        finally:
+            run.proc = None
+            _kill_process_group(proc)
 
     def _finalize_task(self, pid: str, task_dir: Path, final_state: str, result_body: str) -> None:
-        clean_body = self.scrubber.scrub(result_body).strip() or f"Task {pid} finished ({final_state})."
-        result_path = task_dir / "result.md"
-        atomic_write_text(result_path, clean_body + "\n", mode=0o600)
+        body = self.scrubber.scrub(result_body).strip()
+        atomic_write_text(task_dir / "result.md", body + "\n")
         with self._open_db() as db:
-            cur = db.conn.execute("SELECT state FROM proc_table WHERE pid = ?", (pid,)).fetchone()
-            if cur is not None and str(cur["state"]) == "KILLED":
-                return
-            db.conn.execute(
-                "UPDATE proc_table SET state = ?, result_path = ?, heartbeat_at = ? WHERE pid = ?",
-                (final_state, str(result_path), utc_now_iso(), pid),
-            )
-            db.conn.commit()
-            payload = json.dumps(
-                {"pid": pid, "state": final_state, "summary": _three_line_summary(clean_body),
-                 "result_path": str(result_path)},
-                ensure_ascii=False,
-            )
-            db.enqueue_inbox(priority=2, source=pid, event_type="task_done", payload=payload)
+            db.transition(pid, final_state, body)
 
-    def control(self, pid: str, action: str, payload: str = "") -> str:
+    def control(self, pid: str, action: str, payload: str = "", *, operator: bool = False) -> str:
         act, clean_payload = action.strip().lower(), self.scrubber.scrub(payload).strip()
         if act == "kill":
             return self.kill(pid, reason=clean_payload or "Killed via proc_ctl")
@@ -406,10 +440,25 @@ class ProcessManager:
                 raise ValueError(f"Unknown process pid: {pid!r}")
             if act == "status":
                 return json.dumps({k: row[k] for k in PCB_STATUS_KEYS}, ensure_ascii=False)
+            if act == "result":
+                if not row["result_body"] or row["state"] not in {"DONE", "FAILED"}:
+                    raise ValueError("No recorded result")
+                return str(row["result_body"])
             task_dir = Path(str(row["brief_path"])).resolve().parent
+            if row["state"] == "BLOCKED_APPROVAL":
+                if not operator or act not in {"review", "approve"} or not self.wait_unlocked(pid):
+                    raise ValueError("Only the operator can review and approve a stopped task")
+                revision = _revision(task_dir, row["blocked_reason"] + row["auth_token"])
+                if act == "review":
+                    return f"{row['blocked_reason']}\nRevision: {revision}\nExpires: {row['deadline_at']}"
+                if clean_payload != revision or datetime.fromisoformat(row["deadline_at"]) <= datetime.now(UTC):
+                    raise ValueError("Revision changed or approval expired")
+                act, clean_payload = "resume", f"Approved revision {revision}"
             inbox_p = task_dir / "inbox.md"
             prev = inbox_p.read_text(encoding="utf-8") if inbox_p.is_file() else ""
             if act == "steer":
+                if row["state"] not in {"RUNNING", "VERIFYING", "BLOCKED_QUESTION"}:
+                    raise ValueError("Task cannot accept steering")
                 if not clean_payload:
                     raise ValueError("proc_ctl steer requires non-empty payload")
                 atomic_write_text(inbox_p, f"{prev}[{utc_now_iso()}] STEER: {clean_payload}\n", mode=0o600)
@@ -417,20 +466,29 @@ class ProcessManager:
             if act == "resume":
                 if str(row["state"]) not in {"BLOCKED_QUESTION", "BLOCKED_APPROVAL"}:
                     raise ValueError(f"Cannot resume process {pid} in state {row['state']!r}")
-                atomic_write_text(inbox_p, f"{prev}[{utc_now_iso()}] RESUME: {clean_payload}\n", mode=0o600)
+                if not clean_payload or not self.wait_unlocked(pid):
+                    raise ValueError("Missing answer or worker still stopping")
+                count = db.conn.execute("SELECT COUNT(*) FROM proc_table WHERE state IN ('RUNNING','VERIFYING')")
+                if count.fetchone()[0] >= self.config.supervisor.max_concurrent_workers:
+                    raise ValueError("max_concurrent_workers reached")
                 wb_id = str(row["workbench"])
                 wb = WorkbenchManifest.load_optional(wb_id, self.config.mounts[wb_id].resolve())
+                self._check_policy(wb, wb_id)
+                if wb.verifier_cmd != (row["verifier_cmd"] or ""):
+                    raise ValueError("Verifier changed")
                 profile = self._resolve_profile(wb, str(row["profile"]))
                 harness_cfg = self._resolve_harness(str(row["harness"]))
-                dl_dt = datetime.now(UTC) + timedelta(seconds=max(5, profile.timeout_sec))
+                dl_dt = datetime.now(UTC) + timedelta(seconds=profile.timeout_sec)
+                token = secrets.token_hex(24)
+                atomic_write_text(inbox_p, f"{prev}[{utc_now_iso()}] RESUME: {clean_payload}\n")
                 db.conn.execute(
-                    "UPDATE proc_table SET state = 'RUNNING', blocked_reason = NULL, deadline_at = ?, "
+                    "UPDATE proc_table SET state='RUNNING',auth_token=?,blocked_reason=NULL, deadline_at = ?, "
                     "heartbeat_at = ? WHERE pid = ?",
-                    (dl_dt.isoformat(timespec="seconds"), utc_now_iso(), pid),
+                    (token, dl_dt.isoformat(timespec="seconds"), utc_now_iso(), pid),
                 )
                 db.conn.commit()
                 self._launch_run(_WorkerRun(
-                    pid, wb, profile, harness_cfg, str(row["auth_token"]), task_dir, Path(str(row["sandbox_path"])),
+                    pid, wb, profile, harness_cfg, token, task_dir, Path(str(row["sandbox_path"])),
                     self._compose_prompt(task_dir, f"Pilot/ROOT answer: {clean_payload}"),
                     str(row["harness_sid"] or ""), str(row["verifier_cmd"] or ""), int(row["max_tokens"]),
                     dl_dt.timestamp(),
@@ -438,17 +496,16 @@ class ProcessManager:
                 return f"Resumed {pid}."
         raise ValueError(f"Unsupported proc_ctl action: {action!r}")
 
+    def wait_unlocked(self, pid: str) -> bool:
+        return pid not in self._handles or self._handles[pid].done_event.is_set()
+
     def kill(self, pid: str, *, reason: str = "Killed") -> str:
-        with self._lock:
-            if (run := self._handles.get(pid)) is not None:
+        with self._lock, self._open_db() as db:
+            if not db.transition(pid, "KILLED", reason):
+                raise ValueError(f"Unknown or inactive process: {pid}")
+            if (run := self._handles.get(pid)) and not run.done_event.is_set():
                 run.killed_event.set()
                 _kill_process_group(run.proc)
-                if run.broker is not None:
-                    run.broker.close()
-        self._db_exec(
-            "UPDATE proc_table SET state = 'KILLED', blocked_reason = ?, heartbeat_at = ? WHERE pid = ?",
-            (self.scrubber.scrub(reason), utc_now_iso(), pid),
-        )
         return f"Killed {pid}."
 
     def wait(self, pid: str, timeout: float = 10.0) -> bool:
@@ -459,20 +516,16 @@ class ProcessManager:
     def shutdown(self, *, mark_interrupted: bool = True) -> None:
         with self._lock:
             runs = list(self._handles.values())
-        for r in runs:
-            if not r.done_event.is_set():
-                r.killed_event.set()
-                _kill_process_group(r.proc)
-                if r.broker is not None:
-                    r.broker.close()
-            if r.thread is not None:
-                r.thread.join(timeout=2.0)
-        if mark_interrupted:
-            self._db_exec(
-                "UPDATE proc_table SET state = 'INTERRUPTED', heartbeat_at = ? "
-                "WHERE state IN ('QUEUED', 'RUNNING', 'VERIFYING')",
-                (utc_now_iso(),),
-            )
+        for run in runs:
+            if not run.done_event.is_set():
+                run.killed_event.set()
+                _kill_process_group(run.proc)
+        with self._open_db() as db:
+            for run in runs:
+                if run.thread:
+                    run.thread.join(timeout=2.0)
+                if mark_interrupted:
+                    db.transition(run.pid, "INTERRUPTED", "Supervisor stopped. Check artifacts before retrying.")
 
 def _nested_str(val: Any, key: str) -> str | None:
     return str(val[key]) if isinstance(val, dict) and isinstance(val.get(key), str) else None

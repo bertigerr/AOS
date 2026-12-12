@@ -60,6 +60,8 @@ class SupervisorConfig:
 @dataclass(frozen=True, slots=True)
 class SecurityConfig:
     bash_mode: str = "disabled"
+    trusted_local_workers: tuple[str, ...] = ()
+    broker_skills: tuple[str, ...] = ()
 
 @dataclass(frozen=True, slots=True)
 class HarnessConfig:
@@ -85,7 +87,7 @@ class WorkbenchManifest:
     default_profile: str = "surgical_code"
     toolbox_allow: tuple[str, ...] = ()
     verifier_cmd: str = ""
-    sandbox: str = "local"
+    sandbox: str = "bwrap"
     secrets_dir: str = ".creds"
     egress_allowlist: tuple[str, ...] = ()
 
@@ -114,10 +116,12 @@ class WorkbenchManifest:
         wb_id = str(wb_tb.get("id", fallback_id)).strip()
         if not WB_ID_RE.match(wb_id):
             raise ValueError(f"Invalid workbench.id={wb_id!r}; expected alphanumeric slug")
-        sandbox = str(sec_tb.get("sandbox", "local")).strip()
+        sandbox = str(sec_tb.get("sandbox", "bwrap")).strip()
         if sandbox not in SUPPORTED_WB_SANDBOXES:
             raise ValueError(f"Unsupported workbench security.sandbox={sandbox!r}")
         secrets_rel = str(sec_tb.get("secrets_dir", ".creds")).strip().strip("/") or ".creds"
+        if ".." in Path(secrets_rel).parts or secrets_rel == ".":
+            raise ValueError("Invalid security.secrets_dir")
         sec_path = (wb_dir / secrets_rel).resolve()
         if (wb_dir / secrets_rel).is_symlink() or sec_path == wb_dir or not sec_path.is_relative_to(wb_dir):
             raise ValueError(f"Invalid workbench security.secrets_dir={secrets_rel!r} (must stay inside workbench)")
@@ -180,6 +184,14 @@ class KernelConfig:
             for k, v in _as_table(raw.get("profiles")).items() if (t := _as_table(v)) is not None
         }
         mounts = {str(k): Path(str(v)).expanduser().resolve() for k, v in _as_table(raw.get("mounts")).items()}
+        for key, path in mounts.items():
+            if not WB_ID_RE.fullmatch(key) or path.is_relative_to(home) or home.is_relative_to(path):
+                raise ValueError(f"Invalid mount {key!r} or overlap with AGENTOS_HOME")
+            if any(path.is_relative_to(other) for name, other in mounts.items() if name != key):
+                raise ValueError("Overlapping workbenches")
+        for profile in profiles.values():
+            if not (profile.timeout_sec > 0 and 0 < profile.max_cost_usd < float("inf")):
+                raise ValueError(f"Invalid budget for {profile.name}")
         return cls(
             home=home,
             node=NodeConfig(str(node_tb.get("name", "Workstation Node")), str(node_tb.get("listen", "127.0.0.1:7700")),
@@ -195,7 +207,9 @@ class KernelConfig:
             ),
             supervisor=SupervisorConfig(int(sup_tb.get("max_concurrent_workers", 5)),
                                         int(sup_tb.get("max_spawn_depth", 1))),
-            harnesses=harnesses, profiles=profiles, mounts=mounts, security=SecurityConfig(bash_mode=bash_mode),
+            harnesses=harnesses, profiles=profiles, mounts=mounts, security=SecurityConfig(
+                bash_mode, _str_tuple(sec_tb.get("trusted_local_workers")), _str_tuple(sec_tb.get("broker_skills")),
+            ),
         )
 
 @dataclass(frozen=True, slots=True)
@@ -252,7 +266,9 @@ def atomic_write_text(target: Path, content: str, *, mode: int = 0o600) -> None:
         raise
 
 def _read_template(filename: str, fallback: str) -> str:
-    cand = Path(__file__).resolve().parents[2] / "templates" / filename
+    cand = Path(__file__).with_name("templates") / filename
+    if not cand.exists():
+        cand = Path(__file__).resolve().parents[2] / "templates" / filename
     return cand.read_text(encoding="utf-8") if cand.is_file() else fallback
 
 def render_index_md(mounts: Mapping[str, Path], toolbox_dir: Path | None = None) -> str:
@@ -305,6 +321,7 @@ def mount_workbench(home: Path | str | None, workbench_path: Path | str) -> Work
     updated = _upsert_mount_in_toml(cfg_path.read_text(encoding="utf-8"), mf.id, mf.root)
     if Path(str(_as_table(tomllib.loads(updated).get("mounts")).get(mf.id, ""))).resolve() != mf.root:
         raise RuntimeError("TOML mount update verification failed")
+    KernelConfig.from_dict(cfg.home, tomllib.loads(updated))
     atomic_write_text(cfg_path, updated, mode=0o600)
     atomic_write_text(cfg.home / "index.md", render_index_md(KernelConfig.load(cfg.home).mounts), mode=0o600)
     return mf

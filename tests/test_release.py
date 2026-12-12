@@ -1,0 +1,148 @@
+"""Regression cases for supervisor ownership, review and delivery."""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from test_procmgr import _ScriptedLLM, _setup_worker_node
+
+from agentos.config import init_agentos_home, mount_workbench
+from agentos.daemon import KernelRuntime
+from agentos.db import KernelDB
+from agentos.llm import LLMError, LLMRequest, LLMResponse, ToolCall, UsageStats
+
+USAGE = UsageStats.compute(input_tokens=10, cached_tokens=0, output_tokens=5, context_window_tokens=10000)
+
+
+class Offline:
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        raise LLMError("offline")
+
+
+def test_only_owner_recovers_and_never_replays_dispatched_tools(tmp_path: Path) -> None:
+    home = init_agentos_home(tmp_path / "home").home
+    with KernelRuntime.open(home, llm=Offline()) as rt:
+        event = rt.db.enqueue_inbox(priority=2, event_type="summary", source="test", payload="preserve")
+        with pytest.raises(LLMError):
+            rt.process_next_turn()
+        claimed = rt.db.claim_pending_inbox()[0]
+        assert claimed.id == event and claimed.payload == "preserve"
+        with KernelDB(rt.db.db_path) as db:
+            assert db.claim_pending_inbox() == []
+        interrupted = rt.enqueue_user_message("do once")
+        rt._mark_dispatch(interrupted)
+    with KernelRuntime.open(home, llm=Offline()) as rt:
+        assert rt.db.claim_pending_inbox()[0].id == event
+        row = rt.db.conn.execute("SELECT * FROM deliveries").fetchone()
+        assert row["event_id"] == interrupted and "No replay" in row["body"]
+
+
+def test_root_escalation_preempts_entire_batch_and_survives_restart(tmp_path: Path) -> None:
+    home, wb, _ = _setup_worker_node(tmp_path)
+    original = (wb / "state.md").read_text()
+    write = ToolCall("w", "state_update", {"workbench": "acme-corp", "new_state_md": "invalid"})
+    ask = ToolCall("e", "escalate", {"kind": "approval", "message": "Change it?"})
+    model = _ScriptedLLM([LLMResponse("done", (write, ask), USAGE)])
+    with KernelRuntime.open(home, llm=model) as rt:
+        assert "Change it?" in rt.handle_user_message("review").reply_text
+        assert len(model.requests) == 1
+    with KernelRuntime.open(home, llm=Offline()) as rt:
+        out, _ = rt._execute_syscall(write, reply_channel="cli", closing_text="")
+        assert out.is_error
+        assert (wb / "state.md").read_text() == original
+        with pytest.raises(ValueError, match="Unknown"):
+            rt.procmgr.kill("task_9999")
+
+
+def test_worker_approval_is_local_versioned_expiring_and_single_use(tmp_path: Path) -> None:
+    home, _, harness = _setup_worker_node(tmp_path)
+    harness.write_text(harness.read_text().replace("--question", "--approval"))
+    with KernelRuntime.open(home, llm=Offline()) as rt:
+        pm = rt.procmgr
+        pid = pm.spawn(workbench_id="acme-corp", brief_text="NEED_CLARIFICATION", parent_epoch=1)
+        assert pm.wait(pid)
+        with pytest.raises(ValueError, match="operator"):
+            pm.control(pid, "resume", "yes")
+        revision = pm.control(pid, "review", operator=True).splitlines()[1].split()[-1]
+        with pytest.raises(ValueError, match="operator"):
+            pm.control(pid, "approve", revision)
+        draft = home / "runtime/tasks" / pid / "work/draft.md"
+        draft.write_text("changed")
+        with pytest.raises(ValueError, match="changed"):
+            pm.control(pid, "approve", revision, operator=True)
+        deadline = rt.db.conn.execute("SELECT deadline_at FROM proc_table").fetchone()[0]
+        with rt.db.conn:
+            rt.db.conn.execute("UPDATE proc_table SET deadline_at='2000-01-01T00:00:00+00:00'")
+        revision = pm.control(pid, "review", operator=True).splitlines()[1].split()[-1]
+        with pytest.raises(ValueError, match="expired"):
+            pm.control(pid, "approve", revision, operator=True)
+        with rt.db.conn:
+            rt.db.conn.execute("UPDATE proc_table SET deadline_at=?", (deadline,))
+        assert "Resumed" in pm.control(pid, "approve", revision, operator=True)
+        assert pm.wait(pid)
+        with pytest.raises(ValueError):
+            pm.control(pid, "approve", revision, operator=True)
+        assert "Verifier passed" in pm.control(pid, "result")
+        with pytest.raises(ValueError):
+            pm.kill(pid)
+        assert json.loads(pm.control(pid, "status"))["state"] == "DONE"
+
+
+def test_no_implicit_local_worker_or_model_verifier(tmp_path: Path) -> None:
+    home, _, _ = _setup_worker_node(tmp_path)
+    cfg = home / "kernel.toml"
+    cfg.write_text(cfg.read_text().replace('trusted_local_workers = ["acme-corp"]', "trusted_local_workers = []"))
+    with KernelRuntime.open(home, llm=Offline()) as rt:
+        with pytest.raises(PermissionError):
+            rt.procmgr.spawn(workbench_id="acme-corp", brief_text="go", parent_epoch=1)
+        call = ToolCall("x", "proc_spawn", {"workbench": "acme-corp", "brief": "go", "verifier_cmd": "true"})
+        result, _ = rt._execute_syscall(call, reply_channel="cli", closing_text="")
+        assert result.is_error and "manifest" in result.output
+
+
+def test_linux_worker_namespaces_and_readonly_verifier(tmp_path: Path) -> None:
+    binary = shutil.which("bwrap")
+    if not binary or subprocess.run([binary, "--ro-bind", "/", "/", "--unshare-all", "true"]).returncode:
+        pytest.skip("Linux bubblewrap and user namespaces required")
+    home = init_agentos_home(tmp_path / "home").home
+    wb = tmp_path / "wb"
+    (wb / "verifiers").mkdir(parents=True)
+    (wb / ".creds").mkdir()
+    (wb / ".creds/key").write_text("private-key")
+    (wb / ".env").write_text("hidden")
+    (wb / "AGENTS.md").write_text("immutable")
+    (wb / "link").symlink_to(home)
+    (wb / "workbench.toml").write_text(
+        '[workbench]\nid="project"\ndefault_profile="offline"\n[verification]\n'
+        'verifier_cmd="/usr/bin/python3 -I verifiers/check.py"\n'
+    )
+    (wb / "verifiers/check.py").write_text("from pathlib import Path\nassert Path('answer').read_text()=='42'")
+    (wb / "check.py").write_text(f"""
+from pathlib import Path
+import socket, subprocess
+for path in [{str(home)!r}, {str(wb)!r}, '.env', '.creds', 'link']:
+    assert not Path(path).exists(), path
+for name in ['AGENTS.md', 'verifiers/check.py']:
+    try:
+        Path(name).write_text('tamper')
+    except OSError:
+        continue
+    raise RuntimeError(name)
+assert not any(name != 'lo' for _, name in socket.if_nameindex())
+denied = subprocess.run(['agentos-ctl','run-skill','sample'], capture_output=True)
+assert b'not authorized' in denied.stderr, denied.stderr
+Path('answer').write_text('42')
+print("isolated")
+""")
+    mount_workbench(home, wb)
+    with (home / "kernel.toml").open("a") as cfg:
+        cfg.write('\n[harnesses.test]\ncmd=["/usr/bin/python3","-I","check.py"]\n[profiles.offline]\nharness="test"\n')
+    with KernelRuntime.open(home, llm=Offline()) as rt:
+        pid = rt.procmgr.spawn(workbench_id="project", brief_text="answer", parent_epoch=1)
+        assert rt.procmgr.wait(pid)
+        result = rt.procmgr.control(pid, "result")
+        assert "Verifier passed" in result, result
+        assert not (wb / "answer").exists()

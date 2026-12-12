@@ -14,7 +14,7 @@ from typing import Any
 
 from agentos.config import KernelConfig, atomic_write_text, resolve_secret_ref
 from agentos.db import InboxEvent, KernelDB, utc_now_iso
-from agentos.llm import HttpLLMClient, LLMClient, ToolCall, ToolResult, ToolSpec
+from agentos.llm import HttpLLMClient, LLMClient, LLMError, ToolCall, ToolResult, ToolSpec
 from agentos.mmu import EpochMMU, RotationRecord
 from agentos.procmgr import ProcessManager
 from agentos.sandbox import (
@@ -50,7 +50,7 @@ SESSION_ROTATE_TOOL = _spec("session_rotate", "Atomically write global/state.md 
 PROC_SPAWN_TOOL = _spec("proc_spawn", "Asynchronously spawn an isolated CLI worker and return pid.",
                         {"workbench": "string", "brief": "string", "brief_path": "string", "profile": "string"},
                         ("workbench",))
-PROC_CTL_TOOL = _spec("proc_ctl", "Inspect or control worker: action in {'status', 'steer', 'resume', 'kill'}.",
+PROC_CTL_TOOL = _spec("proc_ctl", "Worker status, result, steer, resume (questions only), kill.",
                       {"pid": "string", "action": "string", "payload": "string"}, ("pid", "action"))
 ESCALATE_TOOL = _spec("escalate", "Request explicit Pilot approval or decision before a sensitive action.",
                       {"kind": "string", "message": "string", "diff_path": "string"}, ("kind", "message"))
@@ -123,6 +123,8 @@ class KernelRuntime:
             extra = [v for r in refs if (v := resolve_secret_ref(r, required=False))]
             self.scrubber = scrubber or SecretScrubber.from_environment_and_mounts(config.mounts, extra_secrets=extra)
             self.db.scrub_fn = self.scrubber.scrub
+            self.owner = owner
+            self.db.recover()
             self.mmu = mmu or EpochMMU(config, db)
             self.procmgr = ProcessManager(
                 config, self.scrubber, base_secrets=tuple(extra), llm_factory=lambda: self.llm
@@ -165,7 +167,9 @@ class KernelRuntime:
             tools.append(BWRAP_BASH_TOOL)
         elif self.config.security.bash_mode == "host_unsandboxed":
             tools.append(HOST_BASH_TOOL)
-        return (*tools, PROC_SPAWN_TOOL, PROC_CTL_TOOL, STATE_UPDATE_TOOL, SESSION_ROTATE_TOOL, ESCALATE_TOOL)
+        if self.owner != "cli:chat":
+            tools.append(PROC_SPAWN_TOOL)
+        return (*tools, PROC_CTL_TOOL, STATE_UPDATE_TOOL, SESSION_ROTATE_TOOL, ESCALATE_TOOL)
 
     def _release_wal_before_io(self) -> None:
         self.db.conn.commit()
@@ -176,11 +180,18 @@ class KernelRuntime:
         notices: list[str] = []
         for ev in self.db.claim_pending_inbox(min_priority=0, max_priority=0, limit=32):
             payload = _parse_json_dict(ev.payload)
-            if ev.event_type == "kill":
-                pid = str(payload.get("pid", "")).strip()
-                if pid:
-                    self.procmgr.kill(pid, reason="Killed by P0 supervisor interrupt")
-                notice = f"[P0 interrupt] Killed process {pid or 'unknown'}"
+            if ev.event_type in {"kill", "approve", "review", "resume", "dismiss"}:
+                try:
+                    if ev.event_type == "dismiss":
+                        self.db.set_meta("approval_hold", "")
+                        result = "Request dismissed. No action was authorized."
+                    else:
+                        result = self.procmgr.control(
+                            str(payload.get("pid", "")), ev.event_type, str(payload.get("answer", "")), operator=True
+                        )
+                    notice = f"[P0 interrupt] {result}"
+                except (ValueError, KeyError, OSError) as exc:
+                    notice = f"Error: {self.scrubber.scrub(str(exc))}"
             elif ev.event_type == "hot_rotate":
                 sp = self.config.home / "global" / "state.md"
                 cur = sp.read_text(encoding="utf-8") if sp.is_file() else ""
@@ -193,7 +204,10 @@ class KernelRuntime:
             else:
                 notice = f"[P0 interrupt] Processed {ev.event_type} from {ev.source}"
             self.db.append_ui_log(sender="system_notice", channel="kernel", epoch_id=self.mmu.epoch_id, content=notice)
-            self.db.complete_inbox([ev.id])
+            if ev.source == "operator":
+                self.db.queue_delivery(ev.id, "cli", notice)
+            else:
+                self.db.complete_inbox([ev.id])
             notices.append(notice)
         return notices
 
@@ -203,20 +217,94 @@ class KernelRuntime:
 
     def handle_user_message(self, text: str, *, channel: str = "cli") -> TurnResult:
         self.process_p0_interrupts()
-        self.enqueue_user_message(text, channel=channel)
-        return self.process_next_turn() or TurnResult(
-            "", self.mmu.epoch_id, self.mmu.last_ctx_pct, self.mmu.last_kv_hit_pct, 0
-        )
+        eid = self.enqueue_user_message(text, channel=channel)
+        turn = self.process_next_turn(event_id=eid)
+        if turn is None:
+            raise RuntimeError("Missing chat event")
+        return turn
 
-    def process_next_turn(self) -> TurnResult | None:
+    def pump(self) -> None:
+        """Advance each queue independently so steady user traffic cannot starve task delivery."""
         self.process_p0_interrupts()
-        if not (events := self.db.claim_pending_inbox(min_priority=1, max_priority=3, limit=16)):
+        for priority in (2, 1, 3):
+            self.process_next_turn(publish=True, priority=priority)
+
+    def _task_notice(self, ev: InboxEvent, data: dict[str, Any]) -> str:
+        row = self.db.conn.execute(
+            "SELECT state,result_body,blocked_reason FROM proc_table WHERE pid=?", (ev.source,)
+        ).fetchone()
+        state = data.get("state", "unknown")
+        if row and row["state"] != state:
+            return f"{ev.source}: {row['state']} (previous status {state} superseded)"
+        result = (row["result_body"] or row["blocked_reason"]) if row else None
+        check = " (verifier passed)" if data.get("verified") else " (unverified)" if state == "DONE" else ""
+        body = str(result or data.get("summary") or ev.payload)
+        if len(body) > 12000:
+            body = body[:11900] + f"\n[truncated, see agentos result {ev.source}]"
+        return f"{ev.source} {state}{check}\n{body}"
+
+    def process_next_turn(
+        self, *, event_id: int | None = None, publish: bool = False, priority: int | None = None,
+    ) -> TurnResult | None:
+        self.process_p0_interrupts()
+        events = self.db.claim_pending_inbox(
+            min_priority=priority or 1, max_priority=priority or 3, limit=1, event_id=event_id
+        )
+        if not events:
             return None
+        ev = events[0]
+        data = _parse_json_dict(ev.payload)
+        channel = str(data.get("channel", "cli"))
+        dispatched = False
+        try:
+            if publish and ev.event_type in {"task_done", "task_blocked"}:
+                self.db.queue_delivery(ev.id, str(data.get("target", "cli")), self._task_notice(ev, data))
+                return None
+            if ev.event_type == "spawn":
+                self._mark_dispatch(ev.id)
+                dispatched = True
+                reply = self._syscall_proc_spawn(data, channel)
+                self.db.queue_delivery(ev.id, channel, reply)
+                return None
+            turn = self._model_turn(ev, channel, data)
+        except Exception as exc:
+            status = self.db.conn.execute("SELECT status FROM inbox_queue WHERE id=?", (ev.id,)).fetchone()[0]
+            if dispatched or status == "DISPATCHING":
+                message = "Turn interrupted after tool dispatch. Check task status before retrying. No replay."
+                if ev.event_type == "spawn" and isinstance(exc, (ValueError, OSError)):
+                    message = f"Error: {self.scrubber.scrub(str(exc))}"
+            elif not publish or ev.priority > 1:
+                with self.db.conn:
+                    self.db.conn.execute("UPDATE inbox_queue SET status='PENDING' WHERE id=?", (ev.id,))
+                raise
+            else:
+                message = "[kernel: temporary LLM error, no action taken. Please retry.]"
+            self.db.queue_delivery(ev.id, channel, message)
+            if not publish or not isinstance(exc, (LLMError, ValueError, OSError, TypeError)):
+                raise
+            return None
+        if publish:
+            self.db.queue_delivery(ev.id, channel, turn.reply_text)
+        else:
+            self.db.complete_inbox([ev.id])
+        return turn
+
+    def _mark_dispatch(self, eid: int) -> None:
+        with self.db.conn:
+            self.db.conn.execute("UPDATE inbox_queue SET status='DISPATCHING' WHERE id=?", (eid,))
+
+    def _model_turn(self, ev: InboxEvent, reply_channel: str, data: dict[str, Any]) -> TurnResult:
         zone_c_checkpoint = len(self.mmu.zone_c)
         try:
             self.mmu.check_idle_ttl_rollover()
             zone_c_checkpoint = len(self.mmu.zone_c)
-            reply_channel, combined_prompt = self._coalesce_and_log_inputs(events)
+            if ev.priority == 1:
+                combined_prompt = self.scrubber.scrub(str(data.get("text", ev.payload)))
+                self.db.append_ui_log(
+                    sender="user", channel=reply_channel, epoch_id=self.mmu.epoch_id, content=combined_prompt
+                )
+            else:
+                combined_prompt = f"<inbox_events>\n{self.scrubber.scrub(ev.payload)}\n</inbox_events>"
             self.mmu.append_user_turn(combined_prompt)
             oom_triggered = self.mmu.hard_oom_active
             total_tools, rotated_to, final_reply, last_clean, reply_logged = 0, None, "", "", False
@@ -226,13 +314,29 @@ class KernelRuntime:
                 self._release_wal_before_io()
                 resp = self.llm.complete(self.mmu.build_request(tools, session_rotate_tool=SESSION_ROTATE_TOOL))
                 last_clean = self.scrubber.scrub(resp.text).strip()
-                self.mmu.append_assistant_turn(last_clean, resp.tool_calls, resp.usage)
+                calls = tuple(ToolCall(
+                    tc.call_id, tc.name, json.loads(self.scrubber.scrub(json.dumps(tc.arguments, ensure_ascii=False))),
+                    tc.thought_signature,
+                ) for tc in resp.tool_calls)
+                if not calls and not last_clean:
+                    raise LLMError("Empty model response")
+                self.mmu.append_assistant_turn(last_clean, calls, resp.usage)
                 oom_triggered = oom_triggered or self.mmu.hard_oom_active
                 if not resp.tool_calls:
                     final_reply = last_clean
                     break
                 step_results: list[ToolResult] = []
-                for tc in resp.tool_calls:
+                self._mark_dispatch(ev.id)
+                if escalation := next((c for c in calls if c.name == "escalate"), None):
+                    tr, _ = self._execute_syscall(escalation, reply_channel=reply_channel, closing_text="")
+                    self.mmu.append_tool_results([
+                        tr if c is escalation else ToolResult(c.call_id, c.name, "Paused for review", True)
+                        for c in calls
+                    ])
+                    total_tools += 1
+                    final_reply = tr.output
+                    break
+                for tc in calls:
                     self._release_wal_before_io()
                     tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=last_clean)
                     total_tools += 1
@@ -268,28 +372,6 @@ class KernelRuntime:
             raise
         finally:
             self.mmu.heal_dangling_tool_calls()
-            self.db.complete_inbox([ev.id for ev in events])
-
-    def _coalesce_and_log_inputs(self, events: list[InboxEvent]) -> tuple[str, str]:
-        reply_channel, user_chunks, bg_chunks = "cli", [], []
-        for idx, ev in enumerate(events):
-            data = _parse_json_dict(ev.payload)
-            if ev.priority == 1 and ev.event_type == "message":
-                channel = str(data.get("channel", "cli"))
-                if idx == 0:
-                    reply_channel = channel
-                scrubbed = self.scrubber.scrub(str(data.get("text", ev.payload)))
-                self.db.append_ui_log(sender="user", channel=channel, epoch_id=self.mmu.epoch_id, content=scrubbed)
-                user_chunks.append(scrubbed)
-            else:
-                bg_chunks.append(
-                    f'<inbox_event priority="{ev.priority}" source="{ev.source}" type="{ev.event_type}">\n'
-                    f"{self.scrubber.scrub(ev.payload)}\n</inbox_event>"
-                )
-        sections = ["\n\n".join(user_chunks)] if user_chunks else []
-        if bg_chunks:
-            sections.append("<inbox_events>\n" + "\n".join(bg_chunks) + "\n</inbox_events>")
-        return reply_channel, "\n\n".join(sections)
 
     def _resolve_mounted_workbench(self, workbench_id: str) -> Path:
         wb_key = workbench_id.strip()
@@ -324,13 +406,22 @@ class KernelRuntime:
                     start_line=int(a.get("start_line", 1) or 1), max_lines=int(a.get("max_lines", 200) or 200),
                 )
                 return ToolResult(tc.call_id, tc.name, out, False), None
+            if self.db.get_meta("approval_hold") and tc.name not in {"escalate", "proc_ctl"}:
+                raise ValueError("Approval on hold. Operator must dismiss the request locally.")
             if tc.name == "bash":
                 out, is_err = self._syscall_bash(a)
                 return ToolResult(tc.call_id, tc.name, out, is_err), None
             if tc.name == "proc_spawn":
-                return ToolResult(tc.call_id, tc.name, self._syscall_proc_spawn(a), False), None
+                return ToolResult(tc.call_id, tc.name, self._syscall_proc_spawn(a, reply_channel), False), None
             if tc.name == "proc_ctl":
-                out = self.procmgr.control(str(a.get("pid", "")), str(a.get("action", "")), str(a.get("payload") or ""))
+                act = str(a.get("action", "")).strip().lower()
+                if self.owner == "cli:chat" and act == "resume":
+                    raise ValueError("Start agentos up first")
+                if self.db.get_meta("approval_hold") and act not in {"status", "result", "kill"}:
+                    raise ValueError("Approval on hold")
+                out = self.procmgr.control(str(a.get("pid", "")), act, str(a.get("payload") or ""))
+                if act == "result" and len(out) > 16000:
+                    out = out[:16000] + "\n[truncated, use agentos result for full output]"
                 return ToolResult(tc.call_id, tc.name, out, False), None
             if tc.name == "escalate":
                 kind = str(a.get("kind", "approval")).strip().lower()
@@ -341,7 +432,10 @@ class KernelRuntime:
                 notice = f"[ESCALATE:{kind.upper()}] {msg}" + (f" (diff: {diff})" if diff else "")
                 self.db.append_ui_log(sender="system_notice", channel="kernel", epoch_id=self.mmu.epoch_id,
                                       content=notice)
-                return ToolResult(tc.call_id, tc.name, f"Recorded {kind} escalation for Pilot review.", False), None
+                if kind == "approval":
+                    self.db.set_meta("approval_hold", notice)
+                    notice += "\nPaused. Use agentos dismiss to discard this action."
+                return ToolResult(tc.call_id, tc.name, notice, False), None
             if tc.name == "state_update":
                 return ToolResult(tc.call_id, tc.name, self._syscall_state_update(a), False), None
             if tc.name == "session_rotate":
@@ -367,7 +461,9 @@ class KernelRuntime:
         )
         return f"[exit_code={res.exit_code}]\n{res.output}".rstrip(), res.exit_code != 0
 
-    def _syscall_proc_spawn(self, args: dict[str, Any]) -> str:
+    def _syscall_proc_spawn(self, args: dict[str, Any], channel: str) -> str:
+        if self.owner == "cli:chat" or self.db.get_meta("approval_hold"):
+            raise ValueError("Worker unavailable. Check approval hold and start agentos up.")
         wb_id = str(args.get("workbench", "")).strip()
         if "verifier_cmd" in args:
             raise ValueError("Only a workbench manifest can configure a verifier")
@@ -376,7 +472,7 @@ class KernelRuntime:
             base, excluded = self._resolve_fs_scope(wb_id)
             brief = safe_read_file(base, str(path), excluded_dirs=excluded, scrubber=self.scrubber, max_lines=400)
         pid = self.procmgr.spawn(
-            workbench_id=wb_id, brief_text=brief, parent_epoch=self.mmu.epoch_id,
+            workbench_id=wb_id, brief_text=brief, parent_epoch=self.mmu.epoch_id, target=channel,
             profile_name=str(args["profile"]) if args.get("profile") else None,
         )
         return json.dumps({"pid": pid, "state": "RUNNING"}, ensure_ascii=False)

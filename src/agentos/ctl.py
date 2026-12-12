@@ -62,6 +62,7 @@ class WorkerSocketBroker:
     def __init__(
         self, *, pid: str, sock_path: Path, auth_token: str, workbench: WorkbenchManifest, work_dir: Path,
         scratch_home: Path, base_secrets: Sequence[str] = (), toolbox_root: Path | None = None,
+        allowed_skills: tuple[str, ...] | None = None,
         on_escalate: EscalateCallback | None = None, skill_timeout_sec: int = 60,
     ) -> None:
         if not auth_token:
@@ -70,6 +71,7 @@ class WorkerSocketBroker:
         self.workbench, self.work_dir, self.scratch_home = workbench, work_dir, scratch_home
         self._base_secrets = tuple(base_secrets)
         self.toolbox_root = toolbox_root or (Path(__file__).resolve().parents[2] / "toolbox")
+        self.allowed_skills = allowed_skills
         self._on_escalate = on_escalate
         self.skill_timeout_sec = max(1, min(skill_timeout_sec, 120))
         self._server_sock: socket.socket | None = None
@@ -129,7 +131,10 @@ class WorkerSocketBroker:
                     raw = conn.makefile("rb").readline(MAX_RPC_BYTES).decode("utf-8", errors="replace")
                 except OSError:
                     continue
-                resp = self._dispatch_json(raw.strip())
+                try:
+                    resp = self._dispatch_json(raw.strip())
+                except (OSError, ValueError, TypeError, RecursionError):
+                    resp = {"ok": False, "error": "broker request failed"}
                 with contextlib.suppress(OSError):
                     conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
 
@@ -151,6 +156,8 @@ class WorkerSocketBroker:
         if not SKILL_NAME_RE.match(skill_name):
             raise SandboxViolationError(f"Invalid skill name: {skill_name!r}")
         wb_skills_root = self.workbench.root / "skills"
+        if wb_skills_root.is_symlink():
+            raise SandboxViolationError("Symlinked skill root")
         if (wb_cand := wb_skills_root / skill_name).exists():
             if wb_cand.is_symlink() or not wb_cand.is_dir():
                 raise SandboxViolationError(f"Workbench skill {skill_name!r} must be a regular directory")
@@ -163,6 +170,8 @@ class WorkerSocketBroker:
 
     def _op_run_skill(self, req: dict[str, Any]) -> dict[str, Any]:
         skill_name = str(req.get("skill", "")).strip()
+        if self.allowed_skills is not None and f"{self.workbench.id}/{skill_name}" not in self.allowed_skills:
+            return {"ok": False, "error": "skill not authorized by node"}
         raw_args = req.get("args", [])
         skill_args = [str(a) for a in raw_args][:64] if isinstance(raw_args, list) else []
         cred_env, cred_secrets = load_workbench_credentials(resolve_workbench_secrets_dir(self.workbench.root))
@@ -178,7 +187,7 @@ class WorkerSocketBroker:
         runner = sys.executable if entrypoint.suffix == ".py" else (shutil.which("bash") or "/bin/bash")
         try:
             proc = subprocess.run(
-                [runner, str(entrypoint), *skill_args], cwd=str(self.work_dir), env=child_env,
+                [runner, str(entrypoint), *skill_args], cwd=entrypoint.parent, env=child_env,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=self.skill_timeout_sec, check=False,
             )
             combined, rc = "\n".join(p for p in (proc.stdout, proc.stderr) if p).strip(), proc.returncode

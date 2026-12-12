@@ -87,6 +87,8 @@ def test_kernel_loc_ceiling() -> None:
     py_files = sorted(src_dir.rglob("*.py"))
     assert py_files, "Expected at least __init__.py inside src/agentos/"
     total_lines = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in py_files)
+    all_lines = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in src_dir.parent.rglob("*.py"))
+    assert all_lines < 4500, f"Kernel and adapters size: {all_lines}"
     assert total_lines < MAX_KERNEL_LOC, (
         f"Invariant #1 violated: kernel size is {total_lines} lines (hard ceiling: < {MAX_KERNEL_LOC} LoC)"
     )

@@ -162,6 +162,23 @@ def test_p0_interrupts_preempt_queue_and_session_rotate_leaves_clean_next_epoch(
     db = KernelDB(home / "runtime" / "kernel.sqlite", ui_log_jsonl_path=home / "logs" / "ui_log.jsonl")
     usage = UsageStats.compute(input_tokens=2_000, cached_tokens=1_800, output_tokens=80, context_window_tokens=200_000)
 
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                text="Milestone saved; rotating epoch.",
+                tool_calls=(
+                    ToolCall(
+                        "rot_1",
+                        "session_rotate",
+                        {"new_global_state_md": "# Global Epoch 2\n- Task 42 stopped.\n", "note": "wrap-up"},
+                    ),
+                ),
+                usage=usage,
+            )
+        ]
+    )
+
+    rt = KernelRuntime(cfg, db, llm)
     # Seed a RUNNING process in proc_table to verify P0 kill interrupt
     db.conn.execute(
         "INSERT INTO proc_table(pid, auth_token, parent_epoch, workbench, profile, harness, state, "
@@ -184,23 +201,6 @@ def test_p0_interrupts_preempt_queue_and_session_rotate_leaves_clean_next_epoch(
     )
     db.conn.commit()
 
-    llm = ScriptedLLM(
-        [
-            LLMResponse(
-                text="Milestone saved; rotating epoch.",
-                tool_calls=(
-                    ToolCall(
-                        "rot_1",
-                        "session_rotate",
-                        {"new_global_state_md": "# Global Epoch 2\n- Task 42 stopped.\n", "note": "wrap-up"},
-                    ),
-                ),
-                usage=usage,
-            )
-        ]
-    )
-
-    rt = KernelRuntime(cfg, db, llm)
     try:
         # Enqueue P2 worker event, P1 user message, AND P0 kill interrupt
         db.enqueue_inbox(
@@ -217,7 +217,7 @@ def test_p0_interrupts_preempt_queue_and_session_rotate_leaves_clean_next_epoch(
             payload=json.dumps({"pid": "task_0042"}),
         )
 
-        # process_next_turn must execute P0 kill FIRST (so running=none in telemetry!), coalesce P1+P2, and rotate
+        # process_next_turn must execute P0 kill FIRST (so running=none in telemetry!), isolate P1 from P2, and rotate
         turn = rt.process_next_turn()
         assert turn is not None
         assert turn.rotated_to_epoch == 2
@@ -229,7 +229,9 @@ def test_p0_interrupts_preempt_queue_and_session_rotate_leaves_clean_next_epoch(
         assert row["state"] == "KILLED"
         first_prompt = llm.requests[0].messages[0].content
         assert "running=none" in first_prompt
-        assert "<inbox_events>" in first_prompt
-        assert "task_0041" in first_prompt
+        assert "<inbox_events>" not in first_prompt
+        assert "task_0041" not in first_prompt
+        rt.pump()
+        assert "Tests passed" in db.conn.execute("SELECT body FROM deliveries").fetchone()[0]
     finally:
         rt.close()

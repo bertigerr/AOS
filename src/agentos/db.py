@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS inbox_queue (
     event_type TEXT NOT NULL, payload TEXT NOT NULL, status TEXT DEFAULT 'PENDING', created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_status_prio ON inbox_queue(status, priority, id);
+CREATE TABLE IF NOT EXISTS deliveries (
+    event_id INTEGER PRIMARY KEY REFERENCES inbox_queue(id), target TEXT NOT NULL, body TEXT NOT NULL,
+    sent_chunks INTEGER NOT NULL DEFAULT 0, delivered_at TEXT
+);
 CREATE TABLE IF NOT EXISTS proc_table (
     pid TEXT PRIMARY KEY, auth_token TEXT NOT NULL, parent_epoch INTEGER NOT NULL,
     workbench TEXT NOT NULL, profile TEXT NOT NULL, harness TEXT NOT NULL, harness_sid TEXT,
@@ -77,7 +81,8 @@ class KernelDB:
     """Deterministic SQLite WAL store. Commits every write transaction immediately before I/O."""
 
     def __init__(
-        self, db_path: Path, ui_log_jsonl_path: Path | None = None, *, scrub_fn: Callable[[str], str] | None = None
+        self, db_path: Path, ui_log_jsonl_path: Path | None = None, *,
+        scrub_fn: Callable[[str], str] | None = None, initialize: bool = True
     ) -> None:
         self.db_path, self.ui_log_jsonl_path = db_path, ui_log_jsonl_path
         self.scrub_fn = scrub_fn
@@ -86,12 +91,19 @@ class KernelDB:
         self.conn.row_factory = sqlite3.Row
         os.chmod(self.db_path, 0o600)
         for pragma in (
-            "journal_mode=WAL", "synchronous=NORMAL", "foreign_keys=ON", "busy_timeout=5000", "secure_delete=ON"
+            "journal_mode=WAL", "synchronous=FULL", "foreign_keys=ON", "busy_timeout=5000", "secure_delete=ON"
         ):
             self.conn.execute(f"PRAGMA {pragma};")
+        self.initialize = initialize
+        if not initialize:
+            return
         self.conn.executescript(SCHEMA_SQL)
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(proc_table)")}
+        if "target" not in columns:
+            self.conn.execute("ALTER TABLE proc_table ADD COLUMN target TEXT NOT NULL DEFAULT 'cli'")
+        if "result_body" not in columns:
+            self.conn.execute("ALTER TABLE proc_table ADD COLUMN result_body TEXT")
         self.conn.execute("INSERT OR IGNORE INTO kernel_meta(key, value) VALUES (?, ?)", ("current_epoch_id", "1"))
-        self.conn.execute("UPDATE inbox_queue SET status = 'PENDING' WHERE status = 'PROCESSING'")
         self.conn.commit()
 
     def __enter__(self) -> KernelDB:
@@ -102,12 +114,55 @@ class KernelDB:
 
     def close(self) -> None:
         try:
-            if self.conn.in_transaction:
-                self.conn.commit()
-            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        except sqlite3.Error:
-            pass
-        self.conn.close()
+            self.conn.rollback()
+            if self.initialize:
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            self.conn.close()
+
+    def queue_delivery(self, event_id: int, target: str, body: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO deliveries(event_id,target,body) VALUES(?,?,?)",
+                (event_id, target, self.scrub_fn(body) if self.scrub_fn else body),
+            )
+            self.conn.execute("UPDATE inbox_queue SET status='DONE',payload='' WHERE id=?", (event_id,))
+
+    def recover(self) -> None:
+        # Only the flock owner may reclaim events. Never replay a possible side effect.
+        with self.conn:
+            self.conn.execute("UPDATE inbox_queue SET status='PENDING' WHERE status='PROCESSING'")
+        for row in self.conn.execute("SELECT id,payload FROM inbox_queue WHERE status='DISPATCHING'").fetchall():
+            target = json.loads(row["payload"]).get("channel", "cli")
+            self.queue_delivery(row["id"], target, "Turn interrupted. Check task status before retrying. No replay.")
+        for row in self.conn.execute(
+            "SELECT pid FROM proc_table WHERE state IN ('QUEUED','RUNNING','VERIFYING')"
+        ).fetchall():
+            self.transition(row["pid"], "INTERRUPTED", "Supervisor stopped. Check artifacts before retrying.")
+
+    def transition(self, pid: str, state: str, detail: str) -> bool:
+        # Status and notification must commit together, even across SIGKILL.
+        clean = self.scrub_fn(detail) if self.scrub_fn else detail
+        terminal = state in {"DONE", "FAILED"}
+        with self.conn:
+            row = self.conn.execute(
+                "UPDATE proc_table SET state=?, heartbeat_at=?,blocked_reason=?,result_body=? "
+                "WHERE pid=? AND (state IN ('RUNNING','QUEUED','VERIFYING') OR "
+                "(?='KILLED' AND state IN ('BLOCKED_APPROVAL','BLOCKED_QUESTION'))) "
+                "RETURNING result_path,verifier_cmd,target",
+                (state, utc_now_iso(), None if terminal else clean, clean if terminal else None, pid, state),
+            ).fetchone()
+            if row is None:
+                return False
+            data = {"pid": pid, "state": state, "summary": clean[:400], "truncated": len(clean) > 400,
+                    "target": row["target"], "verified": state == "DONE" and bool(row["verifier_cmd"]),
+                    "result_path": row["result_path"] if terminal else None}
+            kind = "task_blocked" if state.startswith("BLOCKED") else "task_done"
+            self.conn.execute(
+                "INSERT INTO inbox_queue(priority,source,event_type,payload,created_at) VALUES(2,?,?,?,?)",
+                (pid, kind, json.dumps(data, ensure_ascii=False), utc_now_iso()),
+            )
+        return True
 
     def journal_mode(self) -> str:
         return str(self.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
@@ -173,13 +228,16 @@ class KernelDB:
         self.conn.commit()
         return int(cur.lastrowid or 0)
 
-    def claim_pending_inbox(self, *, min_priority: int = 0, max_priority: int = 3, limit: int = 32) -> list[InboxEvent]:
+    def claim_pending_inbox(
+        self, *, min_priority: int = 0, max_priority: int = 3, limit: int = 32, event_id: int | None = None
+    ) -> list[InboxEvent]:
         with self.conn:
             rows = self.conn.execute(
                 "UPDATE inbox_queue SET status='PROCESSING' WHERE id IN (SELECT id FROM inbox_queue "
-                "WHERE status='PENDING' AND priority BETWEEN ? AND ? ORDER BY priority, id LIMIT ?) "
+                "WHERE status='PENDING' AND priority BETWEEN ? AND ? AND (? IS NULL OR id=?) "
+                "ORDER BY priority, id LIMIT ?) "
                 "RETURNING id, priority, source, event_type, payload, status, created_at",
-                (min_priority, max_priority, limit),
+                (min_priority, max_priority, event_id, event_id, limit),
             ).fetchall()
         return sorted((InboxEvent(*r) for r in rows), key=lambda e: (e.priority, e.id))
 

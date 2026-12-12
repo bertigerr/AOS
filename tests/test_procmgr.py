@@ -96,6 +96,7 @@ def _setup_worker_node(tmp_path: Path) -> tuple[Path, Path, Path]:
 
     (wb / "workbench.toml").write_text(
         '[workbench]\nid = "acme-corp"\nname = "ACME"\ndefault_profile = "test_worker"\n'
+        '[security]\nsandbox = "local"\n'
         f'[verification]\nverifier_cmd = "{sys.executable} verifiers/verify.py"\n',
         encoding="utf-8",
     )
@@ -109,7 +110,10 @@ def _setup_worker_node(tmp_path: Path) -> tuple[Path, Path, Path]:
         f'resume_cmd = ["{sys.executable}", "{fake_cli}", "--resume", "{{sid}}", "{{prompt}}"]\n'
         f'\n[profiles.test_worker]\nharness = "fake_cli"\nmax_cost_usd = 1.0\ntimeout_sec = 30\n'
     )
-    atomic_write_text(cfg_p, cfg_p.read_text(encoding="utf-8") + extra_toml, mode=0o600)
+    config = cfg_p.read_text().replace(
+        "[security]", '[security]\ntrusted_local_workers = ["acme-corp"]\nbroker_skills = ["acme-corp/db-check"]'
+    )
+    atomic_write_text(cfg_p, config + extra_toml)
     return home, wb, fake_cli
 
 

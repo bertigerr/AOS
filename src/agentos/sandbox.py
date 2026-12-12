@@ -125,6 +125,9 @@ def resolve_workbench_secrets_dir(workbench_root: Path) -> Path:
         return workbench_root.resolve() / ".creds"
     return (manifest.root / manifest.secrets_dir).resolve()
 
+def sensitive_path(path: Path) -> bool:
+    return any(part in {".creds", ".git", ".runtime", "SOUL.md"} or part.startswith(".env") for part in path.parts)
+
 def _verify_safe_read_target(base_dir: Path, rel_path: str, excluded_dirs: Iterable[Path]) -> Path:
     base_resolved = base_dir.resolve()
     raw = (base_resolved / (rel_path.strip() or ".")).resolve()
@@ -133,8 +136,8 @@ def _verify_safe_read_target(base_dir: Path, rel_path: str, excluded_dirs: Itera
     for ex in excluded_resolved:
         if raw == ex or raw.is_relative_to(ex):
             raise SandboxViolationError(f"Access to protected directory is forbidden: {rel_path!r}")
-    if ".creds" in raw.relative_to(base_resolved).parts:
-        raise SandboxViolationError("Access to .creds is forbidden.")
+    if sensitive_path(raw.relative_to(base_resolved)):
+        raise SandboxViolationError("Access to .creds or private files is forbidden.")
     return raw
 
 def safe_list_dir(
@@ -147,13 +150,15 @@ def safe_list_dir(
     base_resolved = base_dir.resolve()
     rows: list[str] = []
     for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name)):
-        if entry.name == ".creds":
+        if sensitive_path(Path(entry.name)):
             continue
         try:
             resolved_entry = entry.resolve()
         except OSError:
             continue
         if not resolved_entry.is_relative_to(base_resolved):
+            continue
+        if sensitive_path(resolved_entry.relative_to(base_resolved)):
             continue
         if any(resolved_entry == ex or resolved_entry.is_relative_to(ex) for ex in excluded):
             continue
@@ -177,9 +182,9 @@ def safe_read_file(
         st = target.stat()
     except FileNotFoundError as exc:
         raise ValueError(f"File not found: {rel_path!r}") from exc
-    if not stat.S_ISREG(st.st_mode):
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise SandboxViolationError(f"Not a regular file: {rel_path!r}")
-    fd = os.open(target, os.O_RDONLY)
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         raw_bytes = os.read(fd, MAX_READ_FILE_BYTES)
     finally:
@@ -285,3 +290,29 @@ def run_configured_bash(
     if len(combined) > MAX_OUTPUT_CHARS:
         combined = combined[:MAX_OUTPUT_CHARS] + "\n...[truncated by kernel]"
     return BashResult(proc.returncode, combined)
+
+def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: Path | None) -> list[str]:
+    """Minimal Linux root. No host home, host /tmp, network or parent processes."""
+    binary = shutil.which("bwrap")
+    if not binary:
+        raise SandboxViolationError("bwrap unavailable. No host fallback.")
+    args = [binary, "--die-with-parent", "--unshare-all", "--new-session", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/scratch", "--dir", "/worker"]
+    for path in ("/usr", "/bin", "/lib", "/lib64"):
+        if Path(path).exists():
+            args.extend(["--ro-bind", path, path])
+    args.extend(["--bind" if socket else "--ro-bind", str(work), "/work", "--chdir", "/work"])
+    env.update(HOME="/worker", TMPDIR="/scratch", PATH="/usr/bin:/bin", WORKBENCH_RUNTIME="/scratch")
+    if socket:
+        args.extend(["--ro-bind", str(socket), "/broker.sock", "--ro-bind", str(Path(__file__).parent), "/opt/agentos"])
+        launcher = work.parent / "agentos-ctl"
+        if not launcher.exists():
+            launcher.write_text("#!/bin/sh\nexec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0,\"/opt\"); "
+                                "from agentos.ctl import main; sys.exit(main())' \"$@\"\n")
+            launcher.chmod(0o500)
+        args.extend(["--ro-bind", str(launcher), "/opt/bin/agentos-ctl"])
+        env.update(AGENTOS_SOCKET="/broker.sock", PATH="/opt/bin:/usr/bin:/bin")
+        for name in ("AGENTS.md", "state.md", "verifiers", "skills"):
+            if (work / name).exists():
+                args.extend(["--ro-bind", str(work / name), f"/work/{name}"])
+    return [*args, "--", *argv]

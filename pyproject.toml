@@ -32,7 +32,7 @@ packages = ["src/agentos", "src/agentos_adapters"]
 "templates" = "agentos/templates"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "templates", "tests", "pyproject.toml", "README.md", "LICENSE", "ARCHITECTURE.md"]
+only-include = ["src", "templates", "tests", "scripts", "pyproject.toml", "README.md", "LICENSE", "ARCHITECTURE.md"]
 
 [tool.mypy]
 python_version = "3.12"

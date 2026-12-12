@@ -172,3 +172,26 @@ def test_llm_failure_after_dispatch_returns_notice_without_replay(tmp_path: Path
         assert len(reports) == 2
         assert "No replay" in reports[0] and "DONE" in reports[1]
         assert (tmp_path / "harness.calls").read_text() == "started\n"
+
+
+def test_attached_chat_uses_existing_owner_and_cli_request_id(tmp_path: Path) -> None:
+    home = service_home(tmp_path)
+    model = _ScriptedLLM([LLMResponse("local answer", (), USAGE)])
+    with KernelRuntime.open(home, llm=model, owner="service") as rt:
+        with subprocess.Popen(
+            [sys.executable, "-m", "agentos", "chat", "--home", str(home), "connected"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+        ) as client:
+            for _ in range(100):
+                rt.pump()
+                if client.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if client.poll() is None:
+                client.kill()
+            assert client.communicate(timeout=5)[0].strip() == "local answer"
+            assert client.returncode == 0
+        assert len(model.requests) == 1
+        assert "connected" in model.requests[0].messages[-1].content
+        receipt = rt.db.conn.execute("SELECT delivered_at FROM deliveries").fetchone()
+        assert receipt[0]

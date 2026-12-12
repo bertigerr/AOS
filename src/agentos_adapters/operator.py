@@ -80,6 +80,8 @@ def run_service(home: str | None, *, require_telegram: bool = False) -> int:
             raise ValueError("channels.telegram.enabled is false in kernel.toml")
         poller = TelegramPoller(telegram) if telegram.enabled else None
         if poller:
+            if rt.db.get_meta("telegram_owner") not in {None, str(telegram.allowed_user_id)}:
+                raise ValueError("Telegram owner changed. Use a separate home.")
             resolve_secret_ref(telegram.bot_token_ref)
         previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
         print(f"AgentOS up (epoch={rt.mmu.epoch_id}, telegram={telegram.enabled})", flush=True)

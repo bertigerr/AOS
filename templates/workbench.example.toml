@@ -12,9 +12,5 @@ verifier_cmd = "./verifiers/run_checks.sh"
 [security]
 sandbox = "bwrap"
 secrets_dir = ".creds"
-egress_allowlist = [
-    "git.acme.internal",
-    "traces.acme.internal",
-    "tickets.acme.internal",
-    "llm-gateway.acme.internal",
-]
+# Offline in 0.1.0. Non-empty allowlists require a future network policy driver.
+egress_allowlist = []

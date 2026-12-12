@@ -61,6 +61,7 @@ class _WorkerRun:
     broker: WorkerSocketBroker | None = None
     thread: threading.Thread | None = None
     killed_event: threading.Event = field(default_factory=threading.Event)
+    resuming: bool = False
     escalated_state: str = ""
     done_event: threading.Event = field(default_factory=threading.Event)
 
@@ -148,7 +149,11 @@ class ProcessManager:
         run.thread = threading.Thread(target=self._supervise_worker, args=(run,), name=f"worker-{run.pid}", daemon=True)
         self._handles = {pid: r for pid, r in self._handles.items() if not r.done_event.is_set()}
         self._handles[run.pid] = run
-        run.thread.start()
+        try:
+            run.thread.start()
+        except RuntimeError:
+            self._handles.pop(run.pid)
+            self._finalize_task(run.pid, run.task_dir, "FAILED", "Could not start worker thread")
 
     def spawn(
         self, *, workbench_id: str, brief_text: str, parent_epoch: int, profile_name: str | None = None,
@@ -205,7 +210,8 @@ class ProcessManager:
             )
             db.conn.commit()
             self._launch_run(_WorkerRun(
-                pid, wb, profile, harness_cfg, auth_tok, task_dir, work_dir, self._compose_prompt(task_dir), "",
+                pid, wb, profile, harness_cfg, auth_tok, task_dir, work_dir,
+                self._compose_prompt(task_dir) if harness_cfg else self.scrubber.scrub(brief_text), "",
                 eff_verifier, tok_cap, dl_dt.timestamp(),
             ))
             return pid
@@ -229,18 +235,21 @@ class ProcessManager:
         )
         run.broker = broker
         try:
-            if not run.work_dir.exists():
+            if run.harness_cfg is None and not run.verifier_cmd:
+                run.work_dir.mkdir(mode=0o700, exist_ok=True)
+            elif not run.work_dir.exists():
                 copy_workspace(run.wb.root, run.work_dir, {run.wb.root / run.wb.secrets_dir})
             if run.killed_event.is_set():
                 return
             scratch.mkdir(mode=0o700, exist_ok=True)
-            broker.start()
+            if run.harness_cfg:
+                broker.start()
             sid, prompt, last_out = run.initial_sid, run.initial_prompt, ""
             for attempt in range(MAX_VERIFY_RETRIES + 1):
                 if run.killed_event.is_set() or run.escalated_state:
                     return
                 rc, out_txt, sid, fail_why = self._exec_attempt(
-                    run, sock_path, scratch, t_scrub, prompt, sid, bool(run.initial_sid) or attempt > 0
+                    run, sock_path, scratch, t_scrub, prompt, sid, run.resuming or attempt > 0
                 )
                 last_out = out_txt
                 if run.killed_event.is_set() or run.escalated_state:
@@ -263,7 +272,7 @@ class ProcessManager:
                         run.pid, run.task_dir, "DONE", f"{last_out}\n\n[Verifier passed]\n{v_out}".strip()
                     )
                     return
-                if attempt >= MAX_VERIFY_RETRIES or (run.harness_cfg is not None and not run.harness_cfg.resume_cmd):
+                if attempt >= MAX_VERIFY_RETRIES or not run.harness_cfg or not run.harness_cfg.resume_cmd:
                     self._finalize_task(
                         run.pid, run.task_dir, "FAILED", f"Verifier failed ({attempt + 1}x):\n{v_out}\n\n{last_out}"
                     )
@@ -292,8 +301,12 @@ class ProcessManager:
             return 124, "", sid, "deadline_exceeded"
         if run.harness_cfg is None:
             try:
-                req = LLMRequest("AgentOS native_lite worker.", "", (ChatMessage(role="user", content=prompt),))
-                resp = self._llm_factory().complete(req)
+                req = LLMRequest("Answer from the supplied brief only. No tools or filesystem access.",
+                                 "", (ChatMessage(role="user", content=prompt),))
+                llm = self._llm_factory()
+                if isinstance(llm, HttpLLMClient):
+                    llm = llm.with_timeout(run.deadline_ts - time.time())
+                resp = llm.complete(req)
                 if run.killed_event.is_set():
                     return 1, "", sid, "cancelled"
                 used, _ = self._add_usage(run.pid, resp.usage.input_tokens + resp.usage.output_tokens, 0.0, sid)
@@ -398,7 +411,10 @@ class ProcessManager:
 
     def _finalize_task(self, pid: str, task_dir: Path, final_state: str, result_body: str) -> None:
         body = self.scrubber.scrub(result_body).strip()
-        atomic_write_text(task_dir / "result.md", body + "\n")
+        try:
+            atomic_write_text(task_dir / "result.md", body + "\n")
+        except OSError:
+            final_state, body = "FAILED", "Unable to write result.md. Check disk and permissions."
         with self._open_db() as db:
             db.transition(pid, final_state, body)
 
@@ -452,6 +468,8 @@ class ProcessManager:
                 profile = self._resolve_profile(wb, str(row["profile"]))
                 harness_cfg = self._resolve_harness(str(row["harness"]))
                 dl_dt = datetime.now(UTC) + timedelta(seconds=profile.timeout_sec)
+                if harness_cfg and not row["harness_sid"] and "{sid}" in " ".join(harness_cfg.resume_cmd):
+                    raise ValueError("Missing worker session id")
                 if harness_cfg and not harness_cfg.resume_cmd:
                     raise ValueError("No resume command configured")
                 token = secrets.token_hex(24)
@@ -466,7 +484,7 @@ class ProcessManager:
                     pid, wb, profile, harness_cfg, token, task_dir, Path(str(row["sandbox_path"])),
                     self._compose_prompt(task_dir, f"Pilot/ROOT answer: {clean_payload}"),
                     str(row["harness_sid"] or ""), str(row["verifier_cmd"] or ""), int(row["max_tokens"]),
-                    dl_dt.timestamp(),
+                    dl_dt.timestamp(), resuming=True,
                 ))
                 return f"Resumed {pid}."
         raise ValueError(f"Unsupported proc_ctl action: {action!r}")

@@ -146,3 +146,96 @@ print("isolated")
         result = rt.procmgr.control(pid, "result")
         assert "Verifier passed" in result, result
         assert not (wb / "answer").exists()
+
+
+def test_migration_preserves_pre_release_history_and_is_idempotent(tmp_path: Path) -> None:
+    home = init_agentos_home(tmp_path / "home").home
+    path = home / "runtime/kernel.sqlite"
+    with KernelDB(path) as old:
+        old.append_ui_log(sender="user", channel="cli", epoch_id=1, content="retain me")
+        old.conn.executescript(
+            "ALTER TABLE proc_table DROP COLUMN result_body; ALTER TABLE proc_table DROP COLUMN target;"
+            "DROP TABLE deliveries; DROP TABLE watches;"
+        )
+        old.set_meta("telegram_update_offset", "413")
+    for _ in range(2):
+        with KernelRuntime.open(home, llm=Offline()) as rt:
+            assert rt.db.recent_ui_log()[0].content == "retain me"
+            assert rt.db.get_meta("telegram_update_offset") == "413"
+            assert rt.db.conn.execute("SELECT target,result_body FROM proc_table").fetchall() == []
+            rt.pump()
+
+
+def test_refuse_implicit_verifier_replay_and_enforce_budgets(tmp_path: Path) -> None:
+    home, wb, harness = _setup_worker_node(tmp_path)
+    cfg = home / "kernel.toml"
+    cfg.write_text("\n".join(line for line in cfg.read_text().splitlines() if not line.startswith("resume_cmd")))
+    harness.write_text(
+        "from pathlib import Path\n"
+        "with Path('count').open('a') as f: f.write('x')\n"
+        "print('draft')\n"
+    )
+    with KernelRuntime.open(home, llm=Offline()) as rt:
+        pm = rt.procmgr
+        pid = pm.spawn(workbench_id="acme-corp", brief_text="test", parent_epoch=1)
+        assert pm.wait(pid)
+        assert "Verifier failed (1x)" in pm.control(pid, "result")
+        assert (home / "runtime/tasks" / pid / "work/count").read_text() == "x"
+        harness.write_text("print('{\"tokens_used\": 31, \"result\": \"draft\"}')")
+        pid = pm.spawn(workbench_id="acme-corp", brief_text="test", parent_epoch=1, max_tokens=30)
+        assert pm.wait(pid)
+        assert "budget_exceeded" in pm.control(pid, "result")
+        assert not (wb / "count").exists()
+
+
+def test_deadline_kills_a_worker_that_never_writes_stdout(tmp_path: Path) -> None:
+    home, _, harness = _setup_worker_node(tmp_path)
+    cfg = home / "kernel.toml"
+    cfg.write_text(cfg.read_text().replace("timeout_sec = 30", "timeout_sec = 1"))
+    harness.write_text("import time\ntime.sleep(30)\n")
+    with KernelRuntime.open(home, llm=Offline()) as rt:
+        pid = rt.procmgr.spawn(workbench_id="acme-corp", brief_text="test", parent_epoch=1)
+        assert rt.procmgr.wait(pid, timeout=5)
+        assert "deadline_exceeded" in rt.procmgr.control(pid, "result")
+
+
+def test_retry_rejects_link_in_place_of_protected_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentos.sandbox import SandboxViolationError, worker_command
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "state.md").symlink_to(tmp_path / "other")
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/bwrap")
+    with pytest.raises(SandboxViolationError, match="symlink"):
+        worker_command(["test"], work, {}, socket=tmp_path / "broker.sock")
+
+
+def test_starter_text_worker_uses_only_brief_and_injected_transport(tmp_path: Path) -> None:
+    from collections.abc import Mapping
+
+    from agentos.config import KernelConfig
+    from agentos.llm import HttpLLMClient
+
+    home = init_agentos_home(tmp_path / "home").home
+    wb = tmp_path / "demo"
+    wb.mkdir()
+    (wb / "workbench.toml").write_text('[workbench]\nid="demo"\ndefault_profile="text_only"\n')
+    (wb / "AGENTS.md").write_text("private workbench notes")
+    mount_workbench(home, wb)
+    requests: list[bytes] = []
+
+    def transport(method: str, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+        requests.append(body)
+        return 200, b'{"content":[{"type":"text","text":"review complete"}]}'
+
+    client = HttpLLMClient(KernelConfig.load(home).root, transport=transport, api_key="fixture")
+    with KernelRuntime.open(home, llm=client) as rt:
+        pid = rt.procmgr.spawn(workbench_id="demo", brief_text="standalone brief", parent_epoch=1)
+        assert rt.procmgr.wait(pid)
+        assert rt.procmgr.control(pid, "result") == "review complete"
+        assert not list((home / "runtime/tasks" / pid / "work").iterdir())
+        assert len(requests) == 1
+        assert json.loads(requests[0])["messages"][0]["content"][0]["text"] == "standalone brief"
+        assert b"private workbench notes" not in requests[0]

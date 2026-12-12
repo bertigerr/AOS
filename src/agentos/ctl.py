@@ -62,7 +62,7 @@ class WorkerSocketBroker:
     def __init__(
         self, *, pid: str, sock_path: Path, auth_token: str, workbench: WorkbenchManifest, work_dir: Path,
         scratch_home: Path, base_secrets: Sequence[str] = (), toolbox_root: Path | None = None,
-        allowed_skills: tuple[str, ...] | None = None,
+        allowed_skills: tuple[str, ...] = (),
         on_escalate: EscalateCallback | None = None, skill_timeout_sec: int = 60,
     ) -> None:
         if not auth_token:
@@ -172,7 +172,7 @@ class WorkerSocketBroker:
 
     def _op_run_skill(self, req: dict[str, Any]) -> dict[str, Any]:
         skill_name = str(req.get("skill", "")).strip()
-        if self.allowed_skills is not None and f"{self.workbench.id}/{skill_name}" not in self.allowed_skills:
+        if f"{self.workbench.id}/{skill_name}" not in self.allowed_skills:
             return {"ok": False, "error": "skill not authorized by node"}
         raw_args = req.get("args", [])
         skill_args = [str(a) for a in raw_args][:64] if isinstance(raw_args, list) else []
@@ -182,7 +182,9 @@ class WorkerSocketBroker:
             entrypoint = _resolve_skill_entrypoint(self._resolve_skill_dir(skill_name), skill_name)
         except (SandboxViolationError, FileNotFoundError, ValueError) as exc:
             return {"ok": False, "exit_code": 126, "output": scrubber.scrub(str(exc))}
-        wb_runtime = (self.workbench.root / ".runtime").resolve()
+        wb_runtime = self.workbench.root / ".runtime"
+        if wb_runtime.is_symlink():
+            return {"ok": False, "error": "invalid workbench runtime"}
         for d in (wb_runtime, self.work_dir, self.scratch_home):
             d.mkdir(parents=True, exist_ok=True, mode=0o700)
         child_env = {**build_sanitized_env(self.scratch_home), **cred_env, "WORKBENCH_RUNTIME": str(wb_runtime)}

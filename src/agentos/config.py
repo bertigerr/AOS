@@ -105,7 +105,9 @@ class WorkbenchManifest:
     def load_optional(cls, mount_id: str, workbench_root: Path) -> WorkbenchManifest:
         wb_dir = workbench_root.resolve()
         mp = wb_dir / "workbench.toml"
-        if mp.is_file() and not mp.is_symlink():
+        if mp.is_symlink():
+            raise ValueError(f"Symlinked workbench manifest: {mp}")
+        if mp.is_file():
             return cls.from_dict(wb_dir, tomllib.loads(mp.read_text(encoding="utf-8")), fallback_id=mount_id)
         return cls(id=mount_id, name=mount_id, root=wb_dir)
 
@@ -119,11 +121,13 @@ class WorkbenchManifest:
         sandbox = str(sec_tb.get("sandbox", "bwrap")).strip()
         if sandbox not in SUPPORTED_WB_SANDBOXES:
             raise ValueError(f"Unsupported workbench security.sandbox={sandbox!r}")
-        secrets_rel = str(sec_tb.get("secrets_dir", ".creds")).strip().strip("/") or ".creds"
+        secrets_rel = str(sec_tb.get("secrets_dir", ".creds")).strip() or ".creds"
+        if Path(secrets_rel).is_absolute():
+            raise ValueError("Expected a relative security.secrets_dir")
         if ".." in Path(secrets_rel).parts or secrets_rel == ".":
             raise ValueError("Invalid security.secrets_dir")
         sec_path = (wb_dir / secrets_rel).resolve()
-        if (wb_dir / secrets_rel).is_symlink() or sec_path == wb_dir or not sec_path.is_relative_to(wb_dir):
+        if sec_path != wb_dir / secrets_rel or sec_path == wb_dir or not sec_path.is_relative_to(wb_dir):
             raise ValueError(f"Invalid workbench security.secrets_dir={secrets_rel!r} (must stay inside workbench)")
         return cls(
             id=wb_id, name=str(wb_tb.get("name", wb_id)).strip() or wb_id, root=wb_dir,
@@ -167,15 +171,22 @@ class KernelConfig:
         if not (1 <= soft_pct < hard_pct <= 100):
             raise ValueError(f"Invalid rotation thresholds: soft={soft_pct}, hard={hard_pct}")
         ctx_win, ui_tail = int(root_tb.get("context_window_tokens", 200_000)), int(root_tb.get("ui_tail_messages", 8))
+        if any(int(sup_tb.get(name, 1)) < 1 for name in ("max_concurrent_workers", "max_spawn_depth")):
+            raise ValueError("Worker limits must be positive")
         if ctx_win <= 0 or ui_tail < 0:
             raise ValueError("Invalid context_window_tokens or ui_tail_messages")
-        harnesses = {
-            str(k): HarnessConfig(
-                str(k), bool(t.get("enabled", True)), (c := tuple(str(x) for x in t.get("cmd", []))),
-                tuple(str(x) for x in t.get("resume_cmd", c)),
-            )
-            for k, v in _as_table(raw.get("harnesses")).items() if (t := _as_table(v)) is not None
-        }
+        if type(tg_tb.get("enabled", False)) is not bool:
+            raise ValueError("Telegram enabled must be a boolean")
+        harnesses = {}
+        for name, value in _as_table(raw.get("harnesses")).items():
+            table = _as_table(value)
+            enabled, cmd, resume = table.get("enabled", True), table.get("cmd", []), table.get("resume_cmd", [])
+            for parts in (cmd, resume):
+                if not isinstance(parts, list) or not all(isinstance(part, str) and part for part in parts):
+                    raise ValueError(f"Harness {name} requires argv arrays")
+            if type(enabled) is not bool or (enabled and not cmd):
+                raise ValueError(f"Invalid harness {name} configuration")
+            harnesses[name] = HarnessConfig(name, enabled, tuple(cmd), tuple(resume))
         profiles = {
             str(k): ProfileConfig(
                 str(k), str(t.get("harness", "pi")), float(t.get("max_cost_usd", 1.0)),
@@ -198,7 +209,7 @@ class KernelConfig:
                             bool(node_tb.get("git_autocommit_identity", True))),
             telegram=TelegramConfig(
                 bool(tg_tb.get("enabled", False)), str(tg_tb.get("bot_token_ref", DEFAULT_TG_ENV_REF)),
-                                    int(tg_tb.get("allowed_user_id", 0))),
+                int(tg_tb.get("allowed_user_id", 0))),
             root=RootConfig(
                 provider, str(root_tb.get("base_url", "")).rstrip("/"), str(root_tb.get("model", "claude-sonnet-4-5")),
                 str(root_tb.get("api_key_ref", "env://AGENTOS_ROOT_API_KEY")), ctx_win,

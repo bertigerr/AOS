@@ -65,6 +65,7 @@ def test_out_of_process_creds_injection_scrubbing_long_unix_path_and_toolbox_all
         scratch_home=tmp_path / "scratch",
         base_secrets=("node-level-secret-554433",),
         toolbox_root=toolbox,
+        allowed_skills=("acme-corp/trace-fetcher", "acme-corp/pdf-reader", "acme-corp/web-search", "acme-corp/../evil"),
         on_escalate=lambda k, m, d: escalations.append((k, m, d)),
     ):
         worker_env = {"AGENTOS_SOCKET": str(sock_path), "AGENTOS_AUTH_TOKEN": auth_tok}

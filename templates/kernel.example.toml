@@ -28,27 +28,37 @@ max_spawn_depth = 1
 [security]
 # ROOT shell policy:
 # - "disabled" (default): no arbitrary shell; uses read-only fs_list / fs_read syscalls
-# - "bwrap": OS-enforced Linux bubblewrap read-only mount + empty tmpfs over .creds & home
+# - "bwrap": Linux bubblewrap, offline filtered read-only copy
 # - "host_unsandboxed": explicit trusted opt-in; runs bash with operator filesystem permissions
 bash_mode = "disabled"
 
+# Opt into trusted host workers or individual broker skills by workbench id.
+# trusted_local_workers = ["demo"]
+# broker_skills = ["demo/read-report"]
+
+# Text-only worker using the configured ROOT provider. No tools or access to files.
+[profiles.text_only]
+harness = "native_lite"
+timeout_sec = 120
+
+# Examples for operators who install, authorize and test the corresponding CLI.
 [harnesses.pi]
-enabled = true
+enabled = false
 cmd = ["pi", "--print", "--json", "{prompt}"]
 resume_cmd = ["pi", "--continue", "--print", "--json", "{prompt}"]
 
 [harnesses.claude_code]
-enabled = true
+enabled = false
 cmd = ["claude", "-p", "{prompt}", "--output-format", "stream-json"]
 resume_cmd = ["claude", "--resume", "{sid}", "-p", "{prompt}", "--output-format", "stream-json"]
 
 [harnesses.codex]
-enabled = true
+enabled = false
 cmd = ["codex", "exec", "--json", "--full-auto", "{prompt}"]
 resume_cmd = ["codex", "exec", "resume", "{sid}", "--json", "{prompt}"]
 
 [harnesses.agy]
-enabled = true
+enabled = false
 cmd = ["agy", "-p", "{prompt}", "--output-format", "stream-json"]
 resume_cmd = ["agy", "-p", "{prompt}", "--output-format", "stream-json"]
 

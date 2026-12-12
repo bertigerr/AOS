@@ -1,0 +1,22 @@
+name: Test and package
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.18"
+      - run: uv sync --frozen --python ${{ matrix.python }}
+      - run: .venv/bin/ruff check .
+      - run: .venv/bin/mypy --strict src tests scripts
+      - run: .venv/bin/pytest -v -rs
+      - run: uv build --out-dir dist
+      - run: .venv/bin/python scripts/verify_release.py dist

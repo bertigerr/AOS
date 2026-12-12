@@ -1,33 +1,139 @@
-# AOS (AgentOS)
+# AgentOS 0.1.0
 
-Minimalist Unix-style operating system for long-lived AI assistants (`Stateless LLM CPU` + `Deterministic OS Kernel` + `Pluggable Workbenches`).
+AgentOS runs one assistant for one operator on a Linux or WSL2 node. A foreground service owns the model session, delegates work to background processes, records their results and delivers updates even after the client disconnects. It also watches small local text files for a change that unblocks a decision.
 
-- **License:** Apache-2.0
-- **Runtime Stack:** Python 3.12+ (`stdlib-only`, **Zero Runtime Dependencies**, `< 3 000 LoC` kernel ceiling)
-- **Specification:** See [ARCHITECTURE.md](ARCHITECTURE.md)
+This release targets a **single trusted operator**. Use Python 3.12+ with SQLite 3.35+ and FTS5, a local filesystem with working flock and WAL, and Linux bubblewrap for isolated CLI workers. The Python package has no runtime dependencies. The [architecture](ARCHITECTURE.md) includes the longer-term roadmap.
 
-## Quickstart (Stage 1 Pilot)
+## Install
+
+From the directory containing the release files, verify the checksums, then install into a dedicated environment.
+
 ```bash
+sha256sum -c SHA256SUMS
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install --no-index --no-deps ./agentos-0.1.0-py3-none-any.whl
+agentos --version
 agentos init
-# Configure [root] provider/model/api_key_ref and optional [mounts] in ~/.agentos/kernel.toml
-agentos chat "Inspect mounted workbench and summarize next action"
-agentos chat   # Interactive REPL (/status, /rotate [note], /quit)
 ```
 
-## Runtime Ownership & Shell Permissions (`[security]`)
-- **Single-Owner Epoch Lock:** Each `$AGENTOS_HOME` holds an exclusive OS `flock` (`runtime/kernel.lock`) for the lifetime of an active `KernelRuntime` (`agentos chat` or `agentos telegram`). Concurrent runtimes fail closed with a clear message instead of overwriting `runtime/active_epoch.json`.
-- **Default-Safe Filesystem Inspection (`bash_mode = "disabled"`):** Out of the box, arbitrary shell execution is disabled. `ROOT` uses stdlib realpath-bounded, read-only `fs_list` and `fs_read` syscalls that hide and block `.creds/` and `$AGENTOS_HOME`.
-- **OS Namespace Shell (`bash_mode = "bwrap"`):** Runs diagnostic commands inside Linux `bubblewrap` (`--ro-bind / /`, empty `--tmpfs` over `$AGENTOS_HOME` and every workbench `.creds/`, `--unshare-all` network/PID/user isolation). Fails closed if `bwrap` or Linux namespaces are unavailable.
-- **Trusted Operator Opt-In (`bash_mode = "host_unsandboxed"`):** Explicit opt-in only; runs host `bash` with the operator's filesystem permissions (with sanitized child environment and output secret scrubbing, without claiming OS isolation).
+The default home is `~/.agentos`. Set `AGENTOS_HOME` in every terminal to use a different node. Run `init` again to create missing files without replacing your identity or config. Keep separate homes for separate trust domains. Every client of a home shares its conversation and mounted workbenches.
 
-## Three-Contour Isolation
-1. **Contour 1 (`AOS/` — this repository):** Vendor-neutral `Apache-2.0` kernel (`agentosd`, `agentos`, `agentos-ctl`), Zero-Build `Mission Control` web UI, and permissive `toolbox/` skills.
-2. **Contour 2 (`~/.agentos/` or `$AGENTOS_HOME`):** Node configuration (`kernel.toml`), operator identity (`identity/SOUL.md`, `identity/USER.md`), `global/state.md`, `runtime/kernel.sqlite`, and append-only epoch logs.
-3. **Contour 3 (External Workbenches):** Independent private Git repositories mounted via `workbench.toml` with isolated `.runtime/` state and out-of-process `.creds/` secret brokering.
+## First task
 
-## Development Quality Gates
+Create a private workbench outside the node home. This example uses a text-only model worker. It sends its brief to the configured provider and cannot read workbench files or invoke skills.
+
 ```bash
-uv run ruff check .
-uv run mypy --strict src tests
-uv run pytest -v
+demo="$(mktemp -d)"
+printf '%s\n' '[workbench]' 'id = "demo"' 'default_profile = "text_only"' > "$demo/workbench.toml"
+printf '%s\n' 'Waiting for a decision' > "$demo/decision.txt"
+agentos workbench mount "$demo"
 ```
+
+Edit `kernel.toml` in the node home before starting the service. In `[root]`, set `provider` to `anthropic`, `openai_compat` or `gemini`, choose a model available to your account, and configure `api_key_ref`. The default reference reads `AGENTOS_ROOT_API_KEY` from the process environment. A `file://` reference to a private file is also supported. Use an HTTPS endpoint for remote providers. AgentOS does not load dotenv files. Model calls may incur costs.
+
+```bash
+agentos up
+```
+
+Run the following commands in another terminal. Keep the service running when the client exits.
+
+```bash
+agentos chat "Which workbenches are mounted?"
+agentos submit demo "Draft a two-line checklist for reviewing a release note."
+agentos ps
+agentos inbox
+agentos result task_0001
+```
+
+Use the actual task ID returned by `submit`. The service prints background notices to its terminal. `inbox` retains the last 50 local reports for inspection. `result` reads the recorded output by ID, even if a file in the task directory has since changed. A failed task returns a nonzero exit code. Generated files remain under `runtime/tasks/<id>/work/` for review. The supervisor never merges them into the source.
+
+Without a running service, `agentos chat` supports standalone messages, piped input and an interactive REPL. Worker launches and resumptions require a long-lived owner. Standalone REPL commands include `/status`, `/rotate [note]` and `/quit`. Restart the service after changing mounts or configuration. Rotate the epoch to refresh its identity and index. Local workbench state is read on demand.
+
+## Return to a decision
+
+With the demo mounted, the following works without an API key. Only the local service needs to be running.
+
+```bash
+agentos watch add demo decision.txt --every 15 \
+  --reason "release owner response" --decision "keep rollout on hold" \
+  --next-step "review the new decision before rollout"
+agentos watch list
+```
+
+Edit `decision.txt` in the demo workbench. The next check returns a diff with the source, reason, decision and next step. A watch closes after the first observed change. Use `agentos watch cancel 1` to stop an active watch. Use `--telegram` on creation only if the diff may go to the configured owner.
+
+Watches compare scrubbed UTF-8 files of at most 16,000 bytes. They report unavailable sources and retry at the chosen interval. They can miss changes that revert between checks. After downtime they compare the current content against the saved baseline. The model can retrieve recent watch decisions with `watch_list(workbench)`. It cannot create watches or change their recipients.
+
+## Telegram
+
+Configure `[channels.telegram]` with `enabled = true`, the owner's positive `allowed_user_id` and a private `bot_token_ref`. Launch `agentos up` or its Telegram-required variant `agentos telegram`. Use a dedicated bot and private chat. Only updates with matching sender and chat IDs are accepted. A node pins its first Telegram owner. Create a separate home for a different owner.
+
+Jobs launched through Telegram return to that owner. CLI jobs stay local. The outbox remembers sent chunks and advances the update offset after delivery. A network failure after Telegram accepts a message but before local acknowledgement can duplicate that chunk. Delivery retries do not rerun the model or the job. A successful send confirms API acceptance, not that a person read it.
+
+## Worker configuration and approval
+
+External CLI examples in the generated config are disabled. Enable a harness only after testing its installed version, authentication and JSON output. A minimal offline worker profile in `kernel.toml` looks like this.
+
+```toml
+[harnesses.report]
+enabled = true
+cmd = ["/usr/bin/python3", "-I", "report.py", "{prompt}"]
+
+[profiles.report]
+harness = "report"
+max_cost_usd = 1.0
+timeout_sec = 120
+```
+
+Place your reviewed scripts in a workbench with the following manifest.
+
+```toml
+[workbench]
+id = "reports"
+default_profile = "report"
+
+[verification]
+verifier_cmd = "/usr/bin/python3 -I verifiers/check.py"
+
+[security]
+sandbox = "bwrap"
+```
+
+Print the result as text or one JSON object per line, for example `{"result":"Reviewed 12 rows","usage":{"input_tokens":60,"output_tokens":9},"cost_usd":0.002}`. Usage limits depend on accurate incremental reports. They cannot guarantee a billing cap. The verifier runs in the task copy. Only a passing verifier gives the result a verified label. Without a verifier, success is explicitly unverified. Put checks in `verifiers/` so isolated workers see them read-only. A verifier is only as good as the contract it checks.
+
+For idempotent work, an explicit `resume_cmd` may use `{sid}` and `{prompt}`. Failed verification permits at most two retries. A command requiring a missing session ID fails closed. Keep effects such as publication outside retryable workers.
+
+| Situation | Operator action |
+| --- | --- |
+| Worker asks a question | `agentos resume task_0001 "Use the signed specification"` |
+| Worker asks for approval | Run `agentos review task_0001`. Inspect the task files and request. Run `agentos approve task_0001 REVISION` before expiry only if acceptable. |
+| Reject or cancel a worker | `agentos kill task_0001` |
+| ROOT asks for approval | Its whole tool batch pauses. `agentos dismiss` discards the request and releases the hold. Give a fresh instruction for any subsequent work. |
+| Interrupted or uncertain | Inspect `agentos ps`, `agentos inbox`, the task copy and any external system before submitting new work. |
+
+Approval permits one resumption of a reviewed worker revision. It does not enforce the semantics of arbitrary external actions. It cannot undo work already performed. Keep external effects behind independently controlled tools.
+
+## Operating boundaries
+
+- **Default isolation.** ROOT shell access is disabled. Read-only inspection excludes private paths. `bash_mode = "bwrap"` uses a filtered read-only copy. CLI workers default to a writable filtered copy inside a Linux namespace without host networking. The runtime exposes system binaries, the task copy and a task-specific broker socket. Missing bubblewrap, Docker requests and nonempty network allowlists do not fall back to host execution.
+- **Trusted exceptions.** `bash_mode = "host_unsandboxed"` grants the host user's permissions. A worker with `sandbox = "local"` also requires the workbench ID in `[security].trusted_local_workers` on the node. It can access host files and the network. A filtered copy and sanitized environment alone cannot contain an untrusted program.
+- **Broker.** `[security].broker_skills = ["reports/read-report"]` explicitly allows that workbench skill. Shared tools also require the workbench's `[toolbox].allow`. Broker scripts run on the host with workbench credentials. Only authorize reviewed, narrowly scoped code. Untrusted skill arguments, transformed secrets and arbitrary side effects require controls in the skill itself.
+- **Data.** Keep secrets in the configured credential directory. Review data before mounting it. Model prompts, tool results and approved notification text may leave the machine. Logs, task copies, SQLite and snapshots are local plaintext. Restrict service output and backups, monitor disk usage and archive old tasks deliberately.
+- **Availability.** Run `agentos up` under a foreground process manager with restart on failure and a private log destination. Allow time for outstanding HTTP calls on shutdown. The single owner processes model turns serially. A slow provider can delay notifications and cancellation. The CLI may time out while a request is still queued.
+- **Recovery.** Stop all writers and back up the entire node home and workbenches before upgrading. Run `agentos init` with the new version to create missing schema and templates. Existing config files retain their old values. Compare worker and skill permissions against the new defaults. On rollback restore the matching data backup and package together. Never run old and new owners against the same live home.
+
+## Development and release verification
+
+```bash
+uv sync --frozen --python 3.12
+.venv/bin/ruff check .
+.venv/bin/mypy --strict src tests scripts
+.venv/bin/pytest -v -rs
+uv build --out-dir dist
+.venv/bin/python scripts/verify_release.py dist
+```
+
+The release check installs the wheel offline in a temporary environment, compares the seeded templates, runs a deterministic worker and verifier through the installed service and emits `SHA256SUMS`. Run the namespace test on a Linux host with bubblewrap and user namespaces enabled. A skipped isolation test leaves that host unverified.
+
+Apache-2.0. See [LICENSE](LICENSE).

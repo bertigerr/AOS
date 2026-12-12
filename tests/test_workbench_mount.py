@@ -31,7 +31,7 @@ def test_workbench_manifest_parses_template_and_rejects_traversal(tmp_path: Path
     assert mf.verifier_cmd == "./verifiers/run_checks.sh"
     assert mf.sandbox == "bwrap"
     assert mf.secrets_dir == ".creds"
-    assert "git.acme.internal" in mf.egress_allowlist
+    assert mf.egress_allowlist == ()
 
     # Reject path traversal in secrets_dir or invalid workbench ID
     bad_wb = tmp_path / "bad-wb"

@@ -296,6 +296,8 @@ def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: 
         args.extend(["--ro-bind", str(launcher), "/opt/bin/agentos-ctl"])
         env.update(AGENTOS_SOCKET="/broker.sock", PATH="/opt/bin:/usr/bin:/bin")
         for name in ("AGENTS.md", "state.md", "verifiers", "skills"):
+            if (work / name).is_symlink():
+                raise SandboxViolationError(f"Refusing a symlink as a read-only mount: {name}")
             if (work / name).exists():
                 args.extend(["--ro-bind", str(work / name), f"/work/{name}"])
     return [*args, "--", *argv]

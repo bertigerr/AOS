@@ -48,6 +48,10 @@ class HttpLLMClient:
         self.config, self._key = config, api_key
         self._transport, self._timeout_sec = transport, timeout_sec
 
+    def with_timeout(self, seconds: float) -> HttpLLMClient:
+        return HttpLLMClient(self.config, api_key=self._key, transport=self._transport,
+                             timeout_sec=min(self._timeout_sec, max(0.1, seconds)))
+
     def complete(self, request: LLMRequest) -> LLMResponse:
         key = self._key if self._key is not None else resolve_secret_ref(self.config.api_key_ref)
         if self.config.provider == "anthropic":

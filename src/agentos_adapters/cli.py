@@ -9,6 +9,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import TextIO
 
+from agentos import __version__
 from agentos.config import KernelConfig, WorkbenchManifest, init_agentos_home, mount_workbench
 from agentos.daemon import KernelRuntime, RuntimeBusyError
 from agentos.llm import LLMClient, LLMError
@@ -17,6 +18,7 @@ from agentos_adapters.operator import COMMANDS, operator_command, request, servi
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentos", description="AgentOS supervisor CLI")
+    parser.add_argument("--version", action="version", version=f"agentos {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="Initialize $AGENTOS_HOME and probe worker harnesses").add_argument(
         "--home", default=None)
@@ -96,7 +98,11 @@ def run_chat_cli(
                         return 0
                     if line in {"/quit", "/exit"}:
                         return 0
-                    if line:
+                    if line == "/status":
+                        request(cfg, "status", {}, stdout)
+                    elif line == "/rotate" or line.startswith("/rotate "):
+                        request(cfg, "hot_rotate", {"note": line.removeprefix("/rotate").strip()}, stdout)
+                    elif line:
                         request(cfg, "message", {"text": line}, stdout)
         stderr.write(f"Error: {exc}\n")
         return 1

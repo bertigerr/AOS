@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agentos.config import KernelConfig, atomic_write_text, resolve_secret_ref
+from agentos.config import KernelConfig, WorkbenchManifest, atomic_write_text, resolve_secret_ref
 from agentos.db import InboxEvent, KernelDB, utc_now_iso
 from agentos.llm import HttpLLMClient, LLMClient, LLMError, ToolCall, ToolResult, ToolSpec
 from agentos.mmu import EpochMMU, RotationRecord
@@ -201,7 +201,10 @@ class KernelRuntime:
                     notice = f"[P0 interrupt] {result}"
                 except (ValueError, KeyError, OSError) as exc:
                     notice = f"Error: {self.scrubber.scrub(str(exc))}"
+            elif ev.event_type == "status":
+                notice = self.mmu.format_telemetry_footer()
             elif ev.event_type == "hot_rotate":
+                self._mark_dispatch(ev.id)
                 sp = self.config.home / "global" / "state.md"
                 cur = sp.read_text(encoding="utf-8") if sp.is_file() else ""
                 rec = self.mmu.rotate_epoch(
@@ -256,7 +259,8 @@ class KernelRuntime:
     def process_next_turn(
         self, *, event_id: int | None = None, publish: bool = False, priority: int | None = None,
     ) -> TurnResult | None:
-        self.process_p0_interrupts()
+        if not publish or event_id is not None:
+            self.process_p0_interrupts()
         events = self.db.claim_pending_inbox(
             min_priority=priority or 1, max_priority=priority or 3, limit=1, event_id=event_id
         )
@@ -283,7 +287,7 @@ class KernelRuntime:
                 message = "Turn interrupted after tool dispatch. Check task status before retrying. No replay."
                 if ev.event_type == "spawn" and isinstance(exc, (ValueError, OSError)):
                     message = f"Error: {self.scrubber.scrub(str(exc))}"
-            elif not publish:
+            elif not publish and ev.priority > 1:
                 with self.db.conn:
                     self.db.conn.execute("UPDATE inbox_queue SET status='PENDING' WHERE id=?", (ev.id,))
                 raise
@@ -292,7 +296,7 @@ class KernelRuntime:
                 if ev.priority > 1:
                     message += f" Event {ev.id} ({ev.source}) could not be processed: {ev.payload[:1200]}"
             self.db.queue_delivery(ev.id, channel, message)
-            if not publish or not isinstance(exc, (LLMError, ValueError, OSError, TypeError)):
+            if not publish or not isinstance(exc, (LLMError, ValueError, OSError, TypeError, OverflowError)):
                 raise
             return None
         if publish:
@@ -330,6 +334,8 @@ class KernelRuntime:
                     tc.call_id, tc.name, json.loads(self.scrubber.scrub(json.dumps(tc.arguments, ensure_ascii=False))),
                     tc.thought_signature,
                 ) for tc in resp.tool_calls)
+                if self.owner == "cli:chat" and any(tc.name == "proc_spawn" for tc in calls):
+                    raise LLMError("Start agentos up before delegating work")
                 if not calls and not last_clean:
                     raise LLMError("Empty model response")
                 self.mmu.append_assistant_turn(last_clean, calls, resp.usage)
@@ -392,6 +398,7 @@ class KernelRuntime:
         wb_root = self.config.mounts[wb_key].resolve()
         if not wb_root.is_dir():
             raise ValueError(f"Mounted workbench directory does not exist: {wb_root}")
+        WorkbenchManifest.load_optional(wb_key, wb_root)
         return wb_root
 
     def _resolve_fs_scope(self, wb_arg: Any) -> tuple[Path, tuple[Path, ...]]:

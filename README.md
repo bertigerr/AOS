@@ -141,6 +141,24 @@ This is **private plaintext**, not an authenticated export or a full machine bac
 
 Recovery uses an inert configuration without channel credentials, endpoints, harnesses, mounts or grants. Selected workbenches stay detached under `drill/workbenches/`. Worker tokens and resumable sessions are removed. Unfinished tasks are interrupted; pending events, deliveries and watches are held, not replayed. Inspect uncertain operations before configuring a new owner. Never point a running service at the snapshot or replace the live home with a drill.
 
+### Portable encrypted capsule
+
+The optional operator script `scripts/capsule.py` uses **OpenSSL 3** (CMS, AES-256-GCM and RSA-OAEP with SHA-256); it adds no Python dependencies. Use a separate RSA recovery key per node and a verified public X.509 certificate in PEM format. Keep two protected copies of the private key off the node and out of the backup store. Only the certificate is needed to pack. No upload is performed.
+
+```bash
+# Use the snapshot_id printed by the trusted snapshot or verify command, not one supplied by storage.
+python3 scripts/capsule.py pack "$private_dir/copy" "$private_dir/node.cms" \
+  --cert "$RECOVERY_CERT" --snapshot-id "$SNAPSHOT_ID"
+
+# On an offline recovery machine, use a trusted copy of this one script and an owner-only PEM key.
+python3 -I -S scripts/capsule.py unpack node.cms recovered \
+  --key "$RECOVERY_KEY" --sha256 "$TRUSTED_SHA256"
+```
+
+Keep the `sha256` printed by `pack` **independently** of the encrypted file. The certificate is public: encryption does not prove who created the capsule. The reader requires the trusted digest and a successful OpenSSL authentication check before extraction. It refuses to overwrite an existing destination. No installed AOS, provider or original checkout is needed to read the documents. Opening a capsule is not a successful context drill.
+
+Inside are `RECOVERY.md`, `manifest.json`, `checksums.sha256`, the detached `snapshot/` and matching `engine/` sources. Snapshot format 2 pins the actual Python modules; a changed checkout fails packaging. Original format 1 snapshots still support verification and drills but require a new capture for packaging. Capsule format 1 is a gzip-compressed tar archive inside binary CMS. If the reader is unavailable, compare the encrypted file with the trusted digest, then run `openssl cms -decrypt -binary -inform DER -in node.cms -inkey "$RECOVERY_KEY" -out private.tar.gz` in a private directory. **Discard any output on failure.** Only on success extract to an empty directory and run `sha256sum -c checksums.sha256` there. Review the enclosed source before using it for a drill.
+
 ## Development and release verification
 
 ```bash

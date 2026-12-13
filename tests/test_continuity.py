@@ -231,6 +231,18 @@ def test_never_publish_a_damaged_snapshot(node: Path, tmp_path: Path, problem: s
     assert not drill.exists()
 
 
+def test_original_format_without_engine_pins_remains_readable(node: Path, tmp_path: Path) -> None:
+    target = tmp_path / "snapshot"
+    cli("snapshot", node, target)
+    path = target / "manifest.json"
+    record = json.loads(path.read_bytes())
+    assert record.pop("engine") and record["format"] == 2
+    record["format"] = 1
+    path.write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
+    assert cli("verify", target)["format"] == 1
+    assert cli("restore", target, tmp_path / "restored")["last_ui_id"] == 2
+
+
 def test_integrity_alone_does_not_prove_context_can_be_restored(node: Path, tmp_path: Path) -> None:
     # A syntactically valid tail which the MMU would silently coerce to a blank user message.
     active = node / EPOCH

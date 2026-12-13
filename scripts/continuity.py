@@ -16,6 +16,8 @@ from dataclasses import asdict
 from itertools import zip_longest
 from pathlib import Path
 
+import agentos
+import agentos_adapters
 from agentos import __version__
 from agentos.config import KernelConfig, WorkbenchManifest
 from agentos.db import KernelDB, utc_now_iso
@@ -172,6 +174,15 @@ def database(home: Path, target: Path) -> None:
 def history(home: Path) -> tuple[int, int]:
     with closing(sqlite3.connect((home / DB).as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         check_sqlite(db)
+        unsafe = db.execute(
+            "SELECT 1 FROM proc_table WHERE auth_token!='' OR harness_sid IS NOT NULL OR verifier_cmd IS NOT NULL "
+            "OR state NOT IN ('INTERRUPTED','DONE','FAILED','KILLED') "
+            "UNION ALL SELECT 1 FROM kernel_meta WHERE key NOT IN ('current_epoch_id','telegram_owner',"
+            "'telegram_update_offset') UNION ALL SELECT 1 FROM inbox_queue WHERE status NOT LIKE 'HELD:%' "
+            "AND status!='DONE' UNION ALL SELECT 1 FROM deliveries WHERE delivered_at IS NULL "
+            "AND target NOT LIKE 'held:%' UNION ALL SELECT 1 FROM watches WHERE state IN ('WAITING','UNAVAILABLE')"
+        ).fetchone()
+        require(unsafe is None, "Snapshot retains credentials or live operations")
         row = db.execute("SELECT value FROM kernel_meta WHERE key='current_epoch_id'").fetchone()
         require(row is not None and int(row[0]) > 0, "Missing current epoch")
         epoch = int(row[0])
@@ -207,7 +218,22 @@ def history(home: Path) -> tuple[int, int]:
     return epoch, last
 
 
-def manifest(root: Path) -> dict[str, object]:
+def engine_files() -> dict[str, str]:
+    # Pin the actual installed modules, not just a release number or arbitrary checkout contents.
+    hashes = {}
+    for package, names in (
+        (agentos, "__init__ __main__ cli config ctl daemon db guard llm mmu model procmgr sandbox telegram watch"),
+        (agentos_adapters, "__init__ cli http operator telegram"),
+    ):
+        if not package.__file__:
+            raise ValueError("Missing engine source")
+        for name in names.split():
+            path = Path(package.__file__).with_name(f"{name}.py")
+            hashes[f"src/{package.__name__}/{path.name}"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def manifest(root: Path, version: int) -> dict[str, object]:
     hashes = {}
     for path in files(root):
         if path != root / "manifest.json":
@@ -215,8 +241,15 @@ def manifest(root: Path) -> dict[str, object]:
                 hashes[str(path.relative_to(root))] = hashlib.file_digest(stream, "sha256").hexdigest()
     required = {f"home/{name}" for name in (*REQUIRED, DB, MIRROR, "kernel.toml")}
     require(required <= hashes.keys() and not any(p.startswith(f"home/{DB}-") for p in hashes), "Incomplete snapshot")
-    epoch, last = history(root / "home")
-    return {"format": 1, "agentos": __version__, "epoch_id": epoch, "last_ui_id": last, "files": hashes}
+    home = root / "home"
+    require((home / "kernel.toml").read_text(encoding="utf-8") == node_config(KernelConfig.load(home)),
+            "Unsafe node config")
+    epoch, last = history(home)
+    record: dict[str, object] = {"format": version, "agentos": __version__, "epoch_id": epoch, "last_ui_id": last,
+                                 "files": hashes}
+    if version == 2:
+        record["engine"] = engine_files()
+    return record
 
 
 def read_manifest(root: Path) -> bytes:
@@ -225,19 +258,20 @@ def read_manifest(root: Path) -> bytes:
     regular(path)
     encoded = path.read_bytes()
     data = json.loads(encoded)
-    require(isinstance(data, dict) and data.get("format") == 1 and data.get("agentos") == __version__,
+    require(isinstance(data, dict) and data.get("format") in (1, 2) and data.get("agentos") == __version__,
             "Unsupported snapshot or engine version")
     return encoded
 
 
 def report(root: Path, expected: bytes | None = None) -> dict[str, object]:
-    record = manifest(root)
+    record = manifest(root, 2 if expected is None else int(json.loads(expected)["format"]))
     encoded = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
     if expected is None:
         (root / "manifest.json").write_bytes(encoded)
     else:
         require(expected == encoded, "Snapshot file set or checksum mismatch")
     record.pop("files")
+    record.pop("engine", None)
     status = "written" if expected is None else "verified"
     return {**record, "snapshot_id": hashlib.sha256(encoded).hexdigest(), "status": status, "at": utc_now_iso()}
 
@@ -281,7 +315,6 @@ def restore(source: Path, destination: Path) -> dict[str, object]:
         receipt = report(root, expected)
         home = root / "home"
         config = KernelConfig.load(home)
-        require((home / "kernel.toml").read_text(encoding="utf-8") == node_config(config), "Unsafe node config")
         active = json.loads((home / EPOCH).read_bytes())
         # No KernelRuntime, recovery pump, transports or tools. MMU may close dangling calls as interrupted.
         with KernelDB(home / DB, initialize=False) as db:

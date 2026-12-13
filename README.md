@@ -123,6 +123,24 @@ Approval permits one resumption of a reviewed worker revision. It does not enfor
 - **Availability.** Run `agentos up` under a foreground process manager with restart on failure and a private log destination. Allow time for outstanding HTTP calls on shutdown. The single owner processes model turns serially. A slow provider can delay notifications and cancellation. The CLI may time out while a request is still queued.
 - **Recovery.** Stop all writers and back up the entire node home and workbenches before upgrading. Run `agentos init` with the new version to create missing schema and templates. Existing config files retain their old values. Compare worker and skill permissions against the new defaults. On rollback restore the matching data backup and package together. Never run old and new owners against the same live home.
 
+## Offline recovery drill (source checkout)
+
+Use the matching checkout and Python environment. Stop **all writers**, including `agentos up`, clients and workbench editors. This cold-only utility requires a node that has started at least once (`runtime/kernel.lock` and `active_epoch.json`). It takes the owner lock without editing the node. A live owner, changing inputs, a partial rotation or a mismatch between SQLite and the JSONL history aborts the snapshot.
+
+```bash
+# Choose a private directory on a trusted local filesystem outside nodes, mounts and Git.
+private_dir="$(mktemp -d)"
+.venv/bin/python scripts/continuity.py snapshot "$AGENTOS_HOME" "$private_dir/copy" --workbench demo
+.venv/bin/python scripts/continuity.py verify "$private_dir/copy"
+.venv/bin/python scripts/continuity.py restore "$private_dir/copy" "$private_dir/drill"
+```
+
+Set `AGENTOS_HOME` explicitly for this example. Repeat `--workbench ID` for each reviewed mount, or omit it to include no external trees. Both destinations must be new or empty. `written` means a snapshot was published; `verified` checks its exact file set, SHA-256 hashes, engine version, SQLite integrity and history. Only `restored` means the MMU also rebuilt the frozen context in `drill/home/` without starting a service. Compare the `snapshot_id` on each receipt. `drill/recovery.json` records that drill, not a result for future snapshots.
+
+This is **private plaintext**, not an authenticated export or a full machine backup. Use only your own trusted snapshots. Keep credentials and recovery keys separately; never embed them in documents, source or logs. The copy retains current identity, state, history, epoch archives, memory files, task briefs, inboxes, results, traces and staged skills. It omits Git internals, task work and scratch directories, credential directories, dotenv files, referenced key files and runtime caches. Save unique task work and separate Git history independently. Review other files before opting in a workbench.
+
+Recovery uses an inert configuration without channel credentials, endpoints, harnesses, mounts or grants. Selected workbenches stay detached under `drill/workbenches/`. Worker tokens and resumable sessions are removed. Unfinished tasks are interrupted; pending events, deliveries and watches are held, not replayed. Inspect uncertain operations before configuring a new owner. Never point a running service at the snapshot or replace the live home with a drill.
+
 ## Development and release verification
 
 ```bash

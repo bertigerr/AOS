@@ -30,6 +30,7 @@ class ToolResult:
     name: str
     output: str
     is_error: bool = False
+    error_kind: str = ""
 
 @dataclass(frozen=True, slots=True)
 class ChatMessage:
@@ -46,17 +47,18 @@ class UsageStats:
     output_tokens: int
     ctx_pct: float
     kv_hit_pct: float
+    reported: bool = True
 
     @classmethod
     def compute(
         cls, *, input_tokens: int, cached_tokens: int, output_tokens: int, context_window_tokens: int,
-        cache_write_tokens: int = 0
+        cache_write_tokens: int = 0, reported: bool = True
     ) -> UsageStats:
         safe_in = max(0, input_tokens)
         safe_cached, safe_out = max(0, min(cached_tokens, safe_in)), max(0, output_tokens)
         kv_hit = round((100.0 * safe_cached) / safe_in, 1) if safe_in > 0 else 0.0
         ctx = round((100.0 * (safe_in + safe_out)) / max(1, context_window_tokens), 1)
-        return cls(safe_in, safe_cached, max(0, cache_write_tokens), safe_out, ctx, kv_hit)
+        return cls(safe_in, safe_cached, max(0, cache_write_tokens), safe_out, ctx, kv_hit, reported)
 
 @dataclass(frozen=True, slots=True)
 class LLMRequest:

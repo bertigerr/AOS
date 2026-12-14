@@ -86,6 +86,8 @@ def test_recall_in_zone_c_only_and_no_brief_leak(ready: Path) -> None:
     spawn = ToolCall("delegate", "proc_spawn", {"workbench": "red", "brief": "telescope"})
     model = _ScriptedLLM([LLMResponse("", (call, spawn), USAGE), LLMResponse("telescope", (), USAGE)])
     with KernelRuntime.open(ready, llm=model) as rt:
+        # The fixture mounted two workbenches after starting its previous epoch.
+        rt.mmu.authorize(f"{rt.mmu.epoch_id}:{rt.route}")
         ledger = Ledger(rt.config, rt.db)
         ledger.episode("red", episode(1))
         ledger.focus("red")
@@ -221,3 +223,21 @@ def test_search_at_subsecond_boundaries_and_portrait_on_a_date(ready: Path) -> N
         assert "sky" in memory.search(rt.db, rt.config, query)
         assert "sky" in memory.search(rt.db, rt.config, {**query, "from": stamp, "to": stamp})
         assert memory.search(rt.db, rt.config, {**query, "from": "2026-01-02T23:59:59.600001Z"}) == "[]"
+
+
+@pytest.mark.parametrize("size", [512, 513])
+def test_old_scoped_facts_across_candidate_boundary(ready: Path, size: int) -> None:
+    with KernelRuntime.open(ready) as rt:
+        db, cfg = rt.db, rt.config
+        binding = memory.scope(cfg, "red")
+        allowed = ["ancient telescope", "заметка телескопа", *(["neutral"] * (size - 3)), "fresh discovery"]
+        chunks = [c for i, body in enumerate(allowed) for c in memory.chunks(
+            binding, f"record-{i}", body, "2024-01-01")]
+        chunks.extend(memory.chunks(memory.scope(cfg, "blue"), "hidden", "forbidden telescopes", "2024-01-01"))
+        memory.rebuild(db, chunks, memory.build_key(cfg))
+        assert memory.search(db, cfg, dict(workbench="red", query="telescope")) == "[]"
+        Ledger(cfg, db).focus("red")
+        for query, answer in (("telescope", "ancient"), ("telescopes", "ancient"),
+                              ("телескопы", "заметка"), ("discovery", "fresh")):
+            data = memory.search(db, cfg, dict(workbench="red", query=query))
+            assert answer in data and "forbidden" not in data

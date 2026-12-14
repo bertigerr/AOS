@@ -28,6 +28,7 @@ def work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
         ".beads/issues.jsonl": "unseen-issue-log",
         "AGENTS.md": "policy",
         "ARCHITECTURE.md": "base rules",
+        "scripts/__init__.py": "", "toolbox/__init__.py": "",
         "src/main.py": "answer = 0\n",
         "old.txt": "removed\n",
         "other.txt": "unseen-context",
@@ -59,7 +60,7 @@ def gates(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
         assert "src/new.py" in workspace and "old.txt" not in workspace
         assert ".beads/issues.jsonl" not in workspace and ".git" not in workspace
         calls.append(argv)
-        return runner.Result(0, b"unseen-stdout", b"unseen-stderr")
+        return runner.Result(0, b"unseen-stdout\n=== 1 passed in 0.02s ===\n", b"unseen-stderr")
 
     monkeypatch.setattr(runner, "run", check)
     return calls
@@ -81,7 +82,12 @@ def test_packet_binds_exact_files_and_trusted_base_without_author_or_logs(
     assert body["changes"]["old.txt"]["before"]["text"] == "removed\n"
     assert body["changes"]["src/new.py"]["before"] is None
     assert body["changes"]["src/main.py"]["after"]["text"] == "answer = 42\n"
-    assert body["checks"] == [{"argv": cmd, "exit": 0} for cmd in gates]
+    verified = body["verification"]
+    assert verified["status"] == "passed" and not verified["missing"]
+    assert verified["tree"] == body["tree"] and verified["origin"] == "inner:bwrap"
+    assert all(verified["checks"][name]["exit"] == 0 for name in e.GATES)
+    assert verified["checks"]["pytest"]["counts"]["passed"] == 1
+    assert gates[1][-4:] == ["src", "tests", "scripts", "toolbox"]
     assert b"unseen-" not in packet.body and b"approved" not in packet.body
     assert freeze(work) == packet
     (work.path / "src/new.py").chmod(0o755)
@@ -136,7 +142,7 @@ def test_fail_fast_redacts_streams_and_an_edit_during_checks_stops_review(
     def gate(argv: list[str], **kwargs: Any) -> runner.Result:
         calls.append(argv)
         (work.path / "src/new.py").write_text("changed during checks")
-        return runner.Result(code, b"unseen-error", b"unseen-stderr")
+        return runner.Result(code, b"unseen-error\n1 passed in 0.22s", b"unseen-stderr")
 
     monkeypatch.setattr(runner, "run", gate)
     code = 1
@@ -155,3 +161,51 @@ def test_real_isolated_gates_refuse_a_broken_change(work: Workspace, isolated: N
     (work.path / "src/main.py").write_text("answer = 41\n")
     with pytest.raises(e.EvidenceError, match="pytest failed"):
         freeze(work)
+
+
+def test_mandatory_ci_is_distinct_from_inner_gates(work: Workspace, gates: list[list[str]]) -> None:
+    workflow = work.path / ".github/workflows/ci.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("test")
+    # Workflow policy cannot be replaced by the developer.
+    with pytest.raises(e.EvidenceError, match="configuration"):
+        e.freeze(work, SCOPE | {".github/workflows/ci.yml"}, deadline=time.monotonic() + 10)
+    assert not gates
+    before = e.original(work) | {".github/workflows/ci.yml": runner.File(b"test")}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(e, "original", lambda w: before)
+        report = json.loads(freeze(work).report)
+    assert report["status"] == "unconfirmed"
+    assert report["missing"] == ["independent:3.12", "independent:3.13", "sdist+wheel", "verify_release", "hosted-ci"]
+    assert report["checks"]["pytest"]["counts"]["passed"] == 1
+
+
+@pytest.mark.parametrize(("code", "summary"), [(0, "4 passed, 2 skipped"), (1, "1 failed, 4 passed"), (0, "")])
+def test_unconfirmed_checks_are_recorded_without_streams(
+    work: Workspace, monkeypatch: pytest.MonkeyPatch, code: int, summary: str,
+) -> None:
+    def gate(argv: list[str], **kwargs: Any) -> runner.Result:
+        if "pytest" in argv:
+            return runner.Result(code, f"hidden-data\n=== {summary} in 0.2s ===".encode(), b"hidden-data")
+        return runner.Result(0, b"", b"")
+
+    monkeypatch.setattr(runner, "run", gate)
+    if code or not summary:
+        with pytest.raises(e.EvidenceError):
+            freeze(work)
+    else:
+        assert json.loads(freeze(work).report)["status"] == "unconfirmed"
+    receipt = next((work.root / ".git").glob("forge-checks-*.json")).read_text()
+    report = json.loads(receipt)
+    assert "hidden-data" not in receipt and report["status"] == "unconfirmed"
+    assert report["missing"] == ["pytest"] and report["checks"]["pytest"]["exit"] == code
+    if summary:
+        counts = report["checks"]["pytest"]["counts"]
+        assert counts["failed"] == code and counts["skipped"] == (0 if code else 2)
+
+
+def test_cli_checks_match_actual_ci() -> None:
+    ci = (Path(__file__).parents[1] / ".github/workflows/ci.yml").read_text()
+    for name in ("ruff", "mypy", "pytest"):
+        cmd = e.GATES[name]
+        assert ".venv/bin/" + " ".join(cmd[cmd.index(name):]) + "\n" in ci

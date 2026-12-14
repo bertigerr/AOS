@@ -62,7 +62,7 @@ def approved(repo: Path, pair: Pair, monkeypatch: pytest.MonkeyPatch) -> Approve
     rules(repo)
     work = ws.prepare(repo, create(repo, "--acceptance=Produce a change"))
     (work.path / "file").write_text("reviewed text")
-    monkeypatch.setattr(runner, "run", lambda *a, **k: runner.Result(0, b"", b""))
+    monkeypatch.setattr(runner, "run", lambda *a, **k: runner.Result(0, b"1 passed in 0.02s", b""))
     return reviewed(work, frozenset({"file"}), pair)
 
 
@@ -93,6 +93,7 @@ def test_handoff_and_rejected_or_unbound_reviews_never_integrate(
     work: Workspace, gates: list[list[str]], pair: Pair,
 ) -> None:
     request = reviewed(work, SCOPE, pair)
+    receipts = {p: p.read_bytes() for p in (work.root / ".git").glob("forge-checks-*")}
     outcome = request.result
     dev, rev = outcome.attempts
     assert slot.integrate(work, SCOPE, pair, outcome, deadline=0) is None
@@ -102,7 +103,7 @@ def test_handoff_and_rejected_or_unbound_reviews_never_integrate(
                 replace(outcome, attempts=(dev, replace(rev, digest="f" * 64)))):
         with pytest.raises(WorkspaceError):
             replace(request, result=bad).accept()
-    assert not list((work.root / ".git").glob("forge-*"))
+    assert receipts and {p: p.read_bytes() for p in (work.root / ".git").glob("forge-*")} == receipts
     assert git(work.root, "rev-parse", "HEAD") == work.base and len(gates) == 3
 
 

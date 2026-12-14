@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import os
 import re
 import shutil
@@ -21,6 +23,7 @@ MIN_SECRET_LEN = 6
 MIN_B64_SLICE_LEN = 8
 MAX_OUTPUT_CHARS = 16_000
 MAX_READ_FILE_BYTES = 262_144
+_CURSOR_KEY = os.urandom(32)
 SENSITIVE_ENV_TOKENS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY")
 SAFE_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "LOGNAME")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(.+)$")
@@ -131,7 +134,7 @@ def sensitive_path(path: Path) -> bool:
     return any(p in private or p.startswith(".env") or p.lower().endswith((".cms", ".key", ".pem", ".p12", ".agekey"))
                for p in path.parts)
 
-def _verify_safe_read_target(base_dir: Path, rel_path: str, excluded_dirs: Iterable[Path]) -> Path:
+def safe_read_target(base_dir: Path, rel_path: str, excluded_dirs: Iterable[Path]) -> Path:
     base_resolved = base_dir.resolve()
     raw = (base_resolved / (rel_path.strip() or ".")).resolve()
     ensure_within_directory(raw, base_resolved)
@@ -147,7 +150,7 @@ def safe_list_dir(
     base_dir: Path, rel_path: str = ".", *, excluded_dirs: Iterable[Path] = (), scrubber: SecretScrubber
 ) -> str:
     excluded = tuple(p.resolve() for p in excluded_dirs)
-    target = _verify_safe_read_target(base_dir, rel_path, excluded)
+    target = safe_read_target(base_dir, rel_path, excluded)
     if not target.is_dir():
         raise ValueError(f"Not a directory: {rel_path!r}")
     base_resolved = base_dir.resolve()
@@ -176,36 +179,67 @@ def safe_list_dir(
 
 def safe_read_file(
     base_dir: Path, rel_path: str, *, excluded_dirs: Iterable[Path] = (), scrubber: SecretScrubber,
-    start_line: int = 1, max_lines: int = 200, whole: bool = False
+    start_line: int = 1, max_lines: int = 200, whole: bool = False, cursor: str = ""
 ) -> str:
     if not rel_path.strip():
         raise ValueError("fs_read requires a non-empty file path")
-    target = _verify_safe_read_target(base_dir, rel_path, excluded_dirs)
+    target = safe_read_target(base_dir, rel_path, excluded_dirs)
     try:
         st = target.stat()
     except FileNotFoundError as exc:
         raise ValueError(f"File not found: {rel_path!r}") from exc
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise SandboxViolationError(f"Not a regular file: {rel_path!r}")
+    version = hashlib.sha256(f"{target}:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_size}".encode()).hexdigest()
+
+    def token(offset: int, line: int, column: int) -> str:
+        value = f"{offset}:{line}:{column}"
+        return value + ":" + hmac.digest(_CURSOR_KEY, (version + value).encode(), "sha256").hex()
+
+    offset, line, column = 0, 1, 0
+    if cursor:
+        if not re.fullmatch(r"(?:[0-9]{1,20}:){3}[a-f0-9]{64}", cursor):
+            raise ValueError("Invalid cursor")
+        offset, line, column = map(int, cursor.split(":")[:3])
+        if whole or not hmac.compare_digest(token(offset, line, column), cursor):
+            raise ValueError("Stale cursor or changed source; restart without cursor")
     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        raw_bytes = os.read(fd, MAX_READ_FILE_BYTES)
+        raw = os.pread(fd, MAX_READ_FILE_BYTES, offset)
+        current = os.fstat(fd)
+        if not os.path.samestat(st, current) or current.st_ctime_ns != st.st_ctime_ns:
+            raise ValueError("Source changed during read")
     finally:
         os.close(fd)
     if whole:
-        if len(raw_bytes) > MAX_OUTPUT_CHARS or b"\0" in raw_bytes:
-            raise ValueError("Watch a UTF-8 text file of at most 16000 bytes")
-        return scrubber.scrub(raw_bytes.decode("utf-8"))
-    text = raw_bytes.decode("utf-8", errors="replace")
-    all_lines = text.splitlines()
-    s_idx = max(1, int(start_line))
-    count = max(1, min(int(max_lines), 400))
-    window = all_lines[s_idx - 1 : s_idx - 1 + count]
-    numbered = "\n".join(f"{s_idx + idx}: {line}" for idx, line in enumerate(window))
-    scrubbed = scrubber.scrub(numbered)
-    if len(scrubbed) > MAX_OUTPUT_CHARS:
-        scrubbed = scrubbed[:MAX_OUTPUT_CHARS] + "\n...[truncated by kernel]"
-    return scrubbed or "(empty file)"
+        if st.st_size > MAX_OUTPUT_CHARS or b"\0" in raw:
+            raise ValueError("Expected a UTF-8 text file of at most 16000 bytes")
+        return scrubber.scrub(raw.decode("utf-8"))
+    if not st.st_size:
+        return "(empty file) EOF"
+    if offset + len(raw) < st.st_size:
+        raw = raw[:raw.rfind(b"\n") + 1]
+        if not raw:
+            raise ValueError("Single line exceeds byte window; split it locally before reading")
+    first = max(1, start_line, line)
+    count, room = max(1, min(max_lines, 400)), MAX_OUTPUT_CHARS - 256
+    rows: list[str] = []
+    for part in raw.splitlines(keepends=True):
+        if line >= first:
+            if len(rows) == count or room < 32:
+                break
+            text = scrubber.scrub(part.rstrip(b"\r\n").decode("utf-8", errors="replace"))
+            prefix = f"{line}: " if not column else f"{line} (+{column}): "
+            fragment = text[column:column + room - len(prefix) - 1]
+            rows.append(prefix + fragment)
+            room -= len(rows[-1]) + 1
+            if column + len(fragment) < len(text):
+                column += len(fragment)
+                break
+        offset, line, column = offset + len(part), line + 1, 0
+    coverage = f"{first}..{first + len(rows) - 1}" if rows else "none"
+    end = "EOF" if offset == st.st_size else f"truncated; repeat with cursor={token(offset, line, column)}"
+    return "\n".join([f"[lines={coverage} version={version} {end}]", *rows])
 
 def build_sanitized_env(scratch_home: Path, *, environ: Mapping[str, str] | None = None) -> dict[str, str]:
     source = os.environ if environ is None else environ

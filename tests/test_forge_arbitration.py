@@ -33,7 +33,7 @@ def test_one_fresh_blind_opinion_or_operator_stop(
 
     def fake(argv: list[str], *, role: str, workspace: runner.Tree, deadline: float) -> runner.Result:
         if role == "check":
-            return runner.Result(0, b"", b"")
+            return runner.Result(0, b"1 passed in 0.02s", b"")
         assert role == "reviewer" and set(workspace) == {REQUEST}
         payload = json.loads(workspace[REQUEST].data)
         assert payload["challenge"]["counterclaim"] and payload["packet"]["changes"]

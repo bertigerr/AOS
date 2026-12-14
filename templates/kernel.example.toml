@@ -91,3 +91,20 @@ timeout_sec = 1200
 
 [mounts]
 # "acme-corp" = "~/work/acme-workbench"
+
+# Optional flat-price policy. Currency unit is one millionth of USD.
+# strict=true denies unbounded external harnesses, skills and unpriced model calls.
+# Only use "fixed" for an enforceable flat charge per request, never a token estimate.
+[budget]
+strict = false
+timezone = "UTC"
+price = "unknown"  # unknown | free | estimated | fixed
+# per_call_micros = 200
+# daily_micros = 1000
+# task_micros = 600
+# executor_micros = 800
+
+# Optional owner-only policy; no attachments are collected by default.
+# [outputs.research]
+# portable = ["draft.md"]
+# local = ["notes.txt"]

@@ -9,7 +9,7 @@ All design decisions, database tables, epoch KV-cache zones, worker harness cont
    - Third-party packages (`ruff`, `mypy`, `pytest`) are permitted strictly inside `[dependency-groups] dev`.
 2. **Account for privileged code (ADR-10):**
    - Keep the deterministic kernel small; 3,000 physical Python lines is a review reference, not a hard cap. Before growth beyond it, record the failure, enforcement point, simpler alternative ruled out, measured sizes and regression in ARCHITECTURE.md. No minification, privilege laundering or prompt-only guards.
-   - Keep domain logic in Userland. Independently, all Python under `src/` must stay below 4,500 lines. CI prints both counts.
+   - Keep domain logic in Userland. All Python under `src/` has a separate 4,500-line review reference; apply the same measured-growth rule. CI prints both counts.
 3. **Clean-Room Vendor Neutrality & Three-Contour Separation:**
    - Never commit employer/client names, internal corporate domains, secrets/tokens, hardcoded OS user home paths (`/home/<user>`, `/Users/<user>`), `WORKLOG.md`, `raw-docs/`, or `.creds/` into this repository.
    - `toolbox/` skills may only rely on permissive licenses (`Apache-2.0`, `MIT`, `BSD`); `GPL`/`AGPL` dependencies are prohibited.

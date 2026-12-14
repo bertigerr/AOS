@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -147,6 +148,14 @@ class KernelConfig:
     profiles: dict[str, ProfileConfig]
     mounts: dict[str, Path]
     security: SecurityConfig = SecurityConfig()
+
+    def recipient(self) -> str:
+        """Opaque node, route, credential identity and policy pin; never persist a credential."""
+        root = self.root
+        binding = ("node-context-v1", self.home, self.node.name, root.provider, root.model, root.base_url,
+                   root.api_key_ref, resolve_secret_ref(root.api_key_ref, required=False), self.security,
+                   sorted(self.mounts.items()))
+        return hashlib.sha256(repr(binding).encode()).hexdigest()
 
     @classmethod
     def load(cls, home: Path | str | None = None) -> KernelConfig:

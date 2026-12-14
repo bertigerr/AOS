@@ -333,6 +333,8 @@ def test_pilot_recall_consent_cannot_follow_rotation_or_leak_into_a_new_prefix(r
 
     recall = ToolCall("find", "mem_search", {"workbench": "red", "query": "telescope"})
     model = _ScriptedLLM([LLMResponse("", (recall,), USAGE), LLMResponse("remembered telescope", (), USAGE)])
+    with KernelRuntime.open(ready, llm=model) as rt:
+        rt.mmu.authorize(f"{rt.mmu.epoch_id}:{rt.route}")
     with owner(ready, model) as page:
         epoch = page.post("state")["epoch"]
         initial = (ready / "runtime/active_epoch.json").read_bytes()

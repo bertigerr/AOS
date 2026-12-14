@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from . import protocol, runner, workspace
-from .evidence import Packet
 
 type Row = dict[str, Any]
 ROLES = {
@@ -48,7 +47,7 @@ def _json(obj: object) -> str:
 
 
 def _digest(obj: object) -> str:
-    return Packet(_json(obj).encode()).digest
+    return hashlib.sha256(_json(obj).encode()).hexdigest()
 
 
 def _text(value: object, field: str) -> None:

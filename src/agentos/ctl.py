@@ -64,6 +64,7 @@ class WorkerSocketBroker:
         scratch_home: Path, base_secrets: Sequence[str] = (), toolbox_root: Path | None = None,
         allowed_skills: tuple[str, ...] = (), recall: Callable[[dict[str, Any]], str] | None = None,
         on_escalate: EscalateCallback | None = None, skill_timeout_sec: int = 60,
+        invoke: Callable[[str, str, Callable[[], tuple[int, str]]], tuple[int, str]] | None = None,
     ) -> None:
         if not auth_token:
             raise ValueError("WorkerSocketBroker requires a non-empty auth_token")
@@ -71,6 +72,7 @@ class WorkerSocketBroker:
         self.workbench, self.work_dir, self.scratch_home = workbench, work_dir, scratch_home
         self._base_secrets = tuple(base_secrets)
         self.toolbox_root = toolbox_root or (Path(__file__).resolve().parents[2] / "toolbox")
+        self.invoke = invoke
         self.allowed_skills, self.recall = allowed_skills, recall
         self._on_escalate = on_escalate
         self.skill_timeout_sec = max(1, min(skill_timeout_sec, 120))
@@ -191,8 +193,12 @@ class WorkerSocketBroker:
             d.mkdir(parents=True, exist_ok=True, mode=0o700)
         child_env = {**build_sanitized_env(self.scratch_home), **cred_env, "WORKBENCH_RUNTIME": str(wb_runtime)}
         runner = sys.executable if entrypoint.suffix == ".py" else (shutil.which("bash") or "/bin/bash")
-        rc, combined = capture([runner, str(entrypoint), *skill_args], entrypoint.parent, child_env,
-                               self.skill_timeout_sec, cancelled=self._stop)
+
+        def execute() -> tuple[int, str]:
+            return capture([runner, str(entrypoint), *skill_args], entrypoint.parent, child_env,
+                           self.skill_timeout_sec, cancelled=self._stop)
+
+        rc, combined = self.invoke(skill_name, json.dumps(skill_args), execute) if self.invoke else execute()
         scrubbed = scrubber.scrub(combined)
         if len(scrubbed) > MAX_OUTPUT_CHARS:
             scrubbed = scrubbed[:MAX_OUTPUT_CHARS] + "\n...[truncated by broker]"

@@ -117,6 +117,8 @@ def integrate(work: Workspace, scope: frozenset[str], pair: Pair, result: Outcom
             return _finish(work, path, state)
         _preflight(work, branch)
         packet = evidence.freeze(work, scope, deadline=deadline)
+        if json.loads(packet.report)["status"] != "passed":
+            raise WorkspaceError("Unconfirmed gates: hand off for independent checks")
         if packet.digest != approved_digest:
             raise WorkspaceError("Stale approval")
         commit = _commit(work, packet)

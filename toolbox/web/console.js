@@ -150,7 +150,7 @@ function refresh() {
     $('pending').textContent = next.pending ? next.pending + ' pending' : 'Enter to send · Shift + Enter for a new line';
     if (changed('messages')) renderChat(next);
     if (changed('inbox')) list('inbox', next.inbox.map(r => detail('#' + r.event_id + ' · ' + r.source, r.body)), 'No recent notices.');
-    if (changed('rows','hold','paused','totals')) renderWorkers(next);
+    if (changed('rows','hold','paused','totals','budget')) renderWorkers(next);
     if (changed('questions')) renderQuestions(next.questions);
     if (changed('identity')) renderIdentity(next);
     if (changed('history','recovered','scopes','private','focus')) renderMemory(next);
@@ -218,7 +218,7 @@ function renderWorkers(s) {
     const item = el('div','','item');
     const paused = s.paused.includes(pid);
     item.append(bar(el('h3',pid + ' · ' + row.workbench),tag(paused ? 'PAUSED' : row.state)),
-      el('p',row.harness + ' · ' + row.tokens_used + ' tokens · $' + row.cost_usd.toFixed(4)));
+      el('p',row.harness + ' · ' + row.tokens_used + ' tokens · ' + (row.cost_usd == null ? 'unknown' : '$'+row.cost_usd.toFixed(6))));
     if (row.blocked_reason) item.append(el('p',row.blocked_reason));
     const actions = [];
     const submit = (action, answer='') => request(action,{pid,answer}).then(notify);
@@ -253,11 +253,17 @@ function renderWorkers(s) {
     return item;
   }), 'No processes recorded.');
   list('decisions', decisions,'Nothing awaiting your review.');
-  list('usage', Object.entries(s.totals).map(([k,v]) => {
+  const b = s.budget, money = n => n == null ? 'unset' : '$'+(n/1000000).toFixed(6);
+  const daily = el('div','','item');
+  daily.append(el('strong', b.day+' · confirmed '+money(b.confirmed_micros)),
+    el('p','Available '+money(b.remaining_micros)+' · reserved '+money(b.held_micros)),
+    el('p', ['measured','estimated','free','unknown'].map(k => k+': '+(b.by_price[k] || 0)).join(' · ')));
+  if (b.outstanding.length) daily.append(el('p',b.outstanding.length+' unsettled across days — inspect agentos budget'));
+  list('usage', [daily,...Object.entries(s.totals).map(([k,v]) => {
     const item = el('div','','item');
-    item.append(bar(el('strong',k),tag('$'+v.usd.toFixed(4))),el('p',v.tokens + ' tokens · cached: ' + (v.cached ?? 'unknown')));
+    item.append(bar(el('strong',k),tag('$'+v.usd.toFixed(6)+(v.unknown ? ' + '+v.unknown+' unknown' : ''))),el('p',v.tokens + ' tokens · cached: ' + (v.cached ?? 'unknown')));
     return item;
-  }), 'No reported usage.');
+  })], 'No reported usage.');
 }
 function renderQuestions(questions) {
   list('questions', questions.map(q => {

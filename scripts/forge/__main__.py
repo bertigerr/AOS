@@ -158,6 +158,7 @@ def _init(root: Path, bead: str, *, continuity: bool = False) -> None:
     title, criteria = ("Quarantine", "Hold pending events and unsent deliveries exactly once across repeated snapshots."
                        ) if continuity else ("Set answer", "The answer must equal 42.")
     for name, text in {
+        "scripts/__init__.py": "", "toolbox/__init__.py": "",
         "src/answer.py": HOLD if continuity else "answer = 0\n",
         "tests/test_type.py": ONCE if continuity else
             "from answer import answer\n\n\ndef test_ok() -> None:\n    assert type(answer) is int\n",
@@ -166,7 +167,7 @@ def _init(root: Path, bead: str, *, continuity: bool = False) -> None:
     }.items():
         (root / name).parent.mkdir(exist_ok=True)
         (root / name).write_text(text)
-    git(root, "add", "src", "tests", "AGENTS.md", "ARCHITECTURE.md")
+    git(root, "add", "src", "tests", "scripts", "toolbox", "AGENTS.md", "ARCHITECTURE.md")
     git(root, "commit", "-qm", "Synthetic base")
     _command(root, "bd", "--sandbox", "--actor", ACTOR, "init", "-p", "demo", "--non-interactive",
              "--skip-hooks", "--skip-agents", "-q")

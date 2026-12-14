@@ -3,20 +3,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import platform
+import re
 import time
 from dataclasses import dataclass, field
 
 from . import runner
 from .runner import File, Tree
-from .workspace import Workspace, git, git_bytes
+from .workspace import Workspace, git, git_bytes, save_private
 
 GATES = {
     "ruff": ("ruff", "check", "."),
-    "mypy": ("python3", "-P", "-m", "mypy", "--strict", "src", "tests"),
-    "pytest": ("python3", "-P", "-m", "pytest", "-v"),
+    "mypy": ("python3", "-P", "-m", "mypy", "--strict", "src", "tests", "scripts", "toolbox"),
+    "pytest": ("python3", "-P", "-m", "pytest", "-v", "-rs"),
 }
 RULES = ("AGENTS.md", "ARCHITECTURE.md")
-CONTROL = {"AGENTS.md", "pyproject.toml", "pytest.ini", "mypy.ini", ".mypy.ini", "ruff.toml", ".ruff.toml",
+CONTROL = {"ci.yml", "AGENTS.md", "pyproject.toml", "pytest.ini", "mypy.ini", ".mypy.ini", "ruff.toml", ".ruff.toml",
            "setup.cfg", "tox.ini", "conftest.py", ".gitattributes", ".gitmodules"}
 
 
@@ -87,7 +89,12 @@ def _text(file: File | None) -> dict[str, str | bool] | None:
 @dataclass(frozen=True)
 class Packet:
     """The only input for a fresh reviewer. Never serialize the entire workspace or bd row."""
-    body: bytes = field(repr=False)
+    inputs: bytes = field(repr=False)
+    report: bytes = field(repr=False)
+
+    @property
+    def body(self) -> bytes:
+        return _canonical({**json.loads(self.inputs), "verification": json.loads(self.report)})
 
     @property
     def digest(self) -> str:
@@ -95,11 +102,11 @@ class Packet:
 
     def verify(self, work: Workspace, scope: frozenset[str]) -> None:
         current, _ = _capture(work, scope)
-        if self != current:
+        if self.inputs != current:
             raise EvidenceError("Stale review packet")
 
 
-def _capture(work: Workspace, scope: frozenset[str]) -> tuple[Packet, Tree]:
+def _capture(work: Workspace, scope: frozenset[str]) -> tuple[bytes, Tree]:
     row = work.verify()
     criteria = row.get("acceptance_criteria", "")
     if not criteria.strip():
@@ -113,20 +120,56 @@ def _capture(work: Workspace, scope: frozenset[str]) -> tuple[Packet, Tree]:
         "bead": work.bead, "title": row["title"], "task": row.get("description", ""), "criteria": criteria,
         "scope": sorted(scope), "base": work.base, "tree": tree_digest(after),
         "rules": {p: before[p].data.decode() for p in RULES}, "changes": changes,
-        "checks": [{"argv": cmd, "exit": 0} for cmd in GATES.values()],
+        "required": GATES,
     })
-    return Packet(body), after
+    return body, after
+
+
+def _counts(output: bytes) -> dict[str, int]:
+    # Only the terminal summary, never test names, arbitrary diagnostics or timing in a digest.
+    summary = output.rstrip().split(b"\n")[-1].strip(b"= ")
+    if not re.fullmatch(rb"(?:\d+ [a-z]+(?:, )?)+ in [0-9.]+s(?: \([0-9:]+\))?", summary):
+        return {}
+    values = {label.decode(): int(count) for count, label in re.findall(rb"(\d+) ([a-z]+)", summary)}
+    counts = {key: values.get(key, 0) for key in ("passed", "failed", "skipped", "deselected", "xfailed", "xpassed")}
+    for label in ("error", "warning"):
+        counts[label + "s"] = values.get(label, 0) + values.get(label + "s", 0)
+    return counts
+
 
 
 def freeze(work: Workspace, scope: frozenset[str], *, deadline: float) -> Packet:
-    """Check independent read-only copies of the exact same bytes, then guard against drift."""
-    packet, files = _capture(work, scope)
-    for name, cmd in GATES.items():
-        result = runner.run(list(cmd), role="check", workspace=files, deadline=deadline)
-        if result.code:
-            # Even a failing test can print arbitrary data. Never forward either stream.
-            raise EvidenceError(f"Gate {name} failed (exit {result.code})")
-    packet.verify(work, scope)
-    if time.monotonic() >= deadline:
-        raise EvidenceError("Review deadline exceeded")
-    return packet
+    """Collect real checks on isolated copies. Never infer a host release pass from inner checks."""
+    inputs, files = _capture(work, scope)
+    tree = tree_digest(files)
+    pending = list(GATES)
+    if ".github/workflows/ci.yml" in files:
+        pending.extend(["independent:3.12", "independent:3.13", "sdist+wheel", "verify_release", "hosted-ci"])
+    checks: dict[str, dict[str, object]] = {k: {"argv": v, "exit": None} for k, v in GATES.items()}
+    report = {"tree": tree, "base": work.base, "origin": "inner:bwrap", "python": platform.python_version(),
+              "system": platform.system(), "checks": checks, "missing": pending, "status": "unconfirmed"}
+    try:
+        counts: dict[str, int] = {}
+        for name, cmd in GATES.items():
+            result = runner.run(list(cmd), role="check", workspace=files, deadline=deadline)
+            checks[name]["exit"] = result.code
+            if name == "pytest":
+                counts = _counts(result.stdout)
+                checks[name]["counts"] = counts
+            if result.code:
+                raise EvidenceError(f"Gate {name} failed (exit {result.code})")
+            if name == "pytest":
+                if not counts.get("passed") or counts["failed"] or counts["errors"]:
+                    raise EvidenceError("Unconfirmed pytest result")
+                if any(value for k, value in counts.items() if k != "passed"):
+                    continue
+            pending.remove(name)
+        packet = Packet(inputs, _canonical(report))
+        packet.verify(work, scope)
+        if time.monotonic() >= deadline:
+            raise EvidenceError("Review deadline exceeded")
+        if not pending:
+            report["status"] = "passed"
+        return Packet(inputs, _canonical(report))
+    finally:
+        save_private(work.root / ".git" / f"forge-checks-{work.run_id}-{tree}.json", report)

@@ -19,8 +19,9 @@ from pathlib import Path
 
 import agentos
 import agentos_adapters
-from agentos import __version__
+from agentos import __version__, artifacts
 from agentos.config import SUPPORTED_ROOT_PROVIDERS, KernelConfig, WorkbenchManifest
+from agentos.daemon import HomeRuntimeLock
 from agentos.db import KernelDB, utc_now_iso
 from agentos.mmu import EpochMMU
 from agentos_adapters.memory import read_history
@@ -89,6 +90,11 @@ def node_config(cfg: KernelConfig) -> str:
             f"max_spawn_depth = {cfg.supervisor.max_spawn_depth}\n")
 
 
+def credentials(cfg: KernelConfig) -> set[Path]:
+    refs = (cfg.root.api_key_ref.strip(), cfg.telegram.bot_token_ref.strip())
+    return {Path(ref.removeprefix("file://")).expanduser().resolve() for ref in refs if ref.startswith("file://")}
+
+
 def plan(home: Path, selected: Sequence[str]) -> tuple[dict[Path, Path | str], dict[Path, tuple[int, ...]]]:
     """Map private output names to source files or generated text. Fingerprint even non-copied inputs."""
     stamps: dict[Path, tuple[int, ...]] = {}
@@ -106,8 +112,7 @@ def plan(home: Path, selected: Sequence[str]) -> tuple[dict[Path, Path | str], d
         track(home / WAL)
     require(not (home / "runtime/kernel.sqlite-journal").exists(), "Unresolved SQLite rollback journal")
     cfg = KernelConfig.load(home)
-    refs = (cfg.root.api_key_ref.strip(), cfg.telegram.bot_token_ref.strip())
-    excluded = {Path(ref.removeprefix("file://")).expanduser().resolve() for ref in refs if ref.startswith("file://")}
+    excluded = credentials(cfg)
     out: dict[Path, Path | str] = {Path("home/kernel.toml"): node_config(cfg)}
     for rel in (*REQUIRED, MIRROR):
         path = home / rel
@@ -174,6 +179,15 @@ def database(home: Path, target: Path, live: sqlite3.Connection | None = None) -
                 raw.backup(db)
         # Quarantine uncertain operations without fabricating a successful delivery or reissuing a grant.
         with db:
+            require(not db.execute("SELECT 1 FROM kernel_meta WHERE key='rotation_in_progress' AND value!=''")
+                    .fetchone(), "Incomplete rotation")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='operations'").fetchone():
+                db.execute("UPDATE operations SET status='unknown' WHERE status='intent'")
+                db.execute("UPDATE runs SET status='interrupted' WHERE status='running'")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='charges'").fetchone():
+                db.execute("UPDATE charges SET state='held' WHERE state IN ('sent','reserved')")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='memory_grams'").fetchone():
+                db.execute("DELETE FROM memory_grams")
             db.execute("DELETE FROM memory_chunks")
             db.execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild')")
             models = model_sources(db)
@@ -187,7 +201,7 @@ def database(home: Path, target: Path, live: sqlite3.Connection | None = None) -
                        "AND status NOT GLOB 'HELD:*'")
             db.execute("UPDATE inbox_queue SET payload='' WHERE event_type IN ('approve','resume')")
             db.execute("UPDATE deliveries SET target='held:'||target WHERE delivered_at IS NULL "
-                       "AND target NOT GLOB 'held:*'")
+                       "AND target NOT GLOB 'held:*' AND target NOT GLOB 'cancelled:*'")
             db.execute("UPDATE watches SET root='',state=CASE WHEN state IN ('WAITING','UNAVAILABLE') "
                        "THEN 'HELD:'||state ELSE state END")
         # A logical rebuild also removes deleted credentials from freelist pages.
@@ -202,7 +216,8 @@ def history(home: Path) -> tuple[int, int]:
             "OR state NOT IN ('INTERRUPTED','DONE','FAILED','KILLED') "
             "UNION ALL SELECT 1 FROM inbox_queue WHERE status NOT LIKE 'HELD:%' "
             "AND status!='DONE' UNION ALL SELECT 1 FROM deliveries WHERE delivered_at IS NULL "
-            "AND target NOT LIKE 'held:%' UNION ALL SELECT 1 FROM watches WHERE state IN ('WAITING','UNAVAILABLE')"
+            "AND target NOT LIKE 'held:%' AND target NOT LIKE 'cancelled:%' "
+            "UNION ALL SELECT 1 FROM watches WHERE state IN ('WAITING','UNAVAILABLE')"
         ).fetchone()
         require(unsafe is None, "Snapshot retains credentials or live operations")
         extra = db.execute("SELECT COUNT(*) FROM kernel_meta WHERE key NOT IN ('current_epoch_id','telegram_owner',"
@@ -211,6 +226,9 @@ def history(home: Path) -> tuple[int, int]:
         row = db.execute("SELECT value FROM kernel_meta WHERE key='current_epoch_id'").fetchone()
         require(row is not None and int(row[0]) > 0, "Missing current epoch")
         epoch = int(row[0])
+        permitted = {path for path, portable in artifacts.inventory(db, home).items() if portable}
+        actual = {p for p in (home / "runtime/tasks").glob("*/artifacts/**/*") if p.is_file()}
+        require(actual == permitted, "Undeclared or missing artifact")
         read_history(home, db)
         db.row_factory = sqlite3.Row
         last = 0
@@ -248,8 +266,9 @@ def engine_files() -> dict[str, str]:
     # Pin the actual installed modules, not just a release number or arbitrary checkout contents.
     hashes = {}
     for package, names in (
-        (agentos, "__init__ __main__ cli config ctl daemon db guard llm mmu model procmgr sandbox telegram watch"),
-        (agentos_adapters, "__init__ cli http memory operator telegram"),
+        (agentos, "__init__ __main__ artifacts cli config ctl daemon db guard llm meter mmu model "
+                  "procmgr sandbox telegram watch"),
+        (agentos_adapters, "__init__ cli http memory operator tasks telegram"),
     ):
         if not package.__file__:
             raise ValueError("Missing engine source")
@@ -302,6 +321,22 @@ def report(root: Path, expected: bytes | None = None) -> dict[str, object]:
     return {**record, "snapshot_id": hashlib.sha256(encoded).hexdigest(), "status": status, "at": utc_now_iso()}
 
 
+def prepare_copy(home: Path) -> None:
+    """Only on an operator-supplied duplicate of a stopped node. Never infer quiescence from a missing lock."""
+    home = home.resolve()
+    regular(home / DB)
+    regular(home / EPOCH)
+    for folder in ("runtime", "logs"):
+        require((home / folder).resolve() == home / folder, "Unsafe copy")
+    lock = HomeRuntimeLock.acquire(home, owner="cold-copy")
+    try:
+        with KernelDB(home / DB, home / MIRROR) as db:
+            require(not db.get_meta("rotation_in_progress"), "Incomplete rotation")
+            db.repair_mirror()
+    finally:
+        lock.release()
+
+
 def snapshot(home: Path, target: Path, selected: Sequence[str]) -> dict[str, object]:
     home = home.resolve()
     lock_path = home / "runtime/kernel.lock"
@@ -330,7 +365,17 @@ def _capture(home: Path, target: Path, selected: Sequence[str],
         # A node with no turns has not created its JSONL mirror yet.
         (root / "home/logs").mkdir(exist_ok=True)
         (root / "home" / MIRROR).touch(exist_ok=True)
-        database(home, root / "home" / DB, live)
+        copy = root / "home" / DB
+        database(home, copy, live)
+        # Query the frozen database: even a read-only connection can create a WAL on the source.
+        with closing(sqlite3.connect(copy.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+            excluded = credentials(KernelConfig.load(home))
+            for path, portable in artifacts.inventory(reader, home).items():
+                if portable:
+                    require(path not in excluded, "Credential overlaps declared output")
+                    dest = root / "home" / path.relative_to(home)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(artifacts.read(path))
         require(plan(home, selected) == (inputs, stamps), "Source changed during snapshot")
         return report(root)
 
@@ -364,6 +409,8 @@ def main() -> None:
     os.umask(0o077)
     parser = argparse.ArgumentParser(prog="continuity", description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
+    cold = commands.add_parser("prepare-copy", help="Migrate and reconcile only a stopped disposable duplicate")
+    cold.add_argument("--stopped-copy", type=Path, required=True)
     save = commands.add_parser("snapshot", help="Capture a stopped node outside its home and mounts")
     save.add_argument("home", type=Path)
     save.add_argument("destination", type=Path)
@@ -374,6 +421,10 @@ def main() -> None:
     drill.add_argument("destination", type=Path)
     args = parser.parse_args()
     try:
+        if args.action == "prepare-copy":
+            prepare_copy(args.stopped_copy)
+            print("Copy prepared. Snapshot and restore still required.")
+            return
         if args.action == "snapshot":
             result = snapshot(args.home, args.destination, args.workbench)
         elif args.action == "verify":

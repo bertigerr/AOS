@@ -18,11 +18,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from agentos import artifacts, meter
 from agentos.config import HarnessConfig, KernelConfig, ProfileConfig, WorkbenchManifest, atomic_write_text
 from agentos.ctl import WorkerSocketBroker
 from agentos.db import KernelDB, utc_now_iso
 from agentos.guard import capture, guarded, stop_group, suspend
-from agentos.llm import ChatMessage, HttpLLMClient, LLMClient, LLMRequest
+from agentos.llm import ChatMessage, LLMRequest, LLMResponse
 from agentos.sandbox import (
     SandboxViolationError,
     SecretScrubber,
@@ -59,7 +60,11 @@ class _WorkerRun:
     max_tokens: int
     deadline_ts: float
     proc: subprocess.Popen[str] | None = None
+    outputs: dict[str, bool] = field(default_factory=dict)
     paused: bool = False
+    attempt: int = 0
+    units: int = 0
+    reported_cost: int | None = None
     broker: WorkerSocketBroker | None = None
     thread: threading.Thread | None = None
     killed_event: threading.Event = field(default_factory=threading.Event)
@@ -83,10 +88,10 @@ class ProcessManager:
 
     def __init__(
         self, config: KernelConfig, scrubber: SecretScrubber, *, base_secrets: tuple[str, ...] = (),
-        llm_factory: Callable[[], LLMClient] | None = None,
+        complete: Callable[[LLMRequest, str, float, int], LLMResponse],
     ) -> None:
         self.config, self.scrubber, self._base_secrets = config, scrubber, base_secrets
-        self._llm_factory = llm_factory or (lambda: HttpLLMClient(self.config.root))
+        self._complete = complete
         self._lock = threading.Lock()
         self._handles: dict[str, _WorkerRun] = {}
 
@@ -159,7 +164,7 @@ class ProcessManager:
 
     def spawn(
         self, *, workbench_id: str, brief_text: str, parent_epoch: int, profile_name: str | None = None,
-        max_tokens: int = DEFAULT_MAX_TOKENS, depth: int = 1, target: str = "cli",
+        max_tokens: int = DEFAULT_MAX_TOKENS, depth: int = 1, target: str = "cli", parent_run: int = 0,
     ) -> str:
         wb_key = workbench_id.strip()
         if wb_key not in self.config.mounts:
@@ -172,6 +177,7 @@ class ProcessManager:
         self._check_policy(wb, wb_key)
         profile = self._resolve_profile(wb, profile_name)
         harness_cfg = self._resolve_harness(profile.harness)
+        outputs = artifacts.declarations(self.config.home, wb.id)
         eff_verifier = wb.verifier_cmd
         if eff_verifier:
             self._validate_verifier_cmd(eff_verifier, wb.root)
@@ -205,16 +211,18 @@ class ProcessManager:
                 "INSERT INTO proc_table(pid, auth_token, parent_epoch, workbench, profile, harness, state, "
                 "sandbox_path, brief_path, result_path, verifier_cmd, depth, tokens_used, max_tokens, cost_usd, "
                 "max_cost_usd, started_at, deadline_at, heartbeat_at, target) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?, ?, 0, ?, 0.0, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?)",
                 (pid, auth_tok, parent_epoch, wb.id, profile.name, profile.harness, str(work_dir), str(brief_path),
                  str(task_dir / "result.md"), eff_verifier or None, depth, tok_cap, profile.max_cost_usd,
                  s_iso, dl_dt.isoformat(timespec="seconds"), s_iso, target),
             )
+            if parent_run:
+                db.conn.execute("INSERT INTO spawned VALUES(?,?)", (pid, parent_run))
             db.conn.commit()
             self._launch_run(_WorkerRun(
                 pid, wb, profile, harness_cfg, auth_tok, task_dir, work_dir,
                 self._compose_prompt(task_dir) if harness_cfg else self.scrubber.scrub(brief_text), "",
-                eff_verifier, tok_cap, dl_dt.timestamp(),
+                eff_verifier, tok_cap, dl_dt.timestamp(), outputs=outputs,
             ))
             return pid
 
@@ -230,7 +238,25 @@ class ProcessManager:
             with self._open_db() as db:
                 db.transition(run.pid, run.escalated_state, detail)
 
-        broker = WorkerSocketBroker(
+        def skill(name: str, args: str, execute: Callable[[], tuple[int, str]]) -> tuple[int, str]:
+            with self._open_db() as db:
+                op = db.intent(run.attempt, "skill", args, name, run.wb.id)
+                meter.reserve(db, op, meter.policy(self.config.home), name, bounded=False)
+                meter.dispatch(db, op)
+                try:
+                    code, response = execute()
+                except BaseException:
+                    meter.uncertain(db, op)
+                    raise
+                if code:
+                    meter.uncertain(db, op)
+                else:
+                    meter.settle(db, op, units=1, unit="calls")
+                    db.outcome(op, "responded", response)
+                meter.sync_worker(db, run.pid)
+                return code, response
+
+        broker = WorkerSocketBroker(invoke=skill,
             pid=run.pid, sock_path=sock_path, auth_token=run.auth_token, workbench=run.wb, work_dir=run.work_dir,
             allowed_skills=self.config.security.broker_skills,
             recall=lambda args: worker_search(self.config, run.wb.id, args, self.scrubber),
@@ -251,9 +277,26 @@ class ProcessManager:
             for attempt in range(MAX_VERIFY_RETRIES + 1):
                 if run.killed_event.is_set() or run.escalated_state:
                     return
+                with self._open_db() as db:
+                    run.attempt = db.start_run(run.pid)
+                    run.units, run.reported_cost = 0, None
+                    if run.harness_cfg:
+                        call = db.intent(run.attempt, "cli", prompt, run.profile.harness, run.wb.id)
+                        meter.reserve(db, call, meter.policy(self.config.home), run.profile.harness, bounded=False)
+                        meter.dispatch(db, call)
                 rc, out_txt, sid, fail_why = self._exec_attempt(
                     run, sock_path, scratch, t_scrub, prompt, sid, run.resuming or attempt > 0
                 )
+                with self._open_db() as db:
+                    if run.harness_cfg:
+                        if fail_why or rc:
+                            meter.uncertain(db, call)
+                        else:
+                            meter.settle(db, call, units=run.units or None, actual=run.reported_cost,
+                                         receipt=f"worker:{call}")
+                            db.outcome(call, "reported", out_txt)
+                        meter.sync_worker(db, run.pid)
+                    db.finish_run(run.attempt, "failed" if fail_why or rc else "reported", out_txt)
                 last_out = out_txt
                 if run.killed_event.is_set() or run.escalated_state:
                     return
@@ -267,7 +310,17 @@ class ProcessManager:
                 if not run.verifier_cmd:
                     self._finalize_task(run.pid, run.task_dir, "DONE", last_out)
                     return
+                with self._open_db() as db:
+                    check = db.intent(run.attempt, "verify", run.verifier_cmd, "local", run.wb.id)
+                    meter.reserve(db, check, meter.policy(self.config.home), "verifier",
+                                  local=run.wb.sandbox == "bwrap", bounded=False)
+                    meter.dispatch(db, check)
                 v_ok, v_out = self._run_verifier(run, scratch, t_scrub)
+                with self._open_db() as db:
+                    meter.settle(db, check, units=1, unit="checks")
+                    meter.sync_worker(db, run.pid)
+                    db.outcome(check, "passed" if v_ok else "failed", last_out)
+                    db.finish_run(run.attempt, "verified" if v_ok else "rejected", last_out)
                 if run.killed_event.is_set() or run.escalated_state:
                     return
                 if v_ok:
@@ -306,10 +359,7 @@ class ProcessManager:
             try:
                 req = LLMRequest("Answer from the supplied brief only. No tools or filesystem access.",
                                  "", (ChatMessage(role="user", content=prompt),))
-                llm = self._llm_factory()
-                if isinstance(llm, HttpLLMClient):
-                    llm = llm.with_timeout(run.deadline_ts - time.time())
-                resp = llm.complete(req)
+                resp = self._complete(req, run.pid, run.deadline_ts - time.time(), run.attempt)
                 if run.killed_event.is_set():
                     return 1, "", sid, "cancelled"
                 used, _ = self._add_usage(run.pid, resp.usage.input_tokens + resp.usage.output_tokens, 0.0, sid)
@@ -364,9 +414,11 @@ class ProcessManager:
                             stop_group(proc)
                             break
                         clean_ln = self.scrubber.scrub(t_scrub.scrub(raw_ln.rstrip("\n")))
-                        fh.write(clean_ln + "\n")
-                        fh.flush()
                         sid, t_d, c_d, txt = _parse_ndjson_event(clean_ln, sid)
+                        run.units += t_d
+                        if c_d:
+                            run.reported_cost = (run.reported_cost or 0) + meter.micros(c_d)
+                        fh.write(json.dumps({"call": run.attempt, "tokens": t_d, "result": bool(txt)}) + "\n")
                         if txt:
                             texts.append(txt)
                         tot_t, tot_c = self._add_usage(run.pid, t_d, c_d, sid)
@@ -390,13 +442,14 @@ class ProcessManager:
             raise ValueError("Invalid reported cost")
         with self._open_db() as db:
             db.conn.execute(
-                "UPDATE proc_table SET tokens_used = tokens_used + ?, cost_usd = cost_usd + ?, "
+                "UPDATE proc_table SET tokens_used=tokens_used+?, "
+                "cost_usd=CASE WHEN ?>0 THEN COALESCE(cost_usd,0)+? ELSE cost_usd END, "
                 "harness_sid = COALESCE(NULLIF(?, ''), harness_sid), heartbeat_at = ? WHERE pid = ?",
-                (max(0, tok_delta), max(0.0, cost_delta), sid, utc_now_iso(), pid),
+                (max(0, tok_delta), cost_delta, cost_delta, sid, utc_now_iso(), pid),
             )
             db.conn.commit()
             row = db.conn.execute("SELECT tokens_used, cost_usd FROM proc_table WHERE pid = ?", (pid,)).fetchone()
-            return (int(row["tokens_used"]), float(row["cost_usd"])) if row else (0, 0.0)
+            return (int(row["tokens_used"]), float(row["cost_usd"] or 0)) if row else (0, 0.0)
 
     def _run_verifier(self, run: _WorkerRun, scratch: Path, t_scrub: SecretScrubber) -> tuple[bool, str]:
         self._db_exec(
@@ -416,8 +469,15 @@ class ProcessManager:
         body = self.scrubber.scrub(result_body).strip()
         try:
             atomic_write_text(task_dir / "result.md", body + "\n")
-        except OSError:
-            final_state, body = "FAILED", "Unable to write result.md. Check disk and permissions."
+            if final_state == "DONE":
+                run = self._handles[pid]
+                if artifacts.declarations(self.config.home, run.wb.id) != run.outputs:
+                    raise ValueError("Output policy changed")
+                with self._open_db() as db:
+                    artifacts.register(db, task_dir, run.attempt, run.outputs,
+                                       SecretScrubber([*self._base_secrets, run.auth_token]))
+        except (OSError, ValueError):
+            final_state, body = "FAILED", "Unable to store report or declared outputs. Check policy and permissions."
         with self._open_db() as db:
             db.transition(pid, final_state, body)
 
@@ -497,7 +557,7 @@ class ProcessManager:
                     pid, wb, profile, harness_cfg, token, task_dir, Path(str(row["sandbox_path"])),
                     self._compose_prompt(task_dir, f"Pilot/ROOT answer: {clean_payload}"),
                     str(row["harness_sid"] or ""), str(row["verifier_cmd"] or ""), int(row["max_tokens"]),
-                    dl_dt.timestamp(), resuming=True,
+                    dl_dt.timestamp(), resuming=True, outputs=artifacts.declarations(self.config.home, wb.id),
                 ))
                 return f"Resumed {pid}."
         raise ValueError(f"Unsupported proc_ctl action: {action!r}")

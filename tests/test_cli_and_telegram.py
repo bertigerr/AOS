@@ -233,6 +233,12 @@ def test_telegram_transient_send_failure_preserves_offset_and_delivers_on_retry(
         assert delivered_chunks == []
         assert rt.db.get_meta("telegram_update_offset", "0") == "0"
 
+        from agentos_adapters.telegram import decide, held
+
+        with pytest.raises(TelegramError, match="held"):
+            poller.poll_once(rt)
+        first = held(rt.db)[0]
+        decide(rt.db, 55, first["event"], first["proof"], "retry", risk=True)
         # Poll 2: Sends chunk 1 (sendMessage #2 OK), fails on chunk 2 (sendMessage #3 502) -> offset STILL 0!
         with pytest.raises(TelegramError, match="HTTP 502"):
             poller.poll_once(rt)
@@ -242,6 +248,11 @@ def test_telegram_transient_send_failure_preserves_offset_and_delivers_on_retry(
 
     # Restart KernelRuntime completely to prove crash-safe outbox persistence
     with KernelRuntime.open(home, llm=llm) as rt2:
+        second = held(rt2.db)[0]
+        assert second["sent_chunks"] == 1
+        with pytest.raises(ValueError, match="Stale"):
+            decide(rt2.db, 55, first["event"], first["proof"], "retry", risk=True)
+        decide(rt2.db, 55, second["event"], second["proof"], "retry", risk=True)
         # Poll 3: Delivers remaining chunk 2 ONLY (no duplicate chunk 1 or LLM call) and commits offset 201!
         handled = poller.poll_once(rt2)
         assert handled == 1

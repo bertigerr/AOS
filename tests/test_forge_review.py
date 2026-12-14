@@ -38,7 +38,7 @@ class Simulation:
         assert deadline == self.deadline
         self.calls.append(role)
         if role == "check":
-            return runner.Result(int(self.fault == "gate"), b"private logs", b"private stderr")
+            return runner.Result(int(self.fault == "gate"), b"private logs\n1 passed in 0.02s", b"private stderr")
         request = json.loads(workspace[review.REQUEST].data)
         if role == "developer":
             self.round += 1

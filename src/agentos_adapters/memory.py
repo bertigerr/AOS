@@ -58,7 +58,7 @@ def fingerprint(home: Path) -> str:
 
 
 def build_key(cfg: KernelConfig) -> str:
-    return f"{cfg.root.provider}/{cfg.root.model}:{fingerprint(cfg.home)}"
+    return f"{cfg.recipient()}:{fingerprint(cfg.home)}"
 
 
 def vector(text: str) -> array[float]:
@@ -104,12 +104,34 @@ def documents(cfg: KernelConfig, scrubber: SecretScrubber, *, only: str | None =
             yield from chunks(binding, rel, text, stamp)
 
 
+def grams(text: str) -> set[str]:
+    return {word[i:i + 3] for word in re.findall(r"\w+", text.casefold()) for i in range(len(word) - 2)}
+
+
+def rare(db: KernelDB, binding: str, query: str, private: bool) -> set[int]:
+    # Saturating postings lists make both work and memory independent of corpus size.
+    lists = []
+    for gram in sorted(grams(query))[:32]:
+        ids = [r[0] for r in db.conn.execute(
+            "SELECT chunk FROM memory_grams WHERE scope=? AND gram=? AND private<=? LIMIT 65",
+            (binding, gram, int(private)))]
+        if 0 < len(ids) <= 64:
+            lists.append(ids)
+    return {uid for group in sorted(lists, key=len)[:4] for uid in group}
+
+
 def rebuild(db: KernelDB, items: Iterable[Chunk], version: str) -> None:
     data = list(items)  # No filesystem I/O under the write lock.
     with db.conn:
         db.conn.execute("DELETE FROM memory_chunks")
         db.conn.executemany("INSERT INTO memory_chunks(workbench,source_path,line_start,line_end,content,"
                             "embedding,valid_from) VALUES(?,?,?,?,?,?,?)", data)
+        db.conn.execute("DELETE FROM memory_grams")
+        postings = ((scope, gram, int(path not in PUBLIC), uid)
+                    for uid, scope, path, text in db.conn.execute(
+                        "SELECT chunk_id,workbench,source_path,content FROM memory_chunks")
+                    for gram in grams(text))
+        db.conn.executemany("INSERT INTO memory_grams VALUES(?,?,?,?)", postings)
         db.conn.execute("INSERT OR REPLACE INTO kernel_meta(key,value) VALUES('memory_build',?)", (version,))
 
 
@@ -157,14 +179,22 @@ def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = N
     try:
         native = db.conn.execute(
             "SELECT 1 FROM pragma_function_list WHERE name='vec_distance_cosine' LIMIT 1").fetchone()
+        exact = dict(db.conn.execute(
+            "SELECT f.rowid,f.rank FROM memory_fts f JOIN memory_chunks a ON a.chunk_id=f.rowid "
+            "WHERE memory_fts MATCH ? AND a.workbench=? AND a.valid_until IS NULL "
+            "AND valid_from BETWEEN ? AND ? AND (? OR source_path IN (?,?)) ORDER BY f.rank LIMIT 128",
+            (match, *params)))
+        candidates = set(exact)
+        if len(exact) < 6:
+            candidates.update(rare(db, binding, query, private))
+            candidates.update(r[0] for r in db.conn.execute(
+                "SELECT chunk_id FROM memory_chunks WHERE workbench=? AND valid_until IS NULL "
+                "AND valid_from BETWEEN ? AND ? AND (? OR source_path IN (?,?)) "
+                "ORDER BY valid_from DESC,chunk_id DESC LIMIT 64", params))
         rows = db.conn.execute(
-            "WITH allowed AS (SELECT * FROM memory_chunks WHERE workbench=? AND valid_until IS NULL "
-            "AND valid_from BETWEEN ? AND ? AND (? OR source_path IN (?,?))), "
-            "hits AS MATERIALIZED (SELECT f.rowid, f.rank FROM memory_fts f JOIN allowed a ON a.chunk_id=f.rowid "
-            "WHERE memory_fts MATCH ? ORDER BY f.rank LIMIT 128), "
-            "recent AS (SELECT chunk_id FROM allowed ORDER BY valid_from DESC,chunk_id DESC LIMIT 512) "
-            "SELECT a.*,h.rank FROM allowed a LEFT JOIN hits h ON a.chunk_id=h.rowid "
-            "WHERE h.rowid IS NOT NULL OR a.chunk_id IN recent", (*params, match))
+            "SELECT * FROM memory_chunks WHERE chunk_id IN (SELECT value FROM json_each(?)) "
+            "AND workbench=? AND valid_until IS NULL AND valid_from BETWEEN ? AND ? "
+            "AND (? OR source_path IN (?,?))", (json.dumps(sorted(candidates)), *params))
         for row in rows:
             if native:
                 similarity = 1.0 - db.conn.execute(
@@ -172,10 +202,11 @@ def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = N
             else:
                 v = array("f", row["embedding"])
                 similarity = sum(x*y for x, y in zip(q, v, strict=True))
-            if row["rank"] is None and similarity < 0.20:
+            rank = exact.get(row["chunk_id"])
+            if rank is None and similarity < 0.20:
                 continue
-            relevance = abs(row["rank"] or 0)
-            score = similarity + (0.5 + relevance / (1 + relevance) if row["rank"] is not None else 0)
+            relevance = abs(rank or 0)
+            score = similarity + (0.5 + relevance / (1 + relevance) if rank is not None else 0)
             ranked.append((score, {"source": row["source_path"], "lines": [row["line_start"], row["line_end"]],
                                    "at": row["valid_from"], "text": row["content"]}))
     except sqlite3.Error as exc:

@@ -76,13 +76,16 @@ def test_parallel_gate_with_interruption_and_arbitration(
     left, right = "src/left.py", "src/right.py"
     (repo / "src").mkdir()
     (repo / "tests").mkdir()
+    for folder in ("scripts", "toolbox"):
+        (repo / folder).mkdir()
+        (repo / folder / "__init__.py").touch()
     for path in (left, right):
         (repo / path).write_text("answer = 0\n")
     (repo / "tests/test_type.py").write_text(
         "import left\nimport right\n\n\ndef test_types() -> None:\n"
         "    assert type(left.answer) is type(right.answer) is int\n"
     )
-    ws.git(repo, "add", "src", "tests")
+    ws.git(repo, "add", "src", "tests", "scripts", "toolbox")
     ws.git(repo, "commit", "-qm", "Parallel fixture")
     base = ws.git(repo, "rev-parse", "HEAD")
     a, c, b = job(repo, left, "-p0"), job(repo, left, "-p1"), job(repo, right, "-p2")

@@ -80,11 +80,29 @@ Edit `decision.txt` in the demo workbench. The next check returns a diff with th
 
 Watches compare scrubbed UTF-8 files of at most 16,000 bytes. They report unavailable sources and retry at the chosen interval. They can miss changes that revert between checks. After downtime they compare the current content against the saved baseline. The model can retrieve recent watch decisions with `watch_list(workbench)`. It cannot create watches or change their recipients.
 
+## Recipient, ledger and stopped turns
+
+A new node pins its first configured destination. Changing route, credential identity, security policy or mounts does
+not authorize forwarding an active prefix. Stop the owner, inspect `agentos context` and review the endpoint, identity,
+index and global state before `agentos context --authorize EPOCH:DIGEST`. This authorizes those inputs in a **new**
+epoch, not the previous conversation or private recall. A restored node or an older unbound snapshot requires review.
+A stopped or paused turn is not completion. Inspect the last confirmed action before retrying. For partial file
+reads keep the same range and pass the returned cursor; it expires on process restart or source change.
+
+`agentos budget` shows separate usage units, price status, confirmed USD millionths, outstanding calls and remaining
+daily allowance. No rate means unknown, **not free**. Set `[budget]` in the node configuration before work (see
+template). A strict model call needs explicit free service, or a genuine enforceable fixed charge per request and a
+daily cap. Estimates, unbounded CLI/host calls and credentialed skills cannot authorize strict paid dispatch.
+Do not declare token pricing as fixed. Profile and assignment limits apply in addition to the daily/executor limits.
+A disconnected request can still be billed: reconcile it against an independent receipt using
+`agentos budget --op ID --actual-micros N --receipt ID` (non-secret identifier only). A receipt resolves cost, not
+delivery. The original calendar window remains attached to a hold; no TTL releases it.
+
 ## Telegram
 
 Configure `[channels.telegram]` with `enabled = true`, the owner's positive `allowed_user_id` and a private `bot_token_ref`. Launch `agentos up` or its Telegram-required variant `agentos telegram`. Use a dedicated bot and private chat. Only updates with matching sender and chat IDs are accepted. A node pins its first Telegram owner. Create a separate home for a different owner.
 
-Jobs launched through Telegram return to that owner. CLI jobs stay local. The outbox remembers sent chunks and advances the update offset after delivery. A network failure after Telegram accepts a message but before local acknowledgement can duplicate that chunk. Delivery retries do not rerun the model or the job. A successful send confirms API acceptance, not that a person read it.
+Jobs launched through Telegram return to that owner. CLI jobs stay local. The outbox remembers sent chunks and advances the update offset after delivery. A network failure after Telegram accepts a message but before local acknowledgement can duplicate that chunk. Ambiguous sends are held **before** transport. Stop the owner and run `agentos reconcile` locally. For the first pending item, pass `--owner USER --event EVENT --proof PROOF --decision confirm` only with independent evidence, or `--decision cancel` to abandon it. An explicit `--decision retry --accept-duplicate-risk` can duplicate an unknown delivery but does not rerun the model or job. Do not reconnect a restored channel before reviewing holds. A successful send confirms API acceptance, not that a person read it.
 
 ## Worker configuration and approval
 
@@ -138,9 +156,42 @@ Approval permits one resumption of a reviewed worker revision. It does not enfor
 - **Availability.** Run `agentos up` under a foreground process manager with restart on failure and a private log destination. Allow time for outstanding HTTP calls on shutdown. The single owner processes model turns serially. A slow provider can delay notifications and cancellation. The CLI may time out while a request is still queued.
 - **Recovery.** Stop all writers and back up the entire node home and workbenches before upgrading. Run `agentos init` with the new version to create missing schema and templates. Existing config files retain their old values. Compare worker and skill permissions against the new defaults. On rollback restore the matching data backup and package together. Never run old and new owners against the same live home.
 
+## Local task records and output contract
+
+Use `agentos task --id input-<event>` or `agentos task --id task_0001` with the owner stopped. Calls, attempts,
+verification, delivery and operator acceptance are distinct. List open cards with `agentos task`. Record a local
+assignment or a source observation by piping one JSON object into `agentos task --id ID --record`:
+
+```json
+{"kind":"card","scope":"demo","goal":"Compare revisions","criterion":"Verified lines","status":"blocked","question":"Which reviewer?","blocker":"Second document missing","resume_when":"File supplied","next_step":"Compare locally"}
+```
+
+```json
+{"kind":"observation","source":"before.txt","first":1,"last":2}
+```
+
+The observation is the exact excerpt and digest of the bounded, scrubbed UTF-8 source. A later observation may
+specify `replaces` (the previous evidence ID). A decision, hypothesis, proposal, promise or external claim requires
+`source`, `version` and `body`. Imported claims cannot supersede decisions. A card update can set `status` to
+`review`; only the operator can record `{"kind":"accept","hash":"..."}` for the latest eligible result. No card
+grants transmission rights, modifies identity or injects historical content into a model.
+
+Declare outputs in the **node** configuration, not the prompt or worker manifest:
+
+```toml
+[outputs.demo]
+portable = ["draft.md"]
+local = ["notes.txt"]
+```
+
+Only listed, non-executable single-link text files directly under the working directory are eligible (16 files,
+1 MiB per file; md/txt/csv/json). Completion pins the attempt, report and data hashes. Data is retained under
+`runtime/tasks/<pid>/artifacts/<run>/` for the lifetime of the task. Local-only content stays behind; the restored
+card shows a recovery instruction. A digest proves byte identity, not correctness or permission to run code.
+
 ## Offline recovery drill (source checkout)
 
-Use the matching checkout and Python environment. Stop **all writers**, including `agentos up`, clients and workbench editors. This cold-only utility requires a node that has started at least once (`runtime/kernel.lock` and `active_epoch.json`). It takes the owner lock without editing the node. A live owner, changing inputs, a partial rotation or a mismatch between SQLite and the JSONL history aborts the snapshot.
+Use the matching checkout and Python environment. Stop **all writers**, including `agentos up`, clients and workbench editors. This cold-only utility requires a node that has started at least once (`runtime/kernel.lock` and `active_epoch.json`). For a legacy node without a lock, or a lost JSONL suffix, first independently stop all writers and duplicate the complete home including SQLite sidecars. Run `scripts/continuity.py prepare-copy --stopped-copy DUPLICATE` via the matching Python environment **only on that disposable duplicate**. This creates a lock there, migrates schema and repairs only an exact prefix against SQLite, retaining the old mirror. It produces no restore receipt. Never infer quiescence from a missing lock. The snapshot command takes the owner lock without editing the node. A live owner, changing inputs, a partial rotation or a mismatch between SQLite and the JSONL history aborts the snapshot.
 
 ```bash
 # Choose a private directory on a trusted local filesystem outside nodes, mounts and Git.
@@ -154,7 +205,7 @@ Set `AGENTOS_HOME` explicitly for this example. Repeat `--workbench ID` for each
 
 This is **private plaintext**, not an authenticated export or a full machine backup. Use only your own trusted snapshots. Keep credentials and recovery keys separately; never embed them in documents, source or logs. The copy retains identity and its revisions, state, history, epoch archives, memory files, task briefs, inboxes, results, traces and staged skills. It omits Git internals, task work and scratch directories, credential directories, dotenv files, referenced key files, prior capsules and runtime caches. Review other files before opting in a workbench.
 
-To keep a unique worker artifact, inspect it for sensitive data and copy only that file into the node's `runtime/staging/artifacts/<task_id>/` before capture. The folder is included in backups but is neither executed nor mounted into workers. Do not copy entire working directories. Preserve separate Git history independently.
+For legacy, operator-curated attachments only (not verified worker results), inspect for sensitive data and explicitly copy only that file into the node's `runtime/staging/artifacts/<task_id>/` before capture. The folder is included in backups but is neither executed nor mounted into workers. Do not copy entire working directories. Preserve separate Git history independently.
 
 Recovery uses an inert configuration without channel credentials, endpoints, harnesses, mounts or grants. Selected workbenches stay detached under `drill/workbenches/`. Worker tokens and resumable sessions are removed. Unfinished tasks are interrupted; pending events, deliveries and watches are held, not replayed. Inspect uncertain operations before configuring a new owner. Never point a running service at the snapshot or replace the live home with a drill.
 
@@ -181,7 +232,7 @@ Inside are `RECOVERY.md`, `manifest.json`, `checksums.sha256`, the detached `sna
 A small trusted core is a design constraint, not a reason to compress Python.
 3,000 kernel lines is a review reference. CI reports physical lines and checks
 any growth against the documented decisions in [ADR-10](ARCHITECTURE.md#adr-10-проверяемый-размер-доверенного-кода).
-The separate limit on the whole `src/` tree is strictly below 4,500 Python lines.
+The same growth review applies independently to the 4,500-line reference for all of `src/`.
 
 ```bash
 uv sync --frozen --python 3.12

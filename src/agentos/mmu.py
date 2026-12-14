@@ -6,7 +6,7 @@ import hashlib
 import json
 import time
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -62,15 +62,22 @@ class EpochMMU:
         self.idle_tail_token_threshold, self._now_fn = idle_tail_token_threshold, now_fn
         self._active_snapshot_path = self.config.home / "runtime" / "active_epoch.json"
         self.epoch_id = self.db.current_epoch_id()
+        self.input_event: int | None = None
+        self.recipient = ""
         self.zone_a = self.zone_b = ""
         self._zone_c: list[ChatMessage] = []
         self.started_at_ts = self.last_activity_ts = float(self._now_fn())
         self.last_ctx_pct = self.last_kv_hit_pct = 0.0
         self.measured_tail_tokens = 0
         self.hot_rotate_requested = False
+        if db.get_meta("rotation_in_progress"):
+            raise ValueError("Incomplete rotation: reconcile archive, global state and active epoch on a copy")
         if self._try_restore_active_epoch():
             self.heal_dangling_tool_calls()
         else:
+            if self.epoch_id == 1 and not self._active_snapshot_path.exists() and not db.recent_ui_log(1):
+                self.recipient = config.recipient()
+                db.set_meta("recipient", self.recipient)
             self._boot_fresh_epoch(self.epoch_id, now_ts=self.started_at_ts)
 
     @property
@@ -106,6 +113,7 @@ class EpochMMU:
     def rollback_unanswered_user_turn(self, checkpoint_len: int) -> None:
         if len(self._zone_c) == checkpoint_len + 1 and self._zone_c[-1].role == "user":
             self._zone_c.pop()
+            self.input_event = None
             self._persist_active_epoch()
 
     def _read_opt(self, rel: str) -> str:
@@ -123,17 +131,29 @@ class EpochMMU:
 
     def _assemble_zone_b(self, epoch_id: int) -> str:
         entries = self.db.recent_ui_log(limit=self.config.root.ui_tail_messages)
-        tail = "\n".join(f"[{e.ts}] {e.sender}({e.channel}): {e.content}" for e in entries
-                         if not seen(self.config.home, e.epoch_id).exists())
-        tail_block = tail or "(no prior ui_log entries)"
+        floor = int(self.db.get_meta("history_floor") or 0)
+        tail_block = json.dumps([asdict(e) for e in entries if e.id > floor
+                                 and not seen(self.config.home, e.epoch_id).exists()], ensure_ascii=False)
         state_md = self._read_opt("global/state.md")
         return (
             f'<epoch_snapshot epoch="{epoch_id}">\n{state_md}\n</epoch_snapshot>\n\n'
             f"<recent_ui_log_tail>\n{tail_block}\n</recent_ui_log_tail>"
         )
 
+    def authorize(self, proof: str) -> None:
+        """Operator only. Never relabel an old prefix or move its history to a new recipient."""
+        recipient = self.config.recipient()
+        if proof != f"{self.epoch_id}:{recipient}" or self.db.current_epoch_id() != self.epoch_id:
+            raise ValueError("Stale approval; inspect agentos context again")
+        last = self.db.recent_ui_log(1)
+        self.db.set_meta("history_floor", str(last[-1].id if last else 0))
+        self.recipient = recipient
+        self.rotate_epoch("", note="Local operator approved fresh context", reason="recipient")
+        self.db.set_meta("recipient", recipient)
+
     def _boot_fresh_epoch(self, epoch_id: int, *, now_ts: float | None = None) -> None:
         stamp = float(self._now_fn()) if now_ts is None else now_ts
+        self.input_event = None
         self.epoch_id = epoch_id
         self.db.set_current_epoch_id(epoch_id)
         self.zone_a, self.zone_b, self._zone_c = self._assemble_zone_a(), self._assemble_zone_b(epoch_id), []
@@ -167,8 +187,13 @@ class EpochMMU:
             reason="idle_cache_ttl_expired", allow_emergency_clamp=True, now_ts=cur_ts,
         )
 
-    def append_user_turn(self, content: str, *, now_ts: float | None = None) -> RotationRecord | None:
-        rollover = self.check_idle_ttl_rollover(now_ts=now_ts)
+    def append_user_turn(
+        self, content: str, *, now_ts: float | None = None, event_id: int | None = None
+    ) -> RotationRecord | None:
+        if event_id is not None and event_id == self.input_event:
+            return None
+        rollover = self.check_idle_ttl_rollover(now_ts=now_ts) if event_id is None else None
+        self.input_event = event_id
         self.heal_dangling_tool_calls()
         footer = self.format_telemetry_footer()
         body = f"{content.rstrip()}\n\n{footer}" if content.strip() else footer
@@ -188,10 +213,38 @@ class EpochMMU:
         self.last_activity_ts = float(self._now_fn()) if now_ts is None else now_ts
         self._persist_active_epoch()
 
+    def append_stop(self, message: str) -> None:
+        self._zone_c.append(ChatMessage(role="assistant", content=message))
+        self._persist_active_epoch()
+
     def append_tool_results(self, results: Sequence[ToolResult], *, now_ts: float | None = None) -> None:
-        self._zone_c.append(ChatMessage(role="tool", tool_results=tuple(results)))
+        bounded = tuple(self._excerpt(result, 16384 if result.name == "fs_read" else 12000) for result in results)
+        self._zone_c.append(ChatMessage(role="tool", tool_results=bounded))
         self.last_activity_ts = float(self._now_fn()) if now_ts is None else now_ts
         self._persist_active_epoch()
+
+    @staticmethod
+    def _excerpt(result: ToolResult, limit: int) -> ToolResult:
+        if len(result.output) <= limit:
+            return result
+        digest = hashlib.sha256(result.output.encode()).hexdigest()
+        ref = f"\n[partial; call={result.call_id[:64]} sha256={digest}; request a smaller range]"
+        preview = result.output
+        if result.name == "fs_read":
+            preview = preview.split("\n", 1)[-1]  # The discarded tail is not covered by the original cursor.
+        return replace(result, output=preview[:limit - len(ref)] + ref)
+
+    def compact(self) -> bool:
+        """Only discard older turns as a unit. Retain the current call/result pairs and frozen prefix."""
+        start = next((i for i in reversed(range(len(self._zone_c))) if self._zone_c[i].role == "user"), 0)
+        tail = [replace(m, tool_results=tuple(self._excerpt(r, 1024) for r in m.tool_results))
+                for m in self._zone_c[start:]]
+        if tail == self._zone_c:
+            return False
+        self._zone_c = tail
+        self.measured_tail_tokens = 0
+        self._persist_active_epoch()
+        return True
 
     def build_request(
         self, all_tools: Sequence[ToolSpec], *, session_rotate_tool: ToolSpec | None = None) -> LLMRequest:
@@ -215,11 +268,17 @@ class EpochMMU:
         self, new_global_state_md: str, *, note: str = "", reason: str = "session_rotate",
         allow_emergency_clamp: bool = False, now_ts: float | None = None,
     ) -> RotationRecord:
-        if normalized := self.normalize_global_state(new_global_state_md, allow_emergency_clamp=allow_emergency_clamp):
+        normalized = self.normalize_global_state(new_global_state_md, allow_emergency_clamp=allow_emergency_clamp)
+        if self.db.current_epoch_id() != self.epoch_id or (
+                self.config.home / f"logs/epochs/epoch_{self.epoch_id:04d}.jsonl").exists():
+            raise ValueError("Rotation conflict: preserve the existing archive")
+        self.db.set_meta("rotation_in_progress", str(self.epoch_id))
+        if normalized:
             atomic_write_text(self.config.home / "global" / "state.md", normalized, mode=0o600)
         closed_id = self.epoch_id
         archive_path = self._archive_closed_epoch(closed_id, reason=reason, note=note)
         self._boot_fresh_epoch(closed_id + 1, now_ts=now_ts)
+        self.db.set_meta("rotation_in_progress", "")
         return RotationRecord(closed_id, closed_id + 1, archive_path, reason, note)
 
     def _archive_closed_epoch(self, epoch_id: int, *, reason: str, note: str) -> Path:
@@ -240,7 +299,8 @@ class EpochMMU:
     def _persist_active_epoch(self) -> None:
         payload = {
             "epoch_id": self.epoch_id, "zone_a": self.zone_a, "zone_b": self.zone_b,
-            "zone_c": [asdict(m) for m in self._zone_c],
+            "input_event": self.input_event,
+            "zone_c": [asdict(m) for m in self._zone_c], "recipient": self.recipient,
             "started_at_ts": self.started_at_ts, "last_activity_ts": self.last_activity_ts,
             "last_ctx_pct": self.last_ctx_pct, "last_kv_hit_pct": self.last_kv_hit_pct,
             "measured_tail_tokens": self.measured_tail_tokens, "hot_rotate_requested": self.hot_rotate_requested,
@@ -250,14 +310,12 @@ class EpochMMU:
     def _try_restore_active_epoch(self) -> bool:
         if not self._active_snapshot_path.is_file():
             return False
-        try:
-            raw = json.loads(self._active_snapshot_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return False
-        if not isinstance(raw, dict) or int(raw.get("epoch_id", 0) or 0) != self.epoch_id:
-            return False
-        if not raw.get("zone_a") or not raw.get("zone_b"):
-            return False
+        raw = json.loads(self._active_snapshot_path.read_text(encoding="utf-8"))
+        if (not isinstance(raw, dict) or raw.get("epoch_id") != self.epoch_id or not raw.get("zone_a")
+                or not raw.get("zone_b") or not isinstance(raw.get("zone_c"), list)):
+            raise ValueError("Inconsistent active epoch: operator reconciliation required")
+        self.input_event = raw.get("input_event")
+        self.recipient = str(raw.get("recipient", ""))
         self.zone_a, self.zone_b = str(raw["zone_a"]), str(raw["zone_b"])
         self._zone_c = [_deserialize_msg(x) for x in raw["zone_c"]] if isinstance(raw.get("zone_c"), list) else []
         self.started_at_ts = float(raw.get("started_at_ts", self.started_at_ts))
@@ -283,7 +341,8 @@ def _deserialize_msg(raw: Any) -> ChatMessage:
         for x in (raw.get("tool_calls") or []) if isinstance(x, dict)
     )
     trs = tuple(
-        ToolResult(str(x.get("call_id", "")), str(x.get("name", "")), str(x.get("output", "")), bool(x.get("is_error")))
+        ToolResult(str(x.get("call_id", "")), str(x.get("name", "")), str(x.get("output", "")),
+                   bool(x.get("is_error")), str(x.get("error_kind", "")))
         for x in (raw.get("tool_results") or []) if isinstance(x, dict)
     )
     return ChatMessage(role=role, content=str(raw.get("content", "")), tool_calls=tcs, tool_results=trs)

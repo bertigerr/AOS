@@ -9,10 +9,12 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import TextIO
 
-from agentos import __version__
+from agentos import __version__, meter
 from agentos.config import KernelConfig, WorkbenchManifest, init_agentos_home, mount_workbench
-from agentos.daemon import KernelRuntime, RuntimeBusyError
+from agentos.daemon import HomeRuntimeLock, KernelRuntime, RuntimeBusyError
+from agentos.db import KernelDB
 from agentos.llm import LLMClient, LLMError
+from agentos_adapters import telegram
 from agentos_adapters.operator import COMMANDS, operator_command, request, service_owner
 
 
@@ -22,6 +24,25 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="Initialize $AGENTOS_HOME and probe worker harnesses").add_argument(
         "--home", default=None)
+    task = sub.add_parser("task", help="List open cards or inspect a task without calling a model")
+    task.add_argument("--home")
+    task.add_argument("--id")
+    task.add_argument("--record", action="store_true", help="Read one owner-approved JSON record on stdin")
+    budget = sub.add_parser("budget", help="Inspect usage or reconcile a call against an independent receipt")
+    budget.add_argument("--home")
+    budget.add_argument("--op", type=int)
+    budget.add_argument("--actual-micros", type=int)
+    budget.add_argument("--receipt")
+    reconcile = sub.add_parser("reconcile", help="Inspect held Telegram deliveries or decide the first one offline")
+    reconcile.add_argument("--home")
+    reconcile.add_argument("--owner", type=int)
+    reconcile.add_argument("--event", type=int)
+    reconcile.add_argument("--proof")
+    reconcile.add_argument("--decision", choices=("confirm", "cancel", "retry"))
+    reconcile.add_argument("--accept-duplicate-risk", action="store_true")
+    context = sub.add_parser("context", help="Inspect or authorize a fresh recipient with no prior history")
+    context.add_argument("--authorize", metavar="EPOCH:DIGEST")
+    context.add_argument("--home")
     p_chat = sub.add_parser("chat", help="Interactive console REPL or single-turn pipe chat with ROOT")
     p_chat.add_argument("prompt", nargs="*", help="Optional single-turn prompt (combines with piped stdin)")
     p_chat.add_argument("--home", default=None)
@@ -125,7 +146,7 @@ def run_chat_cli(
                 return 1
             stdout.write(f"{turn.reply_text}\n")
             stderr.write(f"{rt.mmu.format_telemetry_footer()}\n")
-            return 0
+            return int(turn.status == "stopped")
         reader = input_fn if input_fn is not None else input
         stdout.write(
             f"AgentOS ROOT REPL (epoch={rt.mmu.epoch_id}, model={rt.config.root.model}) "
@@ -186,6 +207,57 @@ def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) 
 def _run(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "task":
+        from agentos_adapters import tasks
+
+        cfg = KernelConfig.load(args.home)
+        change = json.loads(sys.stdin.read(8193)) if args.record else None
+        lock = HomeRuntimeLock.acquire(cfg.home)
+        try:
+            with KernelDB(cfg.home / "runtime/kernel.sqlite") as db:
+                if args.record:
+                    if not args.id or not isinstance(change, dict):
+                        raise ValueError("Specify a task and JSON object")
+                    tasks.record(db, cfg, args.id, change)
+                print(json.dumps(tasks.view(db, cfg, args.id), ensure_ascii=False))
+        finally:
+            lock.release()
+        return 0
+    if args.command == "budget":
+        home = KernelConfig.load(args.home).home
+        with KernelDB(home / "runtime/kernel.sqlite", initialize=False) as db:
+            if args.op is not None:
+                if args.actual_micros is None or not args.receipt:
+                    raise ValueError("Supply both amount and receipt")
+                from agentos.db import digest
+
+                meter.settle(db, args.op, actual=args.actual_micros, receipt=digest(args.receipt))
+                meter.sync_worker(db, db.conn.execute("SELECT task FROM charges WHERE op=?", (args.op,)).fetchone()[0])
+            report = meter.summary(db.conn, meter.policy(home))
+            report["calls"] = [dict(r) for r in db.conn.execute(
+                "SELECT op,task,price,actual,units,unit,state FROM charges WHERE window=?", (report["day"],))]
+            print(json.dumps(report))
+        return 0
+    if args.command == "reconcile":
+        home = KernelConfig.load(args.home).home
+        lock = HomeRuntimeLock.acquire(home)
+        try:
+            with KernelDB(home / "runtime/kernel.sqlite") as db:
+                if args.decision:
+                    telegram.decide(db, args.owner or 0, args.event, args.proof, args.decision,
+                                    risk=args.accept_duplicate_risk)
+                print(json.dumps(telegram.held(db)))
+        finally:
+            lock.release()
+        return 0
+    if args.command == "context":
+        with KernelRuntime.open(args.home) as rt:
+            if args.authorize:
+                rt.mmu.authorize(args.authorize)
+            print(json.dumps({"epoch": rt.mmu.epoch_id, "provider": rt.config.root.provider,
+                              "model": rt.config.root.model, "recipient": rt.route,
+                              "authorized": rt.route == rt.mmu.recipient == rt.db.get_meta("recipient")}))
+        return 0
     if args.command == "init":
         return _cmd_init(args.home, stdout=sys.stdout)
     if args.command == "chat":

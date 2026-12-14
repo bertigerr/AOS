@@ -14,9 +14,9 @@ import time
 import tomllib
 from urllib.parse import urlsplit
 
+from agentos import meter
 from agentos.config import KernelConfig, atomic_write_text
 from agentos.daemon import KernelRuntime
-from agentos.model import ChatMessage, LLMRequest
 from agentos.sandbox import SecretScrubber
 from scripts.continuity import regular, require
 from toolbox.memory import Row, field
@@ -138,15 +138,13 @@ def configure(cfg: KernelConfig, data: Row) -> str:
     if secret:
         atomic_write_text(path, secret)
     atomic_write_text(config, text)
-    return "Saved. Restart the owner to switch engines."
+    return "Saved. Restart the owner; changed recipients require local agentos context approval."
 
 
 def probe(rt: KernelRuntime) -> Row:
     """Explicit, paid probe with synthetic data only. It never uses the live MMU."""
     require(not rt.db.conn.in_transaction, "Finish writes before testing")
-    prompt = LLMRequest("Answer OK. " + "Static synthetic context. " * 350, "",
-                        (ChatMessage("user", "Cache check"),), ())
-    first, second = rt.llm.complete(prompt), rt.llm.complete(prompt)
+    first, second = rt.complete(meter.PROBE, "probe"), rt.complete(meter.PROBE, "probe")
     return {"first": first.usage.kv_hit_pct, "second": second.usage.kv_hit_pct,
             "cached_tokens": second.usage.cached_tokens}
 
@@ -169,23 +167,11 @@ def processes(cfg: KernelConfig, db: sqlite3.Connection) -> Row:
     rows = [dict(r) for r in db.execute(
         "SELECT pid,workbench,harness,state,profile,deadline_at,tokens_used,cost_usd,blocked_reason "
         "FROM proc_table ORDER BY rowid DESC LIMIT 100")]
-    totals: Row = {}
-    for row in rows:
-        group = totals.setdefault(row["workbench"], {"tokens": 0, "usd": 0.0, "cached": None})
-        group["tokens"] += row["tokens_used"]
-        group["usd"] += row["cost_usd"]
-        trace = cfg.home / "runtime/tasks" / row["pid"] / "trace.jsonl"
-        if trace.resolve() != trace or not trace.is_file() or trace.stat().st_size > 5_000_000:
-            continue
-        with trace.open() as stream:
-            for line in stream:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                usage = event.get("usage") if isinstance(event, dict) else None
-                if isinstance(usage, dict):
-                    value = usage.get("cache_read_input_tokens", usage.get("cached_tokens"))
-                    if type(value) is int and value >= 0:
-                        group["cached"] = (group["cached"] or 0) + value
-    return {"rows": rows, "totals": totals}
+    config = meter.policy(cfg.home)
+    totals = {r[0]: {"tokens": r[1], "usd": r[2] / 1_000_000, "unknown": r[3], "cached": r[4]}
+              for r in db.execute(
+                  "SELECT COALESCE(p.workbench,c.task),COALESCE(SUM(CASE WHEN unit='tokens' THEN units END),0),"
+                  "COALESCE(SUM(actual),0),COUNT(*)-COUNT(actual),SUM(cached) FROM charges c "
+                  "LEFT JOIN proc_table p ON c.task=p.pid WHERE window=? AND c.state!='cancelled' GROUP BY 1",
+                  (meter.day(config),))}
+    return {"rows": rows, "totals": totals, "budget": meter.summary(db, config)}

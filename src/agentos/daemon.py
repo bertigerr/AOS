@@ -8,13 +8,14 @@ import fcntl
 import json
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from agentos import meter
 from agentos.config import KernelConfig, WorkbenchManifest, atomic_write_text, resolve_secret_ref
-from agentos.db import InboxEvent, KernelDB, utc_now_iso
-from agentos.llm import HttpLLMClient, LLMClient, LLMError, ToolCall, ToolResult, ToolSpec
+from agentos.db import InboxEvent, KernelDB, digest, utc_now_iso
+from agentos.llm import HttpLLMClient, LLMClient, LLMError, LLMRequest, LLMResponse, ToolCall, ToolResult, ToolSpec
 from agentos.mmu import EpochMMU, RotationRecord
 from agentos.procmgr import ProcessManager
 from agentos.sandbox import (
@@ -25,6 +26,7 @@ from agentos.sandbox import (
     run_configured_bash,
     safe_list_dir,
     safe_read_file,
+    safe_read_target,
 )
 from agentos.watch import check_watches
 from agentos_adapters import memory
@@ -41,7 +43,8 @@ MEM_TOOL = _spec("mem_search", "Search scoped sources as data. Private recall lo
 FS_LIST_TOOL = _spec("fs_list", "Read-only dir listing inside workbench/scratch (hides .creds/).",
                      {"workbench": "string", "path": "string"})
 FS_READ_TOOL = _spec("fs_read", "Read-only UTF-8 file reader bounded to workbench/scratch (blocks .creds/).",
-                     {"path": "string", "workbench": "string", "start_line": "integer", "max_lines": "integer"},
+                     {"path": "string", "workbench": "string", "start_line": "integer", "max_lines": "integer",
+                      "cursor": "string"},
                      ("path",))
 BWRAP_BASH_TOOL = _spec("bash", "Execute command inside Linux bwrap (filtered read-only copy, offline).",
                         {"cmd": "string", "workbench": "string", "timeout": "integer"}, ("cmd",))
@@ -61,6 +64,9 @@ PROC_CTL_TOOL = _spec("proc_ctl", "Worker status, result, steer, resume (questio
 ESCALATE_TOOL = _spec("escalate", "Request explicit Pilot approval or decision before a sensitive action.",
                       {"kind": "string", "message": "string", "diff_path": "string"}, ("kind", "message"))
 
+class ContextDenied(LLMError):
+    """An operator decision is required, not a retry."""
+
 class RuntimeBusyError(RuntimeError):
     """Raised when another live KernelRuntime already holds the exclusive AGENTOS_HOME lock."""
 
@@ -74,7 +80,9 @@ class HomeRuntimeLock:
     def acquire(cls, home: Path, *, owner: str = "kernel") -> HomeRuntimeLock:
         (home / "runtime").mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_path = home / "runtime" / "kernel.lock"
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        if lock_path.resolve() != lock_path or (lock_path.exists() and lock_path.stat().st_nlink != 1):
+            raise ValueError("Invalid owner lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             os.chmod(lock_path, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -111,6 +119,7 @@ class TurnResult:
     kv_hit_pct: float
     tool_calls_executed: int
     rotated_to_epoch: int | None = None
+    status: str = "completed"
 
 class KernelRuntime:
     """Deterministic single-threaded ROOT supervisor loop (single-owner locked, P0 + P1..P3)."""
@@ -134,10 +143,13 @@ class KernelRuntime:
             private = (config.home / "runtime/continuity.id").exists() or (config.home / "memory").exists()
             if private and (config.security.bash_mode == "host_unsandboxed" or config.security.trusted_local_workers):
                 raise ValueError("Continuity requires isolated workers and no host shell")
+            self.db.repair_mirror()
             self.db.recover()
+            self.run_id = 0
             self.mmu = mmu or EpochMMU(config, db)
+            self.route = config.recipient()
             self.procmgr = ProcessManager(
-                config, self.scrubber, base_secrets=tuple(extra), llm_factory=lambda: self.llm
+                config, self.scrubber, base_secrets=tuple(extra), complete=self.complete
             )
             self.max_tool_steps, self._before_io_hook = max(1, max_tool_steps), before_io_hook
         except Exception:
@@ -176,6 +188,59 @@ class KernelRuntime:
     def _record_model(self) -> None:
         root = self.config.root
         self.db.model = root.provider + "/" + root.model if memory.recovered(self.config.home) else ""
+
+    def check_recipient(self) -> None:
+        if (self.route != self.mmu.recipient or KernelConfig.load(self.config.home).recipient() != self.route
+                or isinstance(self.llm, HttpLLMClient) and self.llm.config != self.config.root):
+            raise ContextDenied("Context held: stop the owner and inspect agentos context")
+        if self.db.get_meta("recipient") != self.route:
+            raise ContextDenied("No local recipient grant. Inspect agentos context")
+        epoch = self.mmu.epoch_id
+        log = memory.seen(self.config.home, epoch)
+        if log.exists() and json.loads(log.read_bytes())["scope"] != self.db.get_meta(f"focus:{epoch}"):
+            raise ContextDenied("Private recall no longer authorized; rotate locally")
+
+    def complete(self, request: LLMRequest, task: str = "root", timeout: float = 120.0,
+                 run: int = 0) -> LLMResponse:
+        client = self.llm
+        if isinstance(client, HttpLLMClient):
+            if client.config != self.config.root:
+                raise ContextDenied("Client does not match configured recipient")
+            client = client.with_timeout(timeout)
+        if task == "root":
+            self.check_recipient()
+            run = self.run_id
+        if task == "probe" and request != meter.PROBE:
+            raise ContextDenied("Only the fixed synthetic probe is allowed")
+        with KernelDB(self.db.db_path, initialize=False) as db:
+            if task == "probe":
+                run = db.start_run("probe")
+            worker = db.conn.execute("SELECT max_cost_usd FROM proc_table WHERE pid=?", (task,)).fetchone()
+            ceiling = meter.micros(worker[0]) if worker else None
+            op = db.intent(run, "model", json.dumps(asdict(request), ensure_ascii=False), self.route, task)
+            meter.reserve(db, op, meter.policy(self.config.home), self.route, task_limit=ceiling)
+            try:
+                if task != "probe" and (db.get_meta("recipient") != self.route or self.mmu.recipient != self.route
+                        or KernelConfig.load(self.config.home).recipient() != self.route):
+                    raise ContextDenied("Recipient changed before dispatch")
+            except Exception:
+                meter.cancel(db, op)
+                raise
+            meter.dispatch(db, op)
+            try:
+                result = client.complete(request)
+            except BaseException:
+                meter.uncertain(db, op)
+                raise
+            usage = result.usage
+            meter.settle(db, op, units=usage.input_tokens + usage.output_tokens if usage.reported else None,
+                         cached=usage.cached_tokens if usage.reported else None)
+            db.outcome(op, "responded", self.scrubber.scrub(result.text))
+            if task == "probe":
+                db.finish_run(run, "completed", result.text)
+            if worker:
+                meter.sync_worker(db, task)
+            return result
 
     def active_tools(self) -> tuple[ToolSpec, ...]:
         tools: list[ToolSpec] = [FS_LIST_TOOL, FS_READ_TOOL]
@@ -289,14 +354,22 @@ class KernelRuntime:
             if publish and ev.event_type in {"task_done", "task_blocked"}:
                 self.db.queue_delivery(ev.id, str(data.get("target", "cli")), self._task_notice(ev, data))
                 return None
+            self.run_id = self.db.start_run(f"input-{ev.id}", ev.id)
             if ev.event_type == "spawn":
                 self._mark_dispatch(ev.id)
                 dispatched = True
                 reply = self._syscall_proc_spawn(data, channel)
+                self.db.finish_run(self.run_id, "spawned", reply)
                 self.db.queue_delivery(ev.id, channel, reply)
                 return None
             turn = self._model_turn(ev, channel, data)
+            with self.db.conn:
+                self.db.conn.execute("UPDATE runs SET status=?,result_hash=? WHERE id=?",
+                                     (turn.status, digest(turn.reply_text), self.run_id))
         except Exception as exc:
+            with self.db.conn:
+                self.db.conn.execute("UPDATE runs SET status='interrupted' WHERE id=? AND event_id=?",
+                                     (self.run_id, ev.id))
             status = self.db.conn.execute("SELECT status FROM inbox_queue WHERE id=?", (ev.id,)).fetchone()[0]
             if dispatched or status == "DISPATCHING":
                 message = "Turn interrupted after tool dispatch. Check task status before retrying. No replay."
@@ -307,7 +380,8 @@ class KernelRuntime:
                     self.db.conn.execute("UPDATE inbox_queue SET status='PENDING' WHERE id=?", (ev.id,))
                 raise
             else:
-                message = "[kernel: temporary LLM error, no action taken. Please retry.]"
+                message = (f"Error: {exc}" if isinstance(exc, ContextDenied)
+                           else "[kernel: temporary LLM error, no action taken. Please retry.]")
                 if ev.priority > 1:
                     message += f" Event {ev.id} ({ev.source}) could not be processed: {ev.payload[:1200]}"
             self.db.queue_delivery(ev.id, channel, message)
@@ -324,27 +398,78 @@ class KernelRuntime:
         with self.db.conn:
             self.db.conn.execute("UPDATE inbox_queue SET status='DISPATCHING' WHERE id=?", (eid,))
 
+    def _answer(self) -> LLMResponse | None:
+        root = self.config.root
+        for attempt in range(2):
+            request = self.mmu.build_request(self.active_tools(), session_rotate_tool=SESSION_ROTATE_TOOL)
+            # Estimate the entire envelope, including schemas. Not an invoice or a hard token cap.
+            size = len(json.dumps(asdict(request), ensure_ascii=False).encode())
+            if (size + 2) // 3 + root.max_output_tokens <= root.context_window_tokens:
+                try:
+                    return self.complete(request)
+                except LLMError as error:
+                    if str(error).split()[-1:] != ["context_length_exceeded"]:
+                        raise
+            if attempt or not self.mmu.compact():
+                return None
+        return None
+
+    def _attempt_key(self, call: ToolCall) -> tuple[str, str, object]:
+        """Do not count call IDs, argument order or implicit read defaults as progress."""
+        args = call.arguments
+        version: object = None
+        if memory.seen(self.config.home, self.mmu.epoch_id).exists():
+            version = "private"
+        elif call.name in {"fs_read", "fs_list"}:
+            path = str(args.get("path", "." if call.name == "fs_list" else "")).strip()
+            wb = args.get("workbench")
+            args = {"path": path, "workbench": wb}
+            if call.name == "fs_read":
+                args.update(start_line=call.arguments.get("start_line", 1), cursor=call.arguments.get("cursor", ""),
+                            max_lines=call.arguments.get("max_lines", 200))
+            try:
+                base, hidden = self._resolve_fs_scope(wb)
+                target = safe_read_target(base, path, hidden)
+                info = target.stat()
+                version = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+                args["path"] = str(target)
+            except (OSError, ValueError) as error:
+                version = type(error).__name__
+        elif call.name == "proc_ctl":
+            row = self.db.conn.execute("SELECT state,heartbeat_at FROM proc_table WHERE pid=?",
+                                       (str(args.get("pid", "")),)).fetchone()
+            version = tuple(row) if row else None
+        return call.name, json.dumps(args, sort_keys=True), version
+
     def _model_turn(self, ev: InboxEvent, reply_channel: str, data: dict[str, Any]) -> TurnResult:
         zone_c_checkpoint = len(self.mmu.zone_c)
         try:
+            self.check_recipient()
             self._record_model()
-            self.mmu.check_idle_ttl_rollover()
+            prior = self.db.event_entry(ev.id, "user")
+            if not prior and self.mmu.input_event != ev.id:
+                self.mmu.check_idle_ttl_rollover()
             zone_c_checkpoint = len(self.mmu.zone_c)
             if ev.priority == 1:
                 combined_prompt = self.scrubber.scrub(str(data.get("text", ev.payload)))
                 self.db.append_ui_log(
-                    sender="user", channel=reply_channel, epoch_id=self.mmu.epoch_id, content=combined_prompt
+                    sender="user", channel=reply_channel, epoch_id=self.mmu.epoch_id,
+                    content=combined_prompt, event_id=ev.id,
                 )
             else:
                 combined_prompt = f"<inbox_events>\n{self.scrubber.scrub(ev.payload)}\n</inbox_events>"
-            self.mmu.append_user_turn(combined_prompt)
+            self.mmu.append_user_turn(combined_prompt, event_id=ev.id)
             oom_triggered = self.mmu.hard_oom_active
             total_tools, rotated_to, final_reply, last_clean, reply_logged = 0, None, "", "", False
+            failures: dict[tuple[str, str, object], tuple[str, int]] = {}
+            confirmed, stopped, status = "none", "", "completed"
             for _step in range(self.max_tool_steps):
                 self.process_p0_interrupts()
                 self._release_wal_before_io()
-                resp = self.llm.complete(self.mmu.build_request(
-                    self.active_tools(), session_rotate_tool=SESSION_ROTATE_TOOL))
+                resp = self._answer()
+                if resp is None:
+                    stopped = "context window exceeded; shorten the input or rotate locally"
+                    break
                 last_clean = self.scrubber.scrub(resp.text).strip()
                 calls = tuple(ToolCall(
                     tc.call_id, tc.name, json.loads(self.scrubber.scrub(json.dumps(tc.arguments, ensure_ascii=False))),
@@ -362,18 +487,49 @@ class KernelRuntime:
                 step_results: list[ToolResult] = []
                 self._mark_dispatch(ev.id)
                 if escalation := next((c for c in calls if c.name == "escalate"), None):
+                    op = self.db.intent(self.run_id, "escalate", json.dumps(escalation.arguments), "pilot", "ask")
                     tr, _ = self._execute_syscall(escalation, reply_channel=reply_channel, closing_text="")
+                    self.db.outcome(op, "failed" if tr.is_error else "paused", tr.output)
                     self.mmu.append_tool_results([
                         tr if c is escalation else ToolResult(c.call_id, c.name, "Paused for review", True)
                         for c in calls
                     ])
                     total_tools += 1
-                    final_reply = tr.output
+                    status, final_reply = "paused", tr.output
                     break
                 for tc in calls:
+                    key = self._attempt_key(tc)
+                    reason, count = failures.get(key, ("", 0))
+                    if count >= 2:
+                        stopped = f"repeated {self.scrubber.scrub(tc.name)[:80]} failure ({reason})"
+                    if stopped:
+                        step_results.append(ToolResult(tc.call_id, tc.name, "Paused: not run", True))
+                        continue
                     self._release_wal_before_io()
-                    tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=last_clean)
-                    total_tools += 1
+                    if tc.name == "session_rotate" and len(calls) != 1:
+                        tr, rot = ToolResult(tc.call_id, tc.name, "Rotate in a separate round", True), None
+                    else:
+                        args = json.dumps(tc.arguments, sort_keys=True, ensure_ascii=False)
+                        name = tc.name if tc.name in {t.name for t in self.active_tools()} else "unauthorized"
+                        op = self.db.intent(self.run_id, name, args, "local", "syscall")
+                        if name == "bash":
+                            meter.reserve(self.db, op, meter.policy(self.config.home), "bash",
+                                          local=self.config.security.bash_mode == "bwrap", bounded=False)
+                            meter.dispatch(self.db, op)
+                        tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=last_clean)
+                        if name == "bash" and tr.is_error:
+                            meter.uncertain(self.db, op)
+                        else:
+                            if name == "bash":
+                                meter.settle(self.db, op, units=1, unit="commands")
+                            self.db.outcome(op, "failed" if tr.is_error else "confirmed", tr.output)
+                        total_tools += 1
+                    if tr.is_error:
+                        kind = tr.error_kind or "tool error"
+                        failures[key] = kind, count + 1 if reason == kind else 1
+                    else:
+                        confirmed = self.scrubber.scrub(f"{tc.name} ({tc.call_id})")[:120]
+                        failures.pop(key, None)
                     if rot is not None:
                         rotated_to, reply_logged = rot.new_epoch_id, True
                         final_reply = last_clean or f"[Session rotated: epoch {rot.closed_epoch_id}->{rotated_to}]"
@@ -382,12 +538,20 @@ class KernelRuntime:
                 if rotated_to is not None:
                     break
                 self.mmu.append_tool_results(step_results)
+                if stopped:
+                    break
             else:
-                final_reply = last_clean or "[kernel: max syscall steps reached for this turn]"
+                stopped = "tool round limit reached"
+            if stopped:
+                status = "stopped"
+                final_reply = (f"Turn interrupted: {stopped}. Last confirmed: {confirmed}. "
+                               "Next: check the input or choose another approach before retrying.")
+                self.mmu.append_stop(final_reply)
             if (oom_triggered or self.mmu.hard_oom_active) and rotated_to is None:
                 ce = self.mmu.epoch_id
                 final_reply = f"{final_reply}\n[Kernel OOM guard rotated epoch {ce} -> {ce + 1}]".strip()
-                self.db.append_ui_log(sender="assistant", channel=reply_channel, epoch_id=ce, content=final_reply)
+                self.db.append_ui_log(sender="assistant", channel=reply_channel, epoch_id=ce, content=final_reply,
+                                      event_id=ev.id)
                 sp = self.config.home / "global" / "state.md"
                 cur = sp.read_text(encoding="utf-8") if sp.is_file() else ""
                 rotated_to = self.mmu.rotate_epoch(
@@ -396,10 +560,12 @@ class KernelRuntime:
                 reply_logged = True
             if not reply_logged:
                 self.db.append_ui_log(
-                    sender="assistant", channel=reply_channel, epoch_id=self.mmu.epoch_id, content=final_reply
+                    sender="assistant", channel=reply_channel, epoch_id=self.mmu.epoch_id,
+                    content=final_reply, event_id=ev.id,
                 )
             return TurnResult(
-                final_reply, self.mmu.epoch_id, self.mmu.last_ctx_pct, self.mmu.last_kv_hit_pct, total_tools, rotated_to
+                final_reply, self.mmu.epoch_id, self.mmu.last_ctx_pct, self.mmu.last_kv_hit_pct, total_tools,
+                rotated_to, status,
             )
         except Exception:
             self.mmu.rollback_unanswered_user_turn(zone_c_checkpoint)
@@ -455,6 +621,7 @@ class KernelRuntime:
                 b, ex = self._resolve_fs_scope(a.get("workbench"))
                 out = safe_read_file(
                     b, str(a.get("path", "")), excluded_dirs=ex, scrubber=self.scrubber,
+                    cursor=str(a.get("cursor", "")),
                     start_line=int(a.get("start_line", 1) or 1), max_lines=int(a.get("max_lines", 200) or 200),
                 )
                 return ToolResult(tc.call_id, tc.name, out, False), None
@@ -496,7 +663,8 @@ class KernelRuntime:
                 return ToolResult(tc.call_id, tc.name, msg, False), rec
             return ToolResult(tc.call_id, tc.name, f"Unknown syscall: {tc.name!r}", True), None
         except (ValueError, TypeError, KeyError, OSError) as exc:
-            return ToolResult(tc.call_id, tc.name, f"Error: {self.scrubber.scrub(str(exc))}", True), None
+            error = f"Error: {self.scrubber.scrub(str(exc))}"
+            return ToolResult(tc.call_id, tc.name, error, True, type(exc).__name__), None
 
     def _syscall_bash(self, args: dict[str, Any]) -> tuple[str, bool]:
         scratch = self.config.home / "runtime" / "scratch"
@@ -522,9 +690,10 @@ class KernelRuntime:
         brief = str(args.get("brief") or "").strip()
         if not brief and (path := args.get("brief_path")):
             base, excluded = self._resolve_fs_scope(wb_id)
-            brief = safe_read_file(base, str(path), excluded_dirs=excluded, scrubber=self.scrubber, max_lines=400)
+            brief = safe_read_file(base, str(path), excluded_dirs=excluded, scrubber=self.scrubber, whole=True)
         pid = self.procmgr.spawn(
             workbench_id=wb_id, brief_text=brief, parent_epoch=self.mmu.epoch_id, target=channel,
+            parent_run=self.run_id,
             profile_name=str(args["profile"]) if args.get("profile") else None,
         )
         return json.dumps({"pid": pid, "state": "RUNNING"}, ensure_ascii=False)
@@ -553,6 +722,7 @@ class KernelRuntime:
         self.db.append_ui_log(
             sender="assistant", channel=reply_channel, epoch_id=ce,
             content=closing_text or f"[Session rotated: epoch {ce} -> {ce + 1}]",
+            event_id=self.mmu.input_event,
         )
         reason = "hard_oom_rotate" if self.mmu.hard_oom_active else "session_rotate"
         return self.mmu.rotate_epoch(raw_global, note=self.scrubber.scrub(str(args.get("note", ""))), reason=reason)

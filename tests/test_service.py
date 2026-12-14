@@ -141,6 +141,12 @@ def test_telegram_idle_delivery_no_repeated_spawn_or_recipient_change(tmp_path: 
     with KernelRuntime.open(home, llm=Offline()) as rt:
         with pytest.raises(TelegramError, match="owner"):
             poller(43).poll_once(rt)
+        from agentos_adapters.telegram import decide, held
+
+        with pytest.raises(TelegramError, match="held"):
+            poller(42).poll_once(rt)
+        pending = held(rt.db)[0]
+        decide(rt.db, 42, pending["event"], pending["proof"], "retry", risk=True)
         assert poller(42).poll_once(rt) == 1
         assert poller(42).poll_once(rt) == 0
         assert rt.db.conn.execute("SELECT count(*) FROM proc_table").fetchone()[0] == 1

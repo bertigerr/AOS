@@ -1,4 +1,4 @@
-"""L0 Structural & Clean-Room Guardrails: Zero Runtime Deps, < 3 000 LoC cap, and zero NDA/secret leaks."""
+"""L0 Structural & Clean-Room Guardrails: Zero Runtime Deps, measured growth, and zero NDA/secret leaks."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-MAX_KERNEL_LOC = 3000
+KERNEL_REFERENCE = 3000
 
 FORBIDDEN_TOKEN_SHA256 = frozenset(
     {
@@ -82,16 +82,20 @@ def test_zero_runtime_dependencies() -> None:
     assert deps == [], f"Invariant #1 violated: runtime dependencies must be empty, got {deps!r}"
 
 
-def test_kernel_loc_ceiling() -> None:
+def test_source_size() -> None:
     src_dir = _repo_root() / "src" / "agentos"
     py_files = sorted(src_dir.rglob("*.py"))
     assert py_files, "Expected at least __init__.py inside src/agentos/"
     total_lines = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in py_files)
     all_lines = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in src_dir.parent.rglob("*.py"))
+    print(f"kernel={total_lines} ({total_lines - KERNEL_REFERENCE:+d} vs {KERNEL_REFERENCE}); src={all_lines}")
     assert all_lines < 4500, f"Kernel and adapters size: {all_lines}"
-    assert total_lines < MAX_KERNEL_LOC, (
-        f"Invariant #1 violated: kernel size is {total_lines} lines (hard ceiling: < {MAX_KERNEL_LOC} LoC)"
-    )
+    if total_lines > KERNEL_REFERENCE:
+        adr = (_repo_root() / "ARCHITECTURE.md").read_text(encoding="utf-8").split("### ADR-10.")[1].split("## 0.")[0]
+        rows = re.findall(r"^\| (\d+) \| (\d+) \| \S.+ \|$", adr, re.MULTILINE)
+        assert rows, "Document the privileged boundary, simpler alternative and regression in ADR-10"
+        kernel, delivery = map(int, rows[-1])
+        assert total_lines <= kernel and all_lines <= delivery, "Account for measured growth in ADR-10"
 
 
 def test_clean_room_repository_integrity() -> None:

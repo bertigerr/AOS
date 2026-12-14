@@ -7,8 +7,9 @@ All design decisions, database tables, epoch KV-cache zones, worker harness cont
 1. **Zero Runtime Dependencies (`dependencies = []`):**
    - `src/agentos/` MUST use **Python 3.12+ standard library only** (`asyncio`, `sqlite3`, `tomllib`, `urllib`, `http.client`, `http.server`, `subprocess`, `socket`, `array`, `dataclasses`, `pathlib`).
    - Third-party packages (`ruff`, `mypy`, `pytest`) are permitted strictly inside `[dependency-groups] dev`.
-2. **Hard Kernel Size Ceiling (`< 3 000 LoC`):**
-   - Total lines across `src/agentos/**/*.py` MUST stay strictly below `3 000` lines. Keep the kernel dumb, deterministic, and small; domain logic belongs in Userland (`toolbox/` or external `Workbenches`).
+2. **Account for privileged code (ADR-10):**
+   - Keep the deterministic kernel small; 3,000 physical Python lines is a review reference, not a hard cap. Before growth beyond it, record the failure, enforcement point, simpler alternative ruled out, measured sizes and regression in ARCHITECTURE.md. No minification, privilege laundering or prompt-only guards.
+   - Keep domain logic in Userland. Independently, all Python under `src/` must stay below 4,500 lines. CI prints both counts.
 3. **Clean-Room Vendor Neutrality & Three-Contour Separation:**
    - Never commit employer/client names, internal corporate domains, secrets/tokens, hardcoded OS user home paths (`/home/<user>`, `/Users/<user>`), `WORKLOG.md`, `raw-docs/`, or `.creds/` into this repository.
    - `toolbox/` skills may only rely on permissive licenses (`Apache-2.0`, `MIT`, `BSD`); `GPL`/`AGPL` dependencies are prohibited.
@@ -29,6 +30,6 @@ This repository uses **bd (`beads` v1.4+)** for dependency-aware issue tracking 
 Every commit MUST pass all three checks with zero errors or warnings:
 ```bash
 .venv/bin/ruff check .
-.venv/bin/mypy --strict src tests
+.venv/bin/mypy --strict src tests scripts toolbox
 .venv/bin/pytest -v
 ```

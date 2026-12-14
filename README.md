@@ -178,6 +178,11 @@ Inside are `RECOVERY.md`, `manifest.json`, `checksums.sha256`, the detached `sna
 
 ## Development and release verification
 
+A small trusted core is a design constraint, not a reason to compress Python.
+3,000 kernel lines is a review reference. CI reports physical lines and checks
+any growth against the documented decisions in [ADR-10](ARCHITECTURE.md#adr-10-проверяемый-размер-доверенного-кода).
+The separate limit on the whole `src/` tree is strictly below 4,500 Python lines.
+
 ```bash
 uv sync --frozen --python 3.12
 .venv/bin/ruff check .

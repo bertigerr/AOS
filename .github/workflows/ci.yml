@@ -15,6 +15,7 @@ jobs:
         with:
           version: "0.11.18"
       - run: uv sync --frozen --python ${{ matrix.python }}
+      - run: .venv/bin/pytest -q -s tests/test_clean_room.py::test_source_size
       - run: .venv/bin/ruff check .
       - run: .venv/bin/mypy --strict src tests scripts toolbox
       - run: .venv/bin/pytest -v -rs

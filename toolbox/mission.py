@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from agentos import __version__
 from agentos.config import KernelConfig, atomic_write_text, resolve_agentos_home
 from agentos.ctl import BrokerError, _open_unix_addr, rpc_call
 from agentos.daemon import KernelRuntime
@@ -99,7 +100,7 @@ def observe(cfg: KernelConfig, db: sqlite3.Connection) -> Row:
     hold = db.execute("SELECT value FROM kernel_meta WHERE key='approval_hold'").fetchone()
     grant = db.execute("SELECT value FROM kernel_meta WHERE key=?", (f"focus:{epoch}",)).fetchone()
     pending = db.execute("SELECT COUNT(*) FROM inbox_queue WHERE status IN ('PENDING','PROCESSING','DISPATCHING')")
-    return dict(node=cfg.node.name, model=cfg.root.model, epoch=epoch, ctx=active["last_ctx_pct"],
+    return dict(version=__version__, node=cfg.node.name, model=cfg.root.model, epoch=epoch, ctx=active["last_ctx_pct"],
                 hit=active["last_kv_hit_pct"], messages=messages[::-1], inbox=inbox, hold=hold[0] if hold else "",
                 pending=pending.fetchone()[0], private=memory.seen(cfg.home, epoch).exists(),
                 focus=grant[0].partition(":")[0] if grant else "")

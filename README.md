@@ -1,4 +1,4 @@
-# AgentOS 0.1.0
+# AgentOS 0.2.0rc1
 
 AgentOS runs one assistant for one operator on a Linux or WSL2 node. A foreground service owns the model session, delegates work to background processes, records their results and delivers updates even after the client disconnects. It also watches small local text files for a change that unblocks a decision.
 
@@ -27,7 +27,7 @@ From the directory containing the release files, verify the checksums, then inst
 sha256sum -c SHA256SUMS
 python3.12 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index --no-deps ./agentos-0.1.0-py3-none-any.whl
+python -m pip install --no-index --no-deps ./agentos-0.2.0rc1-py3-none-any.whl
 agentos --version
 agentos init
 ```

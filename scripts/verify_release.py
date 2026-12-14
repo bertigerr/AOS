@@ -47,7 +47,9 @@ def verify_source(source: tarfile.TarFile, version: str) -> None:
                     client.request("POST", "/api", json.dumps({"action": "state"}),
                                    {"Content-Type": "application/json", "Authorization": "Bearer " + token})
                     with client.getresponse() as response:
-                        require(response.status == 200 and json.load(response)["epoch"] == 1, "Console state")
+                        state = json.load(response)
+                        require(response.status == 200 and state["epoch"] == 1, "Console state")
+                        require(state["version"] == version, "Source console version mismatch")
                 finally:
                     client.close()
             finally:
@@ -74,6 +76,7 @@ def verify(directory: Path) -> None:
         verify_source(source, version)
         metadata = binary.read(f"agentos-{version}.dist-info/METADATA")
         require(b"Requires-Dist:" not in metadata, "Unexpected runtime dependency")
+        require(f"Version: {version}".encode() in metadata.splitlines(), "Wheel metadata version mismatch")
 
     uv = shutil.which("uv")
     if not uv:
@@ -111,7 +114,8 @@ def verify(directory: Path) -> None:
         cli("workbench", "mount", str(wb))
         with subprocess.Popen([exe, "up"], cwd=base, env=env, stdout=subprocess.PIPE, text=True) as service:
             try:
-                require(bool(service.stdout and "AgentOS up" in service.stdout.readline()), "Service startup failed")
+                banner = service.stdout.readline() if service.stdout else ""
+                require(f"AgentOS up (version={version}," in banner, "Wrong service build or startup failed")
                 pid = json.loads(cli("submit", "sample", "check"))["pid"]
                 for _ in range(25):
                     if "verifier passed" in cli("inbox"):

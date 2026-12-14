@@ -237,3 +237,16 @@ def test_starter_text_worker_uses_only_brief_and_injected_transport(tmp_path: Pa
         assert len(requests) == 1
         assert json.loads(requests[0])["messages"][0]["content"][0]["text"] == "standalone brief"
         assert b"private workbench notes" not in requests[0]
+
+
+def test_release_candidate_agrees_with_lock_metadata_and_console() -> None:
+    import tomllib
+
+    from agentos import __version__
+
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    packages = tomllib.loads((root / "uv.lock").read_text())["package"]
+    assert __version__ == project["version"]
+    assert [p["version"] for p in packages if p["name"] == "agentos"] == [__version__]
+    assert (root / "README.md").read_text().splitlines()[0] == f"# AgentOS {__version__}"

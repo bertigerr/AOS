@@ -14,6 +14,7 @@ from contextlib import AbstractContextManager, ExitStack, closing
 from pathlib import Path
 from typing import TextIO
 
+from agentos import __version__
 from agentos.config import KernelConfig, resolve_secret_ref
 from agentos.ctl import rpc_call
 from agentos.daemon import KernelRuntime, RuntimeBusyError
@@ -93,7 +94,7 @@ def run_service(home: str | None, *, require_telegram: bool = False, console: Co
             resolve_secret_ref(telegram.bot_token_ref)
         tick = stack.enter_context(console(rt)) if console else None
         previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
-        print(f"AgentOS up (epoch={rt.mmu.epoch_id}, telegram={telegram.enabled})", flush=True)
+        print(f"AgentOS up (version={__version__}, epoch={rt.mmu.epoch_id}, telegram={telegram.enabled})", flush=True)
         try:
             retry_after = 0.0
             while not stop.is_set():

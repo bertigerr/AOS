@@ -12,5 +12,5 @@ verifier_cmd = "./verifiers/run_checks.sh"
 [security]
 sandbox = "bwrap"
 secrets_dir = ".creds"
-# Offline in 0.1.0. Non-empty allowlists require a future network policy driver.
+# Offline in 0.2.0rc1. Non-empty allowlists require a future network policy driver.
 egress_allowlist = []

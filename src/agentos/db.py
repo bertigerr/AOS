@@ -92,6 +92,7 @@ class KernelDB:
     ) -> None:
         self.db_path, self.ui_log_jsonl_path = db_path, ui_log_jsonl_path
         self.scrub_fn = scrub_fn
+        self.model = ""
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         self.conn.row_factory = sqlite3.Row
@@ -200,6 +201,8 @@ class KernelDB:
         cur = self.conn.execute(
             "INSERT INTO ui_log(ts, sender, channel, epoch_id, content) VALUES (?, ?, ?, ?, ?)",
             (stamp, sender, channel, epoch_id, clean_content))
+        if self.model and sender == "assistant":
+            self.set_meta(f"model:{cur.lastrowid}", self.model)
         self.conn.commit()
         entry = UILogEntry(int(cur.lastrowid or 0), stamp, sender, channel, epoch_id, clean_content)
         if self.ui_log_jsonl_path is not None:

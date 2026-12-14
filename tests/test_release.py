@@ -167,9 +167,7 @@ def test_migration_preserves_pre_release_history_and_is_idempotent(tmp_path: Pat
 
 
 def test_refuse_implicit_verifier_replay_and_enforce_budgets(tmp_path: Path) -> None:
-    home, wb, harness = _setup_worker_node(tmp_path)
-    cfg = home / "kernel.toml"
-    cfg.write_text("\n".join(line for line in cfg.read_text().splitlines() if not line.startswith("resume_cmd")))
+    home, wb, harness = _setup_worker_node(tmp_path, allow_resume=False)
     harness.write_text(
         "from pathlib import Path\n"
         "with Path('count').open('a') as f: f.write('x')\n"

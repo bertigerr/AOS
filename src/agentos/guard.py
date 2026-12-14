@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 
@@ -26,6 +27,57 @@ def stop_group(proc: subprocess.Popen[str] | None) -> None:
     proc.wait()
 
 
+def _pidfd(number: int, sig: int = 0) -> int:
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        if not sig:
+            return os.pidfd_open(number)
+        signal.pidfd_send_signal(number, sig)
+        return 0
+    # Some portable Python builds omit both wrappers. Never downgrade to signalling an unpinned PID.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        result = int(libc.pidfd_send_signal(number, sig, None, 0) if sig else libc.pidfd_open(number, 0))
+    except AttributeError as exc:
+        raise ValueError("Pause requires Linux pidfds") from exc
+    if result < 0:
+        raise OSError(ctypes.get_errno(), "Worker pidfd operation failed")
+    return result
+
+
+def suspend(proc: subprocess.Popen[str], pause: bool) -> None:
+    """bwrap --new-session moves the CLI out of the monitor's process group."""
+    pending = [(proc.pid, os.getpid())]
+    deadline = time.monotonic() + 1
+    with contextlib.ExitStack() as stack:
+        stopped: list[int] = []
+        try:
+            while pending:
+                pid, parent = pending.pop()
+                path = Path("/proc") / str(pid)
+                fd = _pidfd(pid)
+                stack.callback(os.close, fd)
+                stat = (path / "stat").read_text().rsplit(")", 1)[1].split()
+                if int(stat[1]) != parent or proc.poll() is not None:
+                    raise ValueError("Worker tree changed")
+                if pause:
+                    _pidfd(fd, signal.SIGSTOP)
+                    stopped.append(fd)
+                    while (path / "stat").read_text().rsplit(")", 1)[1].split()[0] != "T":
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("Cannot pause worker")
+                        time.sleep(0.005)
+                for task in (path / "task").iterdir():
+                    pending.extend((int(n), pid) for n in (task / "children").read_text().split())
+                if not pause:
+                    _pidfd(fd, signal.SIGCONT)
+        except (OSError, ValueError):
+            for fd in reversed(stopped):
+                with contextlib.suppress(ProcessLookupError):
+                    _pidfd(fd, signal.SIGCONT)
+            raise
+
+
 def capture(
     argv: list[str], cwd: Path, env: dict[str, str], timeout: float, *, cancelled: threading.Event | None = None,
 ) -> tuple[int, str]:
@@ -37,7 +89,6 @@ def capture(
         done, expired = threading.Event(), threading.Event()
 
         def watch() -> None:
-            import time
             deadline = time.monotonic() + timeout
             while not done.wait(0.05):
                 if time.monotonic() >= deadline or (cancelled and cancelled.is_set()):

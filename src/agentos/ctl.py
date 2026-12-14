@@ -62,7 +62,7 @@ class WorkerSocketBroker:
     def __init__(
         self, *, pid: str, sock_path: Path, auth_token: str, workbench: WorkbenchManifest, work_dir: Path,
         scratch_home: Path, base_secrets: Sequence[str] = (), toolbox_root: Path | None = None,
-        allowed_skills: tuple[str, ...] = (),
+        allowed_skills: tuple[str, ...] = (), recall: Callable[[dict[str, Any]], str] | None = None,
         on_escalate: EscalateCallback | None = None, skill_timeout_sec: int = 60,
     ) -> None:
         if not auth_token:
@@ -71,7 +71,7 @@ class WorkerSocketBroker:
         self.workbench, self.work_dir, self.scratch_home = workbench, work_dir, scratch_home
         self._base_secrets = tuple(base_secrets)
         self.toolbox_root = toolbox_root or (Path(__file__).resolve().parents[2] / "toolbox")
-        self.allowed_skills = allowed_skills
+        self.allowed_skills, self.recall = allowed_skills, recall
         self._on_escalate = on_escalate
         self.skill_timeout_sec = max(1, min(skill_timeout_sec, 120))
         self._server_sock: socket.socket | None = None
@@ -148,6 +148,8 @@ class WorkerSocketBroker:
         op = str(req.get("op", ""))
         if self._stop.is_set():
             return {"ok": False, "error": "broker closed"}
+        if op == "mem_search" and self.recall:
+            return {"ok": True, "output": self.recall(req)}
         if op == "run_skill":
             return self._op_run_skill(req)
         if op == "escalate":
@@ -232,6 +234,10 @@ def build_ctl_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentos-ctl", description="AgentOS worker sandbox RPC client")
     parser.add_argument("--socket", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
+    search = sub.add_parser("mem-search", help="Search this workbench’s shared documents only")
+    search.add_argument("query")
+    search.add_argument("--from", dest="since", metavar="DATE")
+    search.add_argument("--to", metavar="DATE")
     p_run = sub.add_parser("run-skill", help="Execute a credentialed skill out-of-process")
     p_run.add_argument("skill")
     p_run.add_argument("skill_args", nargs=argparse.REMAINDER)
@@ -252,14 +258,28 @@ def run_ctl(
     if not sock_raw or not auth_val:
         stderr.write("Error: AGENTOS_SOCKET and AGENTOS_AUTH_TOKEN must be set.\n")
         return 2
-    sock_path = Path(sock_raw)
+    req: dict[str, Any] = {"auth_token": auth_val}
+    if args.command == "mem-search":
+        req.update({"op": "mem_search", "query": args.query, "from": args.since, "to": args.to})
+    elif args.command == "run-skill":
+        fwd = args.skill_args[1:] if args.skill_args[:1] == ["--"] else args.skill_args
+        req.update(op="run_skill", skill=args.skill, args=fwd)
+    else:
+        kind = "question" if args.question else "approval" if args.approval else args.kind or "question"
+        msg = args.question or args.approval or args.message or ""
+        if not msg.strip():
+            stderr.write("Error: escalate requires --question, --approval, or --message.\n")
+            return 2
+        req.update(op="escalate", kind=kind, message=msg, diff_path=args.diff)
+    try:
+        resp = rpc_call(Path(sock_raw), req)
+    except BrokerError as exc:
+        stderr.write(f"Error: {exc}\n")
+        return 1
+    if args.command == "mem-search":
+        (stdout if resp.get("ok") else stderr).write(str(resp.get("output") or resp.get("error")) + "\n")
+        return int(not resp.get("ok"))
     if args.command == "run-skill":
-        fwd = list(args.skill_args[1:] if args.skill_args[:1] == ["--"] else args.skill_args)
-        try:
-            resp = rpc_call(sock_path, {"auth_token": auth_val, "op": "run_skill", "skill": args.skill, "args": fwd})
-        except BrokerError as exc:
-            stderr.write(f"Error: {exc}\n")
-            return 1
         out_text = str(resp.get("output", ""))
         if not resp.get("ok"):
             stderr.write(f"Broker rejected skill {args.skill!r}: {out_text or resp.get('error', 'error')}\n")
@@ -267,21 +287,6 @@ def run_ctl(
         if out_text:
             stdout.write(f"{out_text}\n")
         return int(resp.get("exit_code", 0) or 0)
-    kind, msg = (
-        ("question", str(args.question)) if args.question
-        else ("approval", str(args.approval)) if args.approval
-        else (str(args.kind or "question"), str(args.message or ""))
-    )
-    if not msg.strip():
-        stderr.write("Error: escalate requires --question, --approval, or --message.\n")
-        return 2
-    try:
-        resp = rpc_call(
-            sock_path, {"auth_token": auth_val, "op": "escalate", "kind": kind, "message": msg, "diff_path": args.diff}
-        )
-    except BrokerError as exc:
-        stderr.write(f"Error: {exc}\n")
-        return 1
     if not resp.get("ok"):
         stderr.write(f"Escalation failed: {resp.get('error', 'unknown')}\n")
         return 1

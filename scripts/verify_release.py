@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import shutil
 import subprocess
@@ -19,6 +20,42 @@ def require(condition: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
+def verify_source(source: tarfile.TarFile, version: str) -> None:
+    """Boot the extracted console without site packages, credentials or provider calls."""
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        source.extractall(base, filter="data")
+        tree, home = base / f"agentos-{version}", base / "node"
+        for name in ("uv.lock", "AGENTS.md", "scripts/forge/__main__.py", "scripts/capsule.py",
+                     "toolbox/web/index.html", "toolbox/web/console.js", "toolbox/web/console.css"):
+            require((tree / name).is_file(), f"Missing operator source {name}")
+        env = {"HOME": str(base), "AGENTOS_HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
+               "PYTHONPATH": str(tree / "src")}
+        cli = [sys.executable, "-S", "-P", "-m", "agentos"]
+        subprocess.run([*cli, "init"], cwd=base, env=env, check=True, timeout=10, stdout=subprocess.DEVNULL)
+        config = home / "kernel.toml"
+        config.write_text(config.read_text().replace("127.0.0.1:7700", "127.0.0.1:0"))
+        with subprocess.Popen([*cli, "up", "--mission"], cwd=base, env=env, stdout=subprocess.PIPE,
+                              text=True) as owner:
+            try:
+                line = owner.stdout.readline() if owner.stdout else ""
+                require(line.startswith("Mission Control http://127.0.0.1:"), "Console did not start")
+                token = (home / "runtime/mission.token").read_text()
+                port = int(line.split()[2].rsplit(":", 1)[1])
+                client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    client.request("POST", "/api", json.dumps({"action": "state"}),
+                                   {"Content-Type": "application/json", "Authorization": "Bearer " + token})
+                    with client.getresponse() as response:
+                        require(response.status == 200 and json.load(response)["epoch"] == 1, "Console state")
+                finally:
+                    client.close()
+            finally:
+                owner.terminate()
+                require(owner.wait(timeout=10) == 0, "Console shutdown")
+        require(not (home / "runtime/mission.token").exists(), "Console token left behind")
+
+
 def verify(directory: Path) -> None:
     root = Path(__file__).resolve().parents[1]
     version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
@@ -32,6 +69,9 @@ def verify(directory: Path) -> None:
             require(not name.endswith((".sqlite", ".pyc", "gemini-api-curl-example.txt")), f"Private file {name}")
         for template in (root / "templates").glob("*.example.*"):
             require(binary.read(f"agentos/templates/{template.name}") == template.read_bytes(), template.name)
+        require(not any(p.startswith(("scripts/", "toolbox/")) for p in binary.namelist()),
+                "Operator-only code in runtime wheel")
+        verify_source(source, version)
         metadata = binary.read(f"agentos-{version}.dist-info/METADATA")
         require(b"Requires-Dist:" not in metadata, "Unexpected runtime dependency")
 

@@ -200,6 +200,20 @@ class KernelConfig:
                 raise ValueError(f"Invalid mount {key!r} or overlap with AGENTOS_HOME")
             if any(path.is_relative_to(other) for name, other in mounts.items() if name != key):
                 raise ValueError("Overlapping workbenches")
+        # Enrollment checks existing mounts. Check the reverse order too, even without the dashboard.
+        if mounts and (home / "runtime/continuity.id").exists():
+            spec = tomllib.loads((home / "continuity.toml").read_text(encoding="utf-8"))
+            try:
+                guarded = [spec["certificate"], spec["key"]]
+                guarded.extend(t["token_file"] if t["kind"] == "offsite" else t["directory"]
+                               for t in spec["targets"].values())
+                for value in guarded:
+                    p = Path(value)
+                    if not p.is_absolute() or p.resolve() != p or any(
+                            p.is_relative_to(m) or m.is_relative_to(p) for m in mounts.values()):
+                        raise ValueError("Invalid or overlapping recovery location")
+            except (KeyError, TypeError, AttributeError) as exc:
+                raise ValueError("Invalid recovery locations") from exc
         for profile in profiles.values():
             if not (profile.timeout_sec > 0 and 0 < profile.max_cost_usd < float("inf")):
                 raise ValueError(f"Invalid budget for {profile.name}")

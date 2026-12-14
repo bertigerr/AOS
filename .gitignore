@@ -25,6 +25,17 @@ raw-docs/
 *.sqlite-wal
 *.sqlite-shm
 *.sock
+*.cms
+*.pem
+*.key
+*.p12
+*.agekey
+mission.token
+continuity.toml
+continuity.json
+continuity.id
+triggers.toml
+aos-target
 
 # Beads / Dolt files (added by bd init)
 .dolt/

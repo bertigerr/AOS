@@ -41,26 +41,31 @@ bash_mode = "disabled"
 harness = "native_lite"
 timeout_sec = 120
 
-# Examples for operators who install, authorize and test the corresponding CLI.
+# Disabled CLI examples only. Raw CLI streams are not the kernel contract.
+# Validate a separate normalizer for both start and resume before enabling a harness.
 [harnesses.pi]
 enabled = false
-cmd = ["pi", "--print", "--json", "{prompt}"]
-resume_cmd = ["pi", "--continue", "--print", "--json", "{prompt}"]
+cmd = ["pi", "--print", "--mode", "json", "--", "{prompt}"]
+resume_cmd = ["pi", "--print", "--mode", "json", "--session", "{sid}", "--", "{prompt}"]
 
 [harnesses.claude_code]
 enabled = false
 cmd = ["claude", "-p", "{prompt}", "--output-format", "stream-json"]
 resume_cmd = ["claude", "--resume", "{sid}", "-p", "{prompt}", "--output-format", "stream-json"]
 
+# Codex requires a trusted Git checkout by default. Keep this check enabled.
 [harnesses.codex]
 enabled = false
-cmd = ["codex", "exec", "--json", "--full-auto", "{prompt}"]
-resume_cmd = ["codex", "exec", "resume", "{sid}", "--json", "{prompt}"]
+cmd = ["codex", "exec", "--json", "--", "{prompt}"]
+resume_cmd = ["codex", "exec", "resume", "--json", "--", "{sid}", "{prompt}"]
 
 [harnesses.agy]
 enabled = false
-cmd = ["agy", "-p", "{prompt}", "--output-format", "stream-json"]
-resume_cmd = ["agy", "-p", "{prompt}", "--output-format", "stream-json"]
+cmd = ["agy", "--disable-slash-commands", "--output-format", "stream-json", "--print", "{prompt}"]
+resume_cmd = [
+    "agy", "--disable-slash-commands", "--output-format", "stream-json",
+    "--conversation", "{sid}", "--print", "{prompt}",
+]
 
 [profiles.heavy_arch]
 harness = "claude_code"

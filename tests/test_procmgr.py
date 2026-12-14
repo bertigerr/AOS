@@ -24,7 +24,7 @@ class _ScriptedLLM:
         return self._responses.popleft()
 
 
-def _setup_worker_node(tmp_path: Path) -> tuple[Path, Path, Path]:
+def _setup_worker_node(tmp_path: Path, *, allow_resume: bool = True) -> tuple[Path, Path, Path]:
     home = tmp_path / "node-home"
     init_agentos_home(home)
 
@@ -104,10 +104,11 @@ def _setup_worker_node(tmp_path: Path) -> tuple[Path, Path, Path]:
 
     # Register declarative test harness in kernel.toml
     cfg_p = home / "kernel.toml"
+    resume = f'resume_cmd = ["{sys.executable}", "{fake_cli}", "--resume", "{{sid}}", "{{prompt}}"]\n'
     extra_toml = (
         f'\n[harnesses.fake_cli]\nenabled = true\n'
         f'cmd = ["{sys.executable}", "{fake_cli}", "{{prompt}}"]\n'
-        f'resume_cmd = ["{sys.executable}", "{fake_cli}", "--resume", "{{sid}}", "{{prompt}}"]\n'
+        f'{resume if allow_resume else ""}'
         f'\n[profiles.test_worker]\nharness = "fake_cli"\nmax_cost_usd = 1.0\ntimeout_sec = 30\n'
     )
     config = cfg_p.read_text().replace(

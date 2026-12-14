@@ -21,7 +21,7 @@ from typing import Any
 from agentos.config import HarnessConfig, KernelConfig, ProfileConfig, WorkbenchManifest, atomic_write_text
 from agentos.ctl import WorkerSocketBroker
 from agentos.db import KernelDB, utc_now_iso
-from agentos.guard import capture, guarded, stop_group
+from agentos.guard import capture, guarded, stop_group, suspend
 from agentos.llm import ChatMessage, HttpLLMClient, LLMClient, LLMRequest
 from agentos.sandbox import (
     SandboxViolationError,
@@ -32,6 +32,7 @@ from agentos.sandbox import (
     resolve_workbench_secrets_dir,
     worker_command,
 )
+from agentos_adapters.memory import worker_search
 
 DEFAULT_MAX_TOKENS = 200_000
 MAX_VERIFY_RETRIES = 2
@@ -58,6 +59,7 @@ class _WorkerRun:
     max_tokens: int
     deadline_ts: float
     proc: subprocess.Popen[str] | None = None
+    paused: bool = False
     broker: WorkerSocketBroker | None = None
     thread: threading.Thread | None = None
     killed_event: threading.Event = field(default_factory=threading.Event)
@@ -231,6 +233,7 @@ class ProcessManager:
         broker = WorkerSocketBroker(
             pid=run.pid, sock_path=sock_path, auth_token=run.auth_token, workbench=run.wb, work_dir=run.work_dir,
             allowed_skills=self.config.security.broker_skills,
+            recall=lambda args: worker_search(self.config, run.wb.id, args, self.scrubber),
             scratch_home=run.task_dir / "broker", base_secrets=self._base_secrets, on_escalate=_on_escalate,
         )
         run.broker = broker
@@ -337,7 +340,7 @@ class ProcessManager:
             argv, cwd=str(run.work_dir), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, start_new_session=True,
         )
-        run.proc = proc
+        run.proc, run.paused = proc, False
         if run.killed_event.is_set():
             stop_group(proc)
         timed_out = threading.Event()
@@ -425,6 +428,16 @@ class ProcessManager:
         with self._lock, self._open_db() as db:
             if (row := db.conn.execute("SELECT * FROM proc_table WHERE pid = ?", (pid,)).fetchone()) is None:
                 raise ValueError(f"Unknown process pid: {pid!r}")
+            if act in ("pause", "continue") and operator:
+                run = self._handles.get(pid)
+                if not run or not (proc := run.proc) or proc.poll() is not None or row["state"] != "RUNNING":
+                    raise ValueError("Only a live CLI process can be paused")
+                pause = act == "pause"
+                if pause == run.paused:
+                    raise ValueError("Process already in requested state")
+                suspend(proc, pause)
+                run.paused = pause
+                return f"{pid}: {act} (original deadline unchanged)"
             if act == "status":
                 return json.dumps({k: row[k] for k in PCB_STATUS_KEYS}, ensure_ascii=False)
             if act == "result":
@@ -488,6 +501,10 @@ class ProcessManager:
                 ))
                 return f"Resumed {pid}."
         raise ValueError(f"Unsupported proc_ctl action: {action!r}")
+
+    def paused(self) -> list[str]:
+        with self._lock:
+            return [pid for pid, run in self._handles.items() if run.paused and run.proc is not None]
 
     def wait_unlocked(self, pid: str) -> bool:
         return pid not in self._handles or self._handles[pid].done_event.is_set()

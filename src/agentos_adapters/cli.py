@@ -48,6 +48,13 @@ def build_parser() -> argparse.ArgumentParser:
     for command, help_text in COMMANDS.items():
         client = sub.add_parser(command, help=help_text)
         client.add_argument("--home")
+        if command == "up":
+            client.add_argument("--mission", action="store_true", help="Enable Mission Control (source install)")
+            client.add_argument("--memory", action="store_true", help="Reflect and reindex on idle after recovery")
+            client.add_argument("--schedule", action="store_true", help="Run due backups and monthly recovery drills")
+            client.add_argument("--vec", help="Absolute path of a trusted sqlite-vec library")
+        if command == "trigger":
+            client.add_argument("name")
         if command in {"result", "kill", "review", "approve", "resume"}:
             client.add_argument("pid")
         if command in {"approve", "resume"}:

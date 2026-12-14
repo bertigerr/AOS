@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, closing
+from pathlib import Path
 from typing import TextIO
 
 from agentos.config import KernelConfig, resolve_secret_ref
+from agentos.ctl import rpc_call
 from agentos.daemon import KernelRuntime, RuntimeBusyError
 from agentos.db import KernelDB, utc_now_iso
 from agentos.llm import LLMError
@@ -21,6 +25,7 @@ from agentos.watch import add_watch, cancel_watch
 
 COMMANDS = {
     "up": "Own the node and process queued commands, tasks and optional Telegram updates",
+    "trigger": "Send an operator-configured P3 event to Mission Control",
     "ps": "List processes and delivery state",
     "result": "Read the recorded task result",
     "inbox": "Read recent local replies and task notifications",
@@ -72,9 +77,12 @@ def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: Te
     raise TimeoutError(f"Request {eid} still pending. Check agentos inbox before retrying.")
 
 
-def run_service(home: str | None, *, require_telegram: bool = False) -> int:
+type Console = Callable[[KernelRuntime], AbstractContextManager[Callable[[], None]]]
+
+
+def run_service(home: str | None, *, require_telegram: bool = False, console: Console | None = None) -> int:
     stop = threading.Event()
-    with KernelRuntime.open(home, owner="service") as rt:
+    with KernelRuntime.open(home, owner="service") as rt, ExitStack() as stack:
         telegram = rt.config.telegram
         if require_telegram and not telegram.enabled:
             raise ValueError("channels.telegram.enabled is false in kernel.toml")
@@ -83,11 +91,14 @@ def run_service(home: str | None, *, require_telegram: bool = False) -> int:
             if rt.db.get_meta("telegram_owner") not in {None, str(telegram.allowed_user_id)}:
                 raise ValueError("Telegram owner changed. Use a separate home.")
             resolve_secret_ref(telegram.bot_token_ref)
+        tick = stack.enter_context(console(rt)) if console else None
         previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
         print(f"AgentOS up (epoch={rt.mmu.epoch_id}, telegram={telegram.enabled})", flush=True)
         try:
             retry_after = 0.0
             while not stop.is_set():
+                if tick:
+                    tick()
                 try:
                     if poller and time.monotonic() >= retry_after:
                         poller.poll_once(rt)
@@ -141,9 +152,30 @@ def inspect_node(cfg: KernelConfig, command: str, pid: str) -> int:
 
 def operator_command(args: argparse.Namespace) -> int:
     cmd = args.command
+    if cmd == "up" and args.mission:
+        # Never discover operator code in the caller's working directory or a private mount.
+        checkout = Path(__file__).resolve().parents[2]
+        if checkout / "src/agentos_adapters" != Path(__file__).resolve().parent or not (
+            checkout / "toolbox/mission.py"
+        ).is_file():
+            raise ValueError("Mission Control requires the matching source checkout; run uv sync --frozen there")
+        sys.path.insert(0, str(checkout))
+        try:
+            from toolbox.mission import serve
+        finally:
+            sys.path.pop(0)
+        os.umask(0o077)
+        return run_service(args.home, console=lambda rt: serve(
+            rt, schedule=args.schedule, remember=args.memory, vec=Path(args.vec) if args.vec else None))
+    if cmd == "up" and (args.memory or args.schedule or args.vec):
+        raise ValueError("Use --mission to enable operator services")
     if cmd in {"up", "telegram"}:
         return run_service(args.home, require_telegram=cmd == "telegram")
     cfg = KernelConfig.load(args.home)
+    if cmd == "trigger":
+        result = rpc_call(cfg.home / "runtime/cron.sock", {"name": args.name}, timeout_sec=4)
+        print(json.dumps(result))
+        return int(not result.get("ok"))
     if cmd == "watch":
         with KernelDB(cfg.home / "runtime/kernel.sqlite", initialize=False) as db:
             if args.action == "list":

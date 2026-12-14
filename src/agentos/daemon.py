@@ -27,6 +27,7 @@ from agentos.sandbox import (
     safe_read_file,
 )
 from agentos.watch import check_watches
+from agentos_adapters import memory
 
 
 def _spec(name: str, desc: str, props: dict[str, str], req: tuple[str, ...] = ()) -> ToolSpec:
@@ -35,6 +36,8 @@ def _spec(name: str, desc: str, props: dict[str, str], req: tuple[str, ...] = ()
         schema["required"] = list(req)
     return ToolSpec(name=name, description=desc, input_schema=schema)
 
+MEM_TOOL = _spec("mem_search", "Search scoped sources as data. Private recall locks this epoch to read-only.",
+                 {"query": "string", "workbench": "string", "from": "string", "to": "string"}, ("query",))
 FS_LIST_TOOL = _spec("fs_list", "Read-only dir listing inside workbench/scratch (hides .creds/).",
                      {"workbench": "string", "path": "string"})
 FS_READ_TOOL = _spec("fs_read", "Read-only UTF-8 file reader bounded to workbench/scratch (blocks .creds/).",
@@ -127,6 +130,10 @@ class KernelRuntime:
             self.scrubber = scrubber or SecretScrubber.from_environment_and_mounts(config.mounts, extra_secrets=extra)
             self.db.scrub_fn = self.scrubber.scrub
             self.owner = owner
+            self._record_model()
+            private = (config.home / "runtime/continuity.id").exists() or (config.home / "memory").exists()
+            if private and (config.security.bash_mode == "host_unsandboxed" or config.security.trusted_local_workers):
+                raise ValueError("Continuity requires isolated workers and no host shell")
             self.db.recover()
             self.mmu = mmu or EpochMMU(config, db)
             self.procmgr = ProcessManager(
@@ -166,8 +173,16 @@ class KernelRuntime:
             finally:
                 self._lock.release()
 
+    def _record_model(self) -> None:
+        root = self.config.root
+        self.db.model = root.provider + "/" + root.model if memory.recovered(self.config.home) else ""
+
     def active_tools(self) -> tuple[ToolSpec, ...]:
         tools: list[ToolSpec] = [FS_LIST_TOOL, FS_READ_TOOL]
+        if memory.recovered(self.config.home):
+            tools.append(MEM_TOOL)
+        if memory.seen(self.config.home, self.mmu.epoch_id).exists():
+            return MEM_TOOL, SESSION_ROTATE_TOOL
         if self.config.security.bash_mode == "bwrap":
             tools.append(BWRAP_BASH_TOOL)
         elif self.config.security.bash_mode == "host_unsandboxed":
@@ -312,6 +327,7 @@ class KernelRuntime:
     def _model_turn(self, ev: InboxEvent, reply_channel: str, data: dict[str, Any]) -> TurnResult:
         zone_c_checkpoint = len(self.mmu.zone_c)
         try:
+            self._record_model()
             self.mmu.check_idle_ttl_rollover()
             zone_c_checkpoint = len(self.mmu.zone_c)
             if ev.priority == 1:
@@ -324,11 +340,11 @@ class KernelRuntime:
             self.mmu.append_user_turn(combined_prompt)
             oom_triggered = self.mmu.hard_oom_active
             total_tools, rotated_to, final_reply, last_clean, reply_logged = 0, None, "", "", False
-            tools = self.active_tools()
             for _step in range(self.max_tool_steps):
                 self.process_p0_interrupts()
                 self._release_wal_before_io()
-                resp = self.llm.complete(self.mmu.build_request(tools, session_rotate_tool=SESSION_ROTATE_TOOL))
+                resp = self.llm.complete(self.mmu.build_request(
+                    self.active_tools(), session_rotate_tool=SESSION_ROTATE_TOOL))
                 last_clean = self.scrubber.scrub(resp.text).strip()
                 calls = tuple(ToolCall(
                     tc.call_id, tc.name, json.loads(self.scrubber.scrub(json.dumps(tc.arguments, ensure_ascii=False))),
@@ -414,6 +430,14 @@ class KernelRuntime:
     ) -> tuple[ToolResult, RotationRecord | None]:
         a = tc.arguments
         try:
+            if tc.name == "mem_search":
+                text = memory.search(self.db, self.config, a, scrubber=self.scrubber)
+                return ToolResult(tc.call_id, tc.name, self.scrubber.scrub(text)), None
+            if memory.seen(self.config.home, self.mmu.epoch_id).exists():
+                if tc.name != "session_rotate":
+                    raise ValueError("Private recall: rotate before using other tools")
+                current = (self.config.home / "global/state.md").read_text()
+                a = {"new_global_state_md": current, "note": "End private recall"}
             if tc.name == "watch_list":
                 key = str(a.get("workbench", ""))
                 root = self._resolve_mounted_workbench(key)

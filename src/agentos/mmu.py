@@ -13,6 +13,7 @@ from typing import Any
 from agentos.config import KernelConfig, atomic_write_text, render_index_md
 from agentos.db import KernelDB, utc_now_iso
 from agentos.llm import ChatMessage, LLMRequest, ToolCall, ToolResult, ToolSpec, UsageStats
+from agentos_adapters.memory import seen
 
 MAX_GLOBAL_STATE_LINES = 120
 DEFAULT_IDLE_TAIL_TOKENS = 30_000
@@ -122,7 +123,8 @@ class EpochMMU:
 
     def _assemble_zone_b(self, epoch_id: int) -> str:
         entries = self.db.recent_ui_log(limit=self.config.root.ui_tail_messages)
-        tail = "\n".join(f"[{e.ts}] {e.sender}({e.channel}): {e.content}" for e in entries)
+        tail = "\n".join(f"[{e.ts}] {e.sender}({e.channel}): {e.content}" for e in entries
+                         if not seen(self.config.home, e.epoch_id).exists())
         tail_block = tail or "(no prior ui_log entries)"
         state_md = self._read_opt("global/state.md")
         return (

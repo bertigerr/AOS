@@ -32,7 +32,10 @@ packages = ["src/agentos", "src/agentos_adapters"]
 "templates" = "agentos/templates"
 
 [tool.hatch.build.targets.sdist]
-only-include = ["src", "templates", "tests", "scripts", "pyproject.toml", "README.md", "LICENSE", "ARCHITECTURE.md"]
+only-include = [
+    "src", "templates", "tests", "scripts", "toolbox", "pyproject.toml",
+    "uv.lock", "README.md", "LICENSE", "AGENTS.md", "ARCHITECTURE.md",
+]
 
 [tool.mypy]
 python_version = "3.12"
@@ -52,5 +55,6 @@ ignore = ["S603"]
 "tests/**/*.py" = ["S101", "S105", "S106"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"

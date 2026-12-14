@@ -126,7 +126,10 @@ def resolve_workbench_secrets_dir(workbench_root: Path) -> Path:
     return (manifest.root / manifest.secrets_dir).resolve()
 
 def sensitive_path(path: Path) -> bool:
-    return any(part in {".creds", ".git", ".runtime", "SOUL.md"} or part.startswith(".env") for part in path.parts)
+    private = {".creds", ".git", ".runtime", "SOUL.md", "mission.token", "continuity.toml", "triggers.toml",
+               "continuity.json", "continuity.id", "aos-target"}
+    return any(p in private or p.startswith(".env") or p.lower().endswith((".cms", ".key", ".pem", ".p12", ".agekey"))
+               for p in path.parts)
 
 def _verify_safe_read_target(base_dir: Path, rel_path: str, excluded_dirs: Iterable[Path]) -> Path:
     base_resolved = base_dir.resolve()

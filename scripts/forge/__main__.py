@@ -1,4 +1,4 @@
-"""Offline Forge acceptance demo. Only synthetic tools in a new disposable repository."""
+"""Local Forge tools. Offline acceptance demos and decision audits."""
 from __future__ import annotations
 
 import argparse
@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import agy, pi, roster
+from . import agy, audit_cli, pi, roster
 from .pairing import Budget, Decision, Route, plan
 from .review import Client, review
 from .workspace import ACTOR, WorkspaceError, _bd, _command, git, prepare, recover
@@ -213,7 +213,10 @@ def main() -> int:
     inspect.add_argument("root", type=Path)
     inspect.add_argument("bead")
     inspect.add_argument("run")
+    audit_cli.configure(commands.add_parser("audit", help="Independent decision audits and operator feedback"))
     args = parser.parse_args()
+    if args.command == "audit":
+        return audit_cli.main(args, _boundary)
     try:
         if args.command == "inspect":
             work = recover(args.root, args.bead, args.run)

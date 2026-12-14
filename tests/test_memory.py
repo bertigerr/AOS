@@ -39,13 +39,19 @@ def episode(uid: int, case: str = "first") -> dict[str, Any]:
     return dict(case=case, events=[uid], context="Private navigation telescope", outcome="dark sky")
 
 
-def test_no_automatic_attribution_or_pre_recovery_opt_in(node: Path) -> None:
+def test_local_memory_before_recovery_still_needs_explicit_focus(node: Path) -> None:
     with KernelRuntime.open(node) as rt:
+        assert not memory.recovered(node)
         assert "mem_search" not in {t.name for t in rt.active_tools()}
         ledger = Ledger(rt.config, rt.db)
-        with pytest.raises(ValueError, match="recovery"):
-            ledger.episode("global", episode(1))
         assert not (node / "memory").exists()
+        ledger.episode("global", episode(1))
+        ledger.reindex()
+        assert "mem_search" in {t.name for t in rt.active_tools()}
+        assert memory.search(rt.db, rt.config, {"query": "telescope"}) == "[]"
+        ledger.focus("global")
+        assert "telescope" in memory.search(rt.db, rt.config, {"query": "telescope"})
+        assert {t.name for t in rt.active_tools()} == {"mem_search", "session_rotate"}
 
 
 def test_canonical_event_query_scope_and_rebuild(ready: Path) -> None:

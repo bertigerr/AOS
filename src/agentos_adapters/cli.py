@@ -15,7 +15,7 @@ from agentos.daemon import HomeRuntimeLock, KernelRuntime, RuntimeBusyError
 from agentos.db import KernelDB
 from agentos.llm import LLMClient, LLMError
 from agentos_adapters import telegram
-from agentos_adapters.operator import COMMANDS, operator_command, request, service_owner
+from agentos_adapters.operator import COMMANDS, diagnose, operator_command, request, service_owner
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,6 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="Initialize $AGENTOS_HOME and probe worker harnesses").add_argument(
         "--home", default=None)
+    sub.add_parser("diagnose", help="Check local pilot readiness without provider calls").add_argument("--home")
     task = sub.add_parser("task", help="List open cards or inspect a task without calling a model")
     task.add_argument("--home")
     task.add_argument("--id")
@@ -33,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     budget.add_argument("--op", type=int)
     budget.add_argument("--actual-micros", type=int)
     budget.add_argument("--receipt")
-    reconcile = sub.add_parser("reconcile", help="Inspect held Telegram deliveries or decide the first one offline")
+    reconcile = sub.add_parser("reconcile", help="Inspect or resolve a held Telegram delivery")
     reconcile.add_argument("--home")
     reconcile.add_argument("--owner", type=int)
     reconcile.add_argument("--event", type=int)
@@ -71,15 +72,15 @@ def build_parser() -> argparse.ArgumentParser:
         client.add_argument("--home")
         if command == "up":
             client.add_argument("--mission", action="store_true", help="Enable Mission Control (source install)")
-            client.add_argument("--memory", action="store_true", help="Reflect and reindex on idle after recovery")
+            client.add_argument("--memory", action="store_true", help="Reflect and reindex local memory on idle")
             client.add_argument("--schedule", action="store_true", help="Run due backups and monthly recovery drills")
             client.add_argument("--vec", help="Absolute path of a trusted sqlite-vec library")
         if command == "trigger":
             client.add_argument("name")
         if command in {"result", "kill", "review", "approve", "resume"}:
             client.add_argument("pid")
-        if command in {"approve", "resume"}:
-            client.add_argument("answer", metavar="revision" if command == "approve" else "answer")
+        if command == "resume":
+            client.add_argument("answer")
         if command == "submit":
             client.add_argument("workbench")
             client.add_argument("brief")
@@ -238,17 +239,31 @@ def _run(argv: Sequence[str] | None = None) -> int:
                 "SELECT op,task,price,actual,units,unit,state FROM charges WHERE window=?", (report["day"],))]
             print(json.dumps(report))
         return 0
+    if args.command == "diagnose":
+        report = diagnose(args.home)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return int(bool(report["blockers"]))
     if args.command == "reconcile":
-        home = KernelConfig.load(args.home).home
-        lock = HomeRuntimeLock.acquire(home)
-        try:
-            with KernelDB(home / "runtime/kernel.sqlite") as db:
-                if args.decision:
-                    telegram.decide(db, args.owner or 0, args.event, args.proof, args.decision,
-                                    risk=args.accept_duplicate_risk)
+        cfg = KernelConfig.load(args.home)
+        with KernelDB(cfg.home / "runtime/kernel.sqlite", initialize=False) as db:
+            if not args.decision:
                 print(json.dumps(telegram.held(db)))
-        finally:
-            lock.release()
+                return 0
+            if not (args.event and args.owner and args.proof):
+                raise ValueError("Specify --event, --owner and --proof from agentos reconcile")
+            # Serialize with sendMessage: a hold also exists while a send is still in flight.
+            try:
+                lock = HomeRuntimeLock.acquire(cfg.home)
+            except RuntimeBusyError:
+                return request(cfg, "reconcile", {
+                    "owner": str(args.owner), "event": str(args.event), "proof": args.proof,
+                    "decision": args.decision, "risk": "yes" if args.accept_duplicate_risk else "no",
+                }, sys.stdout)
+            try:
+                telegram.decide(db, args.owner, args.event, args.proof, args.decision, risk=args.accept_duplicate_risk)
+                print(json.dumps(telegram.held(db)))
+            finally:
+                lock.release()
         return 0
     if args.command == "context":
         with KernelRuntime.open(args.home) as rt:

@@ -150,7 +150,7 @@ function refresh() {
     $('pending').textContent = next.pending ? next.pending + ' pending' : 'Enter to send · Shift + Enter for a new line';
     if (changed('messages')) renderChat(next);
     if (changed('inbox')) list('inbox', next.inbox.map(r => detail('#' + r.event_id + ' · ' + r.source, r.body)), 'No recent notices.');
-    if (changed('rows','hold','paused','totals','budget')) renderWorkers(next);
+    if (changed('rows','paused','totals','budget')) renderWorkers(next);
     if (changed('questions')) renderQuestions(next.questions);
     if (changed('identity')) renderIdentity(next);
     if (changed('history','recovered','scopes','private','focus')) renderMemory(next);
@@ -208,11 +208,6 @@ $('send').elements.text.onkeydown = e => {
 };
 function renderWorkers(s) {
   const decisions = [];
-  if (s.hold) {
-    const item = el('div','','item');
-    item.append(el('p',s.hold), buttons(button('Dismiss without approval', () => request('dismiss'))));
-    decisions.push(item);
-  }
   list('workers', s.rows.map(row => {
     const pid = row.pid;
     const item = el('div','','item');
@@ -226,10 +221,8 @@ function renderWorkers(s) {
       [['answer','Message to worker']], label, data => submit(action, data.answer)));
     if (row.state === 'BLOCKED_APPROVAL') actions.push(button('Review', async () => {
       const review = await request('review',{pid});
-      const rev = review.match(/^Revision: ([0-9a-f]{64})$/m);
-      show('Review ' + pid, el('pre',review), buttons(button('Approve this revision', async () => {
-        if (!rev) throw Error('Revision unavailable');
-        await submit('approve',rev[1]);
+      show('Review ' + pid, el('pre',review), buttons(button('Approve and resume', async () => {
+        await submit('approve');
         $('modal').close();
       }, 'primary')));
     }));
@@ -315,8 +308,7 @@ function renderIdentity(s) {
   }
 }
 function renderMemory(s) {
-  $('memoryState').textContent = s.recovered ? 'Recovery tested' : 'Test recovery first';
-  $('memoryActions').hidden = !s.recovered;
+  $('memoryState').textContent = s.recovered ? 'Recovery tested' : 'Local memory · recovery not tested';
   $('focus').hidden = s.private;
   const scope = $('scope').value;
   $('scope').replaceChildren(...s.scopes.map(n=>new Option(n)));

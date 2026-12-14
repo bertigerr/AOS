@@ -29,7 +29,7 @@ from agentos.sandbox import (
     safe_read_target,
 )
 from agentos.watch import check_watches
-from agentos_adapters import memory
+from agentos_adapters import memory, telegram
 
 
 def _spec(name: str, desc: str, props: dict[str, str], req: tuple[str, ...] = ()) -> ToolSpec:
@@ -139,7 +139,7 @@ class KernelRuntime:
             self.scrubber = scrubber or SecretScrubber.from_environment_and_mounts(config.mounts, extra_secrets=extra)
             self.db.scrub_fn = self.scrubber.scrub
             self.owner = owner
-            self._record_model()
+            self.db.model = config.root.provider + "/" + config.root.model
             private = (config.home / "runtime/continuity.id").exists() or (config.home / "memory").exists()
             if private and (config.security.bash_mode == "host_unsandboxed" or config.security.trusted_local_workers):
                 raise ValueError("Continuity requires isolated workers and no host shell")
@@ -184,10 +184,6 @@ class KernelRuntime:
                     self.db.close()
             finally:
                 self._lock.release()
-
-    def _record_model(self) -> None:
-        root = self.config.root
-        self.db.model = root.provider + "/" + root.model if memory.recovered(self.config.home) else ""
 
     def check_recipient(self) -> None:
         if (self.route != self.mmu.recipient or KernelConfig.load(self.config.home).recipient() != self.route
@@ -244,7 +240,7 @@ class KernelRuntime:
 
     def active_tools(self) -> tuple[ToolSpec, ...]:
         tools: list[ToolSpec] = [FS_LIST_TOOL, FS_READ_TOOL]
-        if memory.recovered(self.config.home):
+        if self.db.get_meta("memory_build"):
             tools.append(MEM_TOOL)
         if memory.seen(self.config.home, self.mmu.epoch_id).exists():
             return MEM_TOOL, SESSION_ROTATE_TOOL
@@ -265,15 +261,16 @@ class KernelRuntime:
         notices: list[str] = []
         for ev in self.db.claim_pending_inbox(min_priority=0, max_priority=0, limit=32):
             payload = _parse_json_dict(ev.payload)
-            if ev.event_type in {"kill", "approve", "review", "resume", "dismiss"}:
+            if ev.event_type in {"kill", "approve", "review", "resume", "reconcile"}:
                 try:
                     if ev.event_type != "kill" and ev.source != "operator":
                         raise ValueError("Only local operator requests are accepted")
-                    if ev.event_type in {"approve", "resume", "dismiss"}:
+                    if ev.event_type in {"approve", "resume", "reconcile"}:
                         self._mark_dispatch(ev.id)
-                    if ev.event_type == "dismiss":
-                        self.db.set_meta("approval_hold", "")
-                        result = "Request dismissed. No action was authorized."
+                    if ev.event_type == "reconcile":
+                        telegram.decide(self.db, int(payload["owner"]), int(payload["event"]), payload["proof"],
+                                        payload["decision"], risk=payload["risk"] == "yes")
+                        result = f"Telegram delivery {payload['event']}: {payload['decision']}"
                     else:
                         result = self.procmgr.control(
                             str(payload.get("pid", "")), ev.event_type, str(payload.get("answer", "")), operator=True
@@ -380,8 +377,14 @@ class KernelRuntime:
                     self.db.conn.execute("UPDATE inbox_queue SET status='PENDING' WHERE id=?", (ev.id,))
                 raise
             else:
-                message = (f"Error: {exc}" if isinstance(exc, ContextDenied)
-                           else "[kernel: temporary LLM error, no action taken. Please retry.]")
+                if isinstance(exc, ContextDenied | meter.BudgetError):
+                    message = f"Error: {exc}"
+                elif isinstance(exc, LLMError) and str(exc).startswith("LLM HTTP "):
+                    message = f"Error: {self.scrubber.scrub(str(exc))}. Check provider settings and agentos diagnose."
+                elif isinstance(exc, ValueError):
+                    message = "Error: Check configuration and inputs with agentos diagnose."
+                else:
+                    message = "[kernel: temporary LLM error, no action taken. Please retry.]"
                 if ev.priority > 1:
                     message += f" Event {ev.id} ({ev.source}) could not be processed: {ev.payload[:1200]}"
             self.db.queue_delivery(ev.id, channel, message)
@@ -445,7 +448,6 @@ class KernelRuntime:
         zone_c_checkpoint = len(self.mmu.zone_c)
         try:
             self.check_recipient()
-            self._record_model()
             prior = self.db.event_entry(ev.id, "user")
             if not prior and self.mmu.input_event != ev.id:
                 self.mmu.check_idle_ttl_rollover()
@@ -625,8 +627,6 @@ class KernelRuntime:
                     start_line=int(a.get("start_line", 1) or 1), max_lines=int(a.get("max_lines", 200) or 200),
                 )
                 return ToolResult(tc.call_id, tc.name, out, False), None
-            if self.db.get_meta("approval_hold") and tc.name not in {"escalate", "proc_ctl"}:
-                raise ValueError("Approval on hold. Operator must dismiss the request locally.")
             if tc.name == "bash":
                 out, is_err = self._syscall_bash(a)
                 return ToolResult(tc.call_id, tc.name, out, is_err), None
@@ -636,8 +636,6 @@ class KernelRuntime:
                 act = str(a.get("action", "")).strip().lower()
                 if self.owner == "cli:chat" and act == "resume":
                     raise ValueError("Start agentos up first")
-                if self.db.get_meta("approval_hold") and act not in {"status", "result", "kill"}:
-                    raise ValueError("Approval on hold")
                 out = self.procmgr.control(str(a.get("pid", "")), act, str(a.get("payload") or ""))
                 if act == "result" and len(out) > 16000:
                     out = out[:16000] + "\n[truncated, use agentos result for full output]"
@@ -651,9 +649,6 @@ class KernelRuntime:
                 notice = f"[ESCALATE:{kind.upper()}] {msg}" + (f" (diff: {diff})" if diff else "")
                 self.db.append_ui_log(sender="system_notice", channel="kernel", epoch_id=self.mmu.epoch_id,
                                       content=notice)
-                if kind == "approval":
-                    self.db.set_meta("approval_hold", notice)
-                    notice += "\nPaused. Use agentos dismiss to discard this action."
                 return ToolResult(tc.call_id, tc.name, notice, False), None
             if tc.name == "state_update":
                 return ToolResult(tc.call_id, tc.name, self._syscall_state_update(a), False), None
@@ -682,8 +677,8 @@ class KernelRuntime:
         return f"[exit_code={res.exit_code}]\n{res.output}".rstrip(), res.exit_code != 0
 
     def _syscall_proc_spawn(self, args: dict[str, Any], channel: str) -> str:
-        if self.owner == "cli:chat" or self.db.get_meta("approval_hold"):
-            raise ValueError("Worker unavailable. Check approval hold and start agentos up.")
+        if self.owner == "cli:chat":
+            raise ValueError("Start agentos up before delegating work")
         wb_id = str(args.get("workbench", "")).strip()
         if "verifier_cmd" in args:
             raise ValueError("Only a workbench manifest can configure a verifier")

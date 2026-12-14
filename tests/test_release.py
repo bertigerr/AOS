@@ -40,7 +40,7 @@ def test_only_owner_recovers_and_never_replays_dispatched_tools(tmp_path: Path) 
         assert row["event_id"] == interrupted and "No replay" in row["body"]
 
 
-def test_root_escalation_preempts_entire_batch_and_survives_restart(tmp_path: Path) -> None:
+def test_root_escalation_stops_only_its_batch(tmp_path: Path) -> None:
     home, wb, _ = _setup_worker_node(tmp_path)
     original = (wb / "state.md").read_text()
     write = ToolCall("w", "state_update", {"workbench": "acme-corp", "new_state_md": "invalid"})
@@ -49,15 +49,18 @@ def test_root_escalation_preempts_entire_batch_and_survives_restart(tmp_path: Pa
     with KernelRuntime.open(home, llm=model) as rt:
         assert "Change it?" in rt.handle_user_message("review").reply_text
         assert len(model.requests) == 1
+        assert (wb / "state.md").read_text() == original
+        assert not rt.db.get_meta("approval_hold")
+        rt.db.set_meta("approval_hold", "legacy hold")
     with KernelRuntime.open(home, llm=Offline()) as rt:
         out, _ = rt._execute_syscall(write, reply_channel="cli", closing_text="")
-        assert out.is_error
-        assert (wb / "state.md").read_text() == original
+        assert not out.is_error
+        assert (wb / "state.md").read_text().strip() == "invalid"
         with pytest.raises(ValueError, match="Unknown"):
             rt.procmgr.kill("task_9999")
 
 
-def test_worker_approval_is_local_versioned_expiring_and_single_use(tmp_path: Path) -> None:
+def test_worker_approval_is_local_and_single_use(tmp_path: Path) -> None:
     home, _, harness = _setup_worker_node(tmp_path)
     harness.write_text(harness.read_text().replace("--question", "--approval"))
     with KernelRuntime.open(home, llm=Offline()) as rt:
@@ -66,25 +69,17 @@ def test_worker_approval_is_local_versioned_expiring_and_single_use(tmp_path: Pa
         assert pm.wait(pid)
         with pytest.raises(ValueError, match="operator"):
             pm.control(pid, "resume", "yes")
-        revision = pm.control(pid, "review", operator=True).splitlines()[1].split()[-1]
+        assert pm.control(pid, "review", operator=True) == json.loads(pm.control(pid, "status"))["blocked_reason"]
         with pytest.raises(ValueError, match="operator"):
-            pm.control(pid, "approve", revision)
-        draft = home / "runtime/tasks" / pid / "work/draft.md"
-        draft.write_text("changed")
-        with pytest.raises(ValueError, match="changed"):
-            pm.control(pid, "approve", revision, operator=True)
-        deadline = rt.db.conn.execute("SELECT deadline_at FROM proc_table").fetchone()[0]
+            pm.control(pid, "approve")
+        with pytest.raises(ValueError, match="operator"):
+            pm.control(pid, "resume", "yes", operator=True)
         with rt.db.conn:
             rt.db.conn.execute("UPDATE proc_table SET deadline_at='2000-01-01T00:00:00+00:00'")
-        revision = pm.control(pid, "review", operator=True).splitlines()[1].split()[-1]
-        with pytest.raises(ValueError, match="expired"):
-            pm.control(pid, "approve", revision, operator=True)
-        with rt.db.conn:
-            rt.db.conn.execute("UPDATE proc_table SET deadline_at=?", (deadline,))
-        assert "Resumed" in pm.control(pid, "approve", revision, operator=True)
+        assert "Resumed" in pm.control(pid, "approve", operator=True)
         assert pm.wait(pid)
         with pytest.raises(ValueError):
-            pm.control(pid, "approve", revision, operator=True)
+            pm.control(pid, "approve", operator=True)
         assert "Verifier passed" in pm.control(pid, "result")
         with pytest.raises(ValueError):
             pm.kill(pid)

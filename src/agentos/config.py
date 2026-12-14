@@ -150,11 +150,10 @@ class KernelConfig:
     security: SecurityConfig = SecurityConfig()
 
     def recipient(self) -> str:
-        """Opaque node, route, credential identity and policy pin; never persist a credential."""
+        """Pin the model destination, not local tools or workspace configuration."""
         root = self.root
-        binding = ("node-context-v1", self.home, self.node.name, root.provider, root.model, root.base_url,
-                   root.api_key_ref, resolve_secret_ref(root.api_key_ref, required=False), self.security,
-                   sorted(self.mounts.items()))
+        binding = ("recipient-v2", root.provider, root.model, root.base_url,
+                   resolve_secret_ref(root.api_key_ref, required=False))
         return hashlib.sha256(repr(binding).encode()).hexdigest()
 
     @classmethod

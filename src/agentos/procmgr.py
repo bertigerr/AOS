@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -71,17 +70,6 @@ class _WorkerRun:
     resuming: bool = False
     escalated_state: str = ""
     done_event: threading.Event = field(default_factory=threading.Event)
-
-def _revision(task: Path, message: str) -> str:
-    digest = hashlib.sha256(message.encode())
-    for path in sorted(task.rglob("*")):
-        if path.is_symlink() or not (path.is_dir() or path.is_file()):
-            raise ValueError("Cannot approve a task with links or special files")
-        digest.update(str(path.relative_to(task)).encode() + b"\0")
-        if path.is_file():
-            with path.open("rb") as stream:
-                digest.update(hashlib.file_digest(stream, "sha256").digest())
-    return digest.hexdigest()
 
 class ProcessManager:
     """Supervises isolated declarative CLI workers (`pi`, `claude_code`, `codex`, `agy`, `native_lite`)."""
@@ -508,14 +496,11 @@ class ProcessManager:
             if row["state"] == "BLOCKED_APPROVAL":
                 if not operator or act not in {"review", "approve"} or not self.wait_unlocked(pid):
                     raise ValueError("Only the operator can review and approve a stopped task")
-                manifest = WorkbenchManifest.load_optional(row["workbench"], self.config.mounts[row["workbench"]])
-                policy = repr((manifest, self.config.security, self.config.harnesses, self.config.profiles))
-                revision = _revision(task_dir, row["blocked_reason"] + row["auth_token"] + policy)
                 if act == "review":
-                    return f"{row['blocked_reason']}\nRevision: {revision}\nExpires: {row['deadline_at']}"
-                if clean_payload != revision or datetime.fromisoformat(row["deadline_at"]) <= datetime.now(UTC):
-                    raise ValueError("Revision changed or approval expired")
-                act, clean_payload = "resume", f"Approved revision {revision}"
+                    return str(row["blocked_reason"])
+                if clean_payload:
+                    raise ValueError("Review the current request and use approve PID without a revision")
+                act, clean_payload = "resume", "Operator approved this request"
             inbox_p = task_dir / "inbox.md"
             prev = inbox_p.read_text(encoding="utf-8") if inbox_p.is_file() else ""
             if act == "steer":

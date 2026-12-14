@@ -90,6 +90,28 @@ def owner(home: Path, model: _ScriptedLLM, *, remember: bool = False) -> Iterato
         assert not path.exists() and not trigger_path(home).exists() and not runner.is_alive()
 
 
+def test_reconcile_one_delivery_on_live_owner(node: Path) -> None:
+    import subprocess
+    import sys
+
+    model = _ScriptedLLM([])
+    with KernelRuntime.open(node, llm=model) as rt:
+        rt.db.set_meta("telegram_owner", "55")
+        for uid in (41, 42):
+            eid = rt.db.enqueue_inbox(priority=1, source=f"tg:55:{uid}", event_type="message", payload="{}")
+            rt.db.queue_delivery(eid, "held:telegram:55", "pending")
+    with owner(node, model):
+        args = [sys.executable, "-m", "agentos", "reconcile", "--home", str(node)]
+        first, second = json.loads(subprocess.check_output(args, timeout=10))
+        decision = [*args, "--owner", "55", "--event", str(second["event"]), "--proof", second["proof"],
+                    "--decision", "cancel"]
+        assert b"cancel" in subprocess.check_output(decision, timeout=10)
+        stale = subprocess.run(decision, timeout=10, capture_output=True, check=False)
+        assert stale.returncode == 1 and b"Stale" in stale.stdout
+        assert json.loads(subprocess.check_output(args, timeout=10)) == [first]
+        assert not model.requests
+
+
 def test_loopback_auth_stream_and_live_chat(node: Path) -> None:
     model = _ScriptedLLM([LLMResponse("local only", (), USAGE)])
     with owner(node, model) as page:
@@ -274,14 +296,20 @@ def test_source_cli_selects_matching_userland_and_cleans_up(tmp_path: Path, node
 
 
 @pytest.mark.usefixtures("isolated")
-def test_idle_owner_reflects_and_rebuilds_without_a_turn(ready: Path) -> None:
+def test_idle_owner_reflects_and_rebuilds_without_a_turn(node: Path, tmp_path: Path) -> None:
     from test_self_memory import choice
 
-    with KernelRuntime.open(ready) as rt:
+    from agentos.config import mount_workbench
+
+    wb = tmp_path / "red"
+    wb.mkdir()
+    (wb / "workbench.toml").write_text('[workbench]\nid="red"')
+    mount_workbench(node, wb)
+    with KernelRuntime.open(node) as rt:
         choice(rt, "one")
         choice(rt, "two")
     model = _ScriptedLLM([])
-    with owner(ready, model, remember=True) as page:
+    with owner(node, model, remember=True) as page:
         for _ in range(60):
             state = page.post("state")
             if state["maintenance"].get("memory") == "Index up to date":
@@ -290,7 +318,7 @@ def test_idle_owner_reflects_and_rebuilds_without_a_turn(ready: Path) -> None:
         assert not model.requests and state["pending"] == 0
         assert state["questions"][0]["status"] == "invite"
         assert any(row.get("status") == "active" for row in state["history"])
-        with KernelDB(ready / "runtime/kernel.sqlite", initialize=False) as db:
+        with KernelDB(node / "runtime/kernel.sqlite", initialize=False) as db:
             assert db.conn.execute("SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH 'Personality'").fetchone()[0]
 
 

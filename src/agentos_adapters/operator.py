@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import sys
@@ -12,10 +14,10 @@ import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, closing
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
-from agentos import __version__
-from agentos.config import KernelConfig, resolve_secret_ref
+from agentos import __version__, meter
+from agentos.config import KernelConfig, resolve_agentos_home, resolve_secret_ref
 from agentos.ctl import rpc_call
 from agentos.daemon import KernelRuntime, RuntimeBusyError
 from agentos.db import KernelDB, utc_now_iso
@@ -32,10 +34,9 @@ COMMANDS = {
     "inbox": "Read recent local replies and task notifications",
     "submit": "Delegate a brief to a mounted workbench through agentos up",
     "kill": "Cancel a live or blocked task",
-    "review": "Inspect the request and current task revision",
-    "approve": "Resume the reviewed worker revision once",
+    "review": "Inspect a worker's pending approval request",
+    "approve": "Approve a stopped worker's current request and resume once",
     "resume": "Answer a blocked question",
-    "dismiss": "Discard ROOT's pending request and release its hold",
 }
 
 
@@ -125,6 +126,88 @@ def run_service(home: str | None, *, require_telegram: bool = False, console: Co
     return 0
 
 
+def _owner_status(runtime: Path) -> str:
+    # The lock file and its PID can outlive the daemon. Only the flock indicates liveness.
+    try:
+        with (runtime / "kernel.lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return "running"
+    except FileNotFoundError:
+        return "not started"
+    return "stopped"
+
+
+def diagnose(home: str | None) -> dict[str, Any]:
+    """Local preflight: never open a runtime, repair state or call a provider."""
+    root = resolve_agentos_home(home)
+    runtime = root / "runtime"
+    blockers: list[str] = []
+    report: dict[str, Any] = {"version": __version__, "home": str(root), "blockers": blockers}
+    try:
+        cfg = KernelConfig.load(root)
+        policy = meter.policy(root)
+        report.update(provider=cfg.root.provider, model=cfg.root.model, owner=_owner_status(runtime),
+                      api_key_present=bool(resolve_secret_ref(cfg.root.api_key_ref, required=False)),
+                      bwrap_installed=bool(shutil.which("bwrap")), mounts=sorted(cfg.mounts))
+        if not report["api_key_present"]:
+            blockers.append("Set root.api_key_ref in the service environment")
+        if cfg.telegram.enabled and (cfg.telegram.allowed_user_id <= 0 or not resolve_secret_ref(
+                cfg.telegram.bot_token_ref, required=False)):
+            blockers.append("Check Telegram owner and token")
+        if policy.get("strict") and policy.get("price") != "free" and (
+                policy.get("price") != "fixed" or not policy.get("per_call_micros") or not policy.get("daily_micros")):
+            blockers.append("Strict budget needs a free or bounded fixed tariff; check agentos budget")
+        profiles = {}
+        for name, profile in cfg.profiles.items():
+            harness = cfg.harnesses.get(profile.harness)
+            if profile.harness == "native_lite":
+                profiles[name] = "built-in"
+            elif not harness or not harness.enabled:
+                profiles[name] = "disabled or missing"
+            else:
+                profiles[name] = "installed on host" if shutil.which(harness.cmd[0]) else "not found on host"
+        report["profiles"] = profiles
+        route = cfg.recipient()
+    except (OSError, ValueError, TypeError, OverflowError):
+        blockers.append("Check kernel.toml and secret references; run agentos init if missing")
+        return report
+    try:
+        uri = (runtime / "kernel.sqlite").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            meta = dict(db.execute("SELECT key,value FROM kernel_meta WHERE key IN "
+                                   "('recipient','current_epoch_id','rotation_in_progress','telegram_owner')"))
+            history = db.execute("SELECT 1 FROM ui_log LIMIT 1").fetchone()
+            report["waiting_approval"] = [r[0] for r in db.execute(
+                "SELECT pid FROM proc_table WHERE state='BLOCKED_APPROVAL'")]
+            report["held_deliveries"] = db.execute(
+                "SELECT count(*) FROM deliveries WHERE target LIKE 'held:telegram:%' AND delivered_at IS NULL"
+            ).fetchone()[0]
+    except sqlite3.Error:
+        blockers.append("Check runtime/kernel.sqlite; stop the owner and run agentos init for a missing schema")
+        return report
+    if cfg.telegram.enabled and meta.get("telegram_owner") not in (None, str(cfg.telegram.allowed_user_id)):
+        blockers.append("Telegram owner changed; use a separate home")
+    snapshot = runtime / "active_epoch.json"
+    if meta.get("rotation_in_progress"):
+        blockers.append("Incomplete rotation; inspect a stopped copy")
+    elif not snapshot.exists() and not history and meta.get("current_epoch_id") == "1":
+        report["context"] = "first start"
+    else:
+        try:
+            active = json.loads(snapshot.read_bytes())
+            if not isinstance(active, dict) or str(active.get("epoch_id")) != meta.get("current_epoch_id"):
+                raise ValueError
+            if route == active.get("recipient") == meta.get("recipient"):
+                report["context"] = "authorized"
+            else:
+                report["context"] = "held"
+                blockers.append("Stop the owner and inspect agentos context before authorizing a fresh epoch")
+        except (OSError, ValueError):
+            blockers.append("Check runtime/active_epoch.json against the node history")
+    return report
+
+
 def inspect_node(cfg: KernelConfig, command: str, pid: str) -> int:
     uri = (cfg.home / "runtime/kernel.sqlite").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
@@ -204,9 +287,5 @@ def operator_command(args: argparse.Namespace) -> int:
     with runtime:
         if cmd in {"spawn", "approve", "resume"}:
             raise RuntimeBusyError("Start agentos up first")
-        if cmd == "dismiss":
-            runtime.db.set_meta("approval_hold", "")
-            print("Request dismissed. No action was authorized.")
-        else:
-            print(runtime.procmgr.control(pid, cmd, operator=True))
+        print(runtime.procmgr.control(pid, cmd, operator=True))
     return 0

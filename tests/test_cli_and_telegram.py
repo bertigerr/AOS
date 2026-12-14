@@ -178,7 +178,7 @@ def test_telegram_message_chunking() -> None:
     assert all(len(c) <= 1000 for c in chunks)
 
 
-def test_telegram_transient_send_failure_preserves_offset_and_delivers_on_retry(tmp_path: Path) -> None:
+def test_telegram_held_output_retries_only_unsent_chunks(tmp_path: Path) -> None:
     home = tmp_path / "tg-retry-home"
     init_agentos_home(home)
 
@@ -235,16 +235,16 @@ def test_telegram_transient_send_failure_preserves_offset_and_delivers_on_retry(
 
         from agentos_adapters.telegram import decide, held
 
-        with pytest.raises(TelegramError, match="held"):
-            poller.poll_once(rt)
+        assert poller.poll_once(rt) == 0  # Held output does not block or replay the input.
+        assert rt.db.get_meta("telegram_update_offset") == "201"
         first = held(rt.db)[0]
         decide(rt.db, 55, first["event"], first["proof"], "retry", risk=True)
-        # Poll 2: Sends chunk 1 (sendMessage #2 OK), fails on chunk 2 (sendMessage #3 502) -> offset STILL 0!
+        # Explicit retry sends chunk 1, then holds chunk 2 independently of the input offset.
         with pytest.raises(TelegramError, match="HTTP 502"):
             poller.poll_once(rt)
         assert llm.calls == 1
         assert len(delivered_chunks) == 1
-        assert rt.db.get_meta("telegram_update_offset", "0") == "0"
+        assert rt.db.get_meta("telegram_update_offset") == "201"
 
     # Restart KernelRuntime completely to prove crash-safe outbox persistence
     with KernelRuntime.open(home, llm=llm) as rt2:

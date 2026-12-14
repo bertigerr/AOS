@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,37 @@ from pathlib import Path
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
+
+
+FORBIDDEN_TOKEN_SHA256 = frozenset({
+    "d520833362192736f7571512d27885a4dd3b3f7f9db21a8a54d431dcb6476fd8",
+    "d875fe73cb868206b2f6467ac3a4fe4072b96cec0f775bbb6739a837bcb28631",
+    "a1f0936e9ae0b874bda692998602dd2d7b24e4acbb212c3856a30fa196505d05",
+    "064140363efc59a697ed6f9d6925571fae6b35405b13dcbf50da4429d95dc9cd",
+})
+SECRET = re.compile(
+    r"(sk-[a-zA-Z0-9]{24,}|ghp_[a-zA-Z0-9]{24,}"
+    r"|(?<![A-Za-z0-9])(?:bot)?\d{6,14}:AA[A-Za-z0-9_-]{28,}"
+    r"|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)"
+)
+USER_HOME = re.compile(
+    r"(?:/home/[A-Za-z0-9._-]+(?:/|['\"\s]|$)"
+    r"|/Users/[A-Za-z0-9._-]+(?:/|['\"\s]|$)"
+    r"|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+(?:\\|['\"\s]|$))"
+)
+
+
+def check_public_file(name: str, data: bytes) -> None:
+    parts = Path(name).parts
+    require(not set(parts).intersection({"WORKLOG.md", ".env", "raw-docs", ".creds", "agent-home", ".agentos"}),
+            f"Private file: {name}")
+    text = data.decode("utf-8", errors="ignore")
+    require(not SECRET.search(text), f"Potential hardcoded secret in {name}")
+    require(not USER_HOME.search(text), f"Hardcoded user home in {name}")
+    for regex in (r"[a-zA-Z0-9]+", r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*"):
+        for token in set(re.findall(regex, text)):
+            require(hashlib.sha256(token.lower().encode()).hexdigest() not in FORBIDDEN_TOKEN_SHA256,
+                    f"Forbidden proprietary token in {name}")
 
 
 def verify_source(source: tarfile.TarFile, version: str) -> None:
@@ -69,6 +101,8 @@ def verify(directory: Path) -> None:
             require(not set(parts).intersection({".env", ".git", ".beads", ".creds", ".venv", "__pycache__"}),
                     f"Private member {name}")
             require(not name.endswith((".sqlite", ".pyc", "gemini-api-curl-example.txt")), f"Private file {name}")
+        for member in binary.infolist():
+            check_public_file(member.filename, binary.read(member))
         for template in (root / "templates").glob("*.example.*"):
             require(binary.read(f"agentos/templates/{template.name}") == template.read_bytes(), template.name)
         require(not any(p.startswith(("scripts/", "toolbox/")) for p in binary.namelist()),

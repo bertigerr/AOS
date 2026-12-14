@@ -143,8 +143,7 @@ def test_telegram_idle_delivery_no_repeated_spawn_or_recipient_change(tmp_path: 
             poller(43).poll_once(rt)
         from agentos_adapters.telegram import decide, held
 
-        with pytest.raises(TelegramError, match="held"):
-            poller(42).poll_once(rt)
+        assert poller(42).poll_once(rt) == 0
         pending = held(rt.db)[0]
         decide(rt.db, 42, pending["event"], pending["proof"], "retry", risk=True)
         assert poller(42).poll_once(rt) == 1

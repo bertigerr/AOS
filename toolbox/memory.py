@@ -45,8 +45,6 @@ class Ledger:
         self.scrub = node_scrubber(cfg).scrub
 
     def _guard(self) -> None:
-        if not index.recovered(self.cfg.home):
-            raise ValueError("Test recovery before enabling memory")
         if self.cfg.security.bash_mode == "host_unsandboxed" or self.cfg.security.trusted_local_workers:
             raise ValueError("Memory requires isolated workers")
         if self.path.parent.is_symlink():

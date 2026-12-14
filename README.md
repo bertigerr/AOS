@@ -30,7 +30,10 @@ python3.12 -m venv .venv
 python -m pip install --no-index --no-deps ./agentos-0.2.0rc1-py3-none-any.whl
 agentos --version
 agentos init
+agentos diagnose
 ```
+
+`agentos diagnose` checks the local configuration, key availability, running owner, context binding, worker profiles and pending approvals without starting the service or calling a provider. It exits nonzero for blockers such as an unset API key. Run it in the service environment; it cannot verify remote access or sandbox availability.
 
 The default home is `~/.agentos`. Set `AGENTOS_HOME` in every terminal to use a different node. Run `init` again to create missing files without replacing your identity or config. Keep separate homes for separate trust domains. Every client of a home shares its conversation and mounted workbenches.
 
@@ -82,8 +85,9 @@ Watches compare scrubbed UTF-8 files of at most 16,000 bytes. They report unavai
 
 ## Recipient, ledger and stopped turns
 
-A new node pins its first configured destination. Changing route, credential identity, security policy or mounts does
-not authorize forwarding an active prefix. Stop the owner, inspect `agentos context` and review the endpoint, identity,
+A new node pins its first configured provider, endpoint, model and credential. Local tool or mount changes no longer
+invalidate the conversation. Older bindings need a one-time review when upgrading. After a destination change,
+stop the owner, inspect `agentos context` and review the endpoint, identity,
 index and global state before `agentos context --authorize EPOCH:DIGEST`. This authorizes those inputs in a **new**
 epoch, not the previous conversation or private recall. A restored node or an older unbound snapshot requires review.
 A stopped or paused turn is not completion. Inspect the last confirmed action before retrying. For partial file
@@ -102,7 +106,7 @@ delivery. The original calendar window remains attached to a hold; no TTL releas
 
 Configure `[channels.telegram]` with `enabled = true`, the owner's positive `allowed_user_id` and a private `bot_token_ref`. Launch `agentos up` or its Telegram-required variant `agentos telegram`. Use a dedicated bot and private chat. Only updates with matching sender and chat IDs are accepted. A node pins its first Telegram owner. Create a separate home for a different owner.
 
-Jobs launched through Telegram return to that owner. CLI jobs stay local. The outbox remembers sent chunks and advances the update offset after delivery. A network failure after Telegram accepts a message but before local acknowledgement can duplicate that chunk. Ambiguous sends are held **before** transport. Stop the owner and run `agentos reconcile` locally. For the first pending item, pass `--owner USER --event EVENT --proof PROOF --decision confirm` only with independent evidence, or `--decision cancel` to abandon it. An explicit `--decision retry --accept-duplicate-risk` can duplicate an unknown delivery but does not rerun the model or job. Do not reconnect a restored channel before reviewing holds. A successful send confirms API acceptance, not that a person read it.
+Telegram jobs return to their owner. CLI jobs stay local. The outbox remembers sent chunks. If an acknowledgement is lost, only that delivery is held. Polling can advance past its recorded input without repeating the job. Inspect `agentos reconcile` locally, even while the service is running. Select any held item with `--owner USER --event EVENT --proof PROOF`. Add `--decision confirm` only with independent evidence, or `--decision cancel` to abandon it. An explicit `--decision retry --accept-duplicate-risk` can duplicate an unknown delivery but does not rerun the model or job. Review holds before reconnecting a restored channel.
 
 ## Worker configuration and approval
 
@@ -140,12 +144,12 @@ For idempotent work, an explicit `resume_cmd` may use `{sid}` and `{prompt}`. Fa
 | Situation | Operator action |
 | --- | --- |
 | Worker asks a question | `agentos resume task_0001 "Use the signed specification"` |
-| Worker asks for approval | Run `agentos review task_0001`. Inspect the task files and request. Run `agentos approve task_0001 REVISION` before expiry only if acceptable. |
+| Worker asks for approval | Inspect `agentos review task_0001` and the task files, then use `agentos approve task_0001` to resume once. |
 | Reject or cancel a worker | `agentos kill task_0001` |
-| ROOT asks for approval | Its whole tool batch pauses. `agentos dismiss` discards the request and releases the hold. Give a fresh instruction for any subsequent work. |
+| ROOT asks for approval | The current batch stops. Nothing is queued for approval. Give a fresh instruction; other tasks remain available. |
 | Interrupted or uncertain | Inspect `agentos ps`, `agentos inbox`, the task copy and any external system before submitting new work. |
 
-Approval permits one resumption of a reviewed worker revision. It does not enforce the semantics of arbitrary external actions. It cannot undo work already performed. Keep external effects behind independently controlled tools.
+Approval resumes the currently blocked worker, not a frozen revision of its files. It does not enforce the semantics of arbitrary external actions. It cannot undo work already performed. Keep external effects behind independently controlled tools.
 
 ## Operating boundaries
 
@@ -229,10 +233,7 @@ Inside are `RECOVERY.md`, `manifest.json`, `checksums.sha256`, the detached `sna
 
 ## Development and release verification
 
-A small trusted core is a design constraint, not a reason to compress Python.
-3,000 kernel lines is a review reference. CI reports physical lines and checks
-any growth against the documented decisions in [ADR-10](ARCHITECTURE.md#adr-10-проверяемый-размер-доверенного-кода).
-The same growth review applies independently to the 4,500-line reference for all of `src/`.
+Keep the kernel small and stdlib-only. Clean-room checks cover the Git index, tracked edits and the release wheel.
 
 ```bash
 uv sync --frozen --python 3.12

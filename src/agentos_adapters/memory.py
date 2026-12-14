@@ -150,8 +150,8 @@ def boundary(value: object, upper: bool) -> str:
 
 def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = None,
            scrubber: SecretScrubber | None = None) -> str:
-    if not recovered(cfg.home):
-        raise ValueError("Test recovery before enabling memory")
+    if cfg.security.bash_mode == "host_unsandboxed" or cfg.security.trusted_local_workers:
+        raise ValueError("Memory requires isolated workers")
     name = worker if worker is not None else args.get("workbench", "global")
     if not isinstance(name, str) or args.get("workbench", name) != name or (worker and name == "global"):
         raise ValueError("Scope mismatch")

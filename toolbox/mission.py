@@ -97,11 +97,10 @@ def observe(cfg: KernelConfig, db: sqlite3.Connection) -> Row:
         "SELECT d.event_id,d.body,q.source FROM deliveries d JOIN inbox_queue q ON q.id=d.event_id "
         "WHERE d.target IN ('web','cli') AND (q.priority>1 OR d.body LIKE '[kernel:%' "
         "OR d.body LIKE 'Turn interrupted%') ORDER BY d.event_id DESC LIMIT 20")]
-    hold = db.execute("SELECT value FROM kernel_meta WHERE key='approval_hold'").fetchone()
     grant = db.execute("SELECT value FROM kernel_meta WHERE key=?", (f"focus:{epoch}",)).fetchone()
     pending = db.execute("SELECT COUNT(*) FROM inbox_queue WHERE status IN ('PENDING','PROCESSING','DISPATCHING')")
     return dict(version=__version__, node=cfg.node.name, model=cfg.root.model, epoch=epoch, ctx=active["last_ctx_pct"],
-                hit=active["last_kv_hit_pct"], messages=messages[::-1], inbox=inbox, hold=hold[0] if hold else "",
+                hit=active["last_kv_hit_pct"], messages=messages[::-1], inbox=inbox,
                 pending=pending.fetchone()[0], private=memory.seen(cfg.home, epoch).exists(),
                 focus=grant[0].partition(":")[0] if grant else "")
 
@@ -193,8 +192,6 @@ class Panel:
             pid = field(data["pid"], 128)
             answer = data.get("answer", "")
             return self.call(lambda: rt.procmgr.control(pid, cmd, answer, operator=True))
-        if cmd == "dismiss":
-            return self.call(lambda: rt.db.set_meta("approval_hold", ""))
         if cmd == "identity":
             return self.call(lambda: control.save(rt, data))
         if cmd == "history":
@@ -249,7 +246,7 @@ class Panel:
                 except FAILURES as exc:
                     self.health["backup"] = f"Delayed: {type(exc).__name__}"
                 backup_at = now + 60
-            if not self.remember or now < index_at or not memory.recovered(self.cfg.home):
+            if not self.remember or now < index_at:
                 continue
             index_at = now + 10
             try:

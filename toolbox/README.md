@@ -33,7 +33,7 @@ nodes refuse host shell access and trusted local workers. Keep the node, all
 mounts, keys and backup directories separate. Host broker skills are trusted
 code: review them and do not give them backup, key or memory access.
 
-## Continuity first
+## Optional backup and recovery setup
 
 1. Obtain a separate verified public RSA certificate and corresponding
    owner-only PEM key per node. Keep two protected copies of the key offline,
@@ -139,7 +139,8 @@ Never count a schedule, the live node, or two folders on one disk as independent
 
 ## Memory and reflection
 
-A successful local **vault drill** gates long-term indexing. Set `--memory`
+Local memory does not require enrollment or a recovery drill. Until you have tested
+recovery, do not rely on being able to restore it. Set `--memory` alongside `--mission`
 for idle indexing/reflection; neither installation nor plain chat classifies
 historical messages. Use **Identity → Record episode** or pass JSON on stdin.
 Choose a real scope (`global` is reserved for explicitly global evidence) and
@@ -200,7 +201,7 @@ JSON
 - Engines stages ROOT changes for restart. New keys are write-only private
   files; retire superseded keys separately. **Test cache** asks for confirmation
   before two potentially billable calls using synthetic context, not history.
-- Approvals resume only the exact reviewed worker revision. Pause stops a
+- Approval resumes a currently blocked worker once, without checking file revisions. Pause stops a
   live CLI process tree on Linux without extending its deadline. Quarantine
   is read-only. Promotion of skills belongs to Stage 4.
 - For local cron ingress, create `$AGENTOS_HOME/triggers.toml` (0600) with

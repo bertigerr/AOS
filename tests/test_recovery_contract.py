@@ -24,7 +24,24 @@ def authorize(rt: KernelRuntime) -> None:
     rt.mmu.authorize(f"{rt.mmu.epoch_id}:{rt.config.recipient()}")
 
 
-@pytest.mark.parametrize("drift", ["url", "model", "credential", "legacy", "policy"])
+def test_local_policy_and_mount_changes_keep_the_same_recipient(tmp_path: Path) -> None:
+    home = init_agentos_home(tmp_path / "home").home
+    llm = _ScriptedLLM([OK, OK])
+    with KernelRuntime.open(home, llm=llm) as rt:
+        rt.handle_user_message("remember-orchid")
+        prefix = rt.mmu.zone_a, rt.mmu.zone_b
+    path = home / "kernel.toml"
+    wb = tmp_path / "demo"
+    wb.mkdir()
+    path.write_text(path.read_text().replace('bash_mode = "disabled"', 'bash_mode = "bwrap"')
+                    .replace("[mounts]", f'[mounts]\ndemo = "{wb}"'))
+    with KernelRuntime.open(home, llm=llm) as rt:
+        rt.handle_user_message("continue")
+        assert (rt.mmu.zone_a, rt.mmu.zone_b) == prefix
+        assert "remember-orchid" in repr(llm.requests[-1])
+
+
+@pytest.mark.parametrize("drift", ["url", "model", "credential", "legacy"])
 def test_full_request_recipient_and_rotation(tmp_path: Path, drift: str, monkeypatch: pytest.MonkeyPatch) -> None:
     home = init_agentos_home(tmp_path / "home").home
     llm = _ScriptedLLM([OK, OK, OK])
@@ -43,8 +60,7 @@ def test_full_request_recipient_and_rotation(tmp_path: Path, drift: str, monkeyp
             snap.write_text(json.dumps(doc))
         else:
             old, new = {"url": ('base_url = ""', 'base_url = "https://local.invalid"'),
-                        "model": ("claude-sonnet-4-5", "new-model"),
-                        "policy": ('bash_mode = "disabled"', 'bash_mode = "bwrap"')}[drift]
+                        "model": ("claude-sonnet-4-5", "new-model")}[drift]
             path.write_text(path.read_text().replace(old, new))
         if drift != "legacy":
             with pytest.raises(ContextDenied):
@@ -226,9 +242,9 @@ def test_restore_telegram_held_then_next_once(tmp_path: Path, interrupt: bool) -
         item = held(rt.db)[0]
         assert item["update"] == "41" and item["status"] == "unknown"
         assert before["proof"] != item["proof"]
-        with pytest.raises(TelegramError, match="held"):
-            poller.poll_once(rt)
-        assert sent == ["41"] and polls == [0]
+        assert poller.poll_once(rt) == 1
+        assert sent == ["41", "42"] and len(polls) == 2
+        assert held(rt.db) == [item]
         for owner, proof, decision in [(56, item["proof"], "cancel"), (55, before["proof"], "confirm"),
                                        (55, item["proof"], "retry")]:
             with pytest.raises(ValueError):
@@ -236,6 +252,6 @@ def test_restore_telegram_held_then_next_once(tmp_path: Path, interrupt: bool) -
         decide(rt.db, 55, item["event"], item["proof"], "confirm")
         with pytest.raises(ValueError):
             decide(rt.db, 55, item["event"], item["proof"], "confirm")
-        assert poller.poll_once(rt) == 1 and poller.poll_once(rt) == 0
+        assert poller.poll_once(rt) == 0
         assert sent == ["41", "42"] and len(llm.requests) == 2
         assert rt.db.get_meta("telegram_update_offset") == "43"

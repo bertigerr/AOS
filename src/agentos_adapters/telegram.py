@@ -7,13 +7,15 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from agentos.config import TelegramConfig, resolve_secret_ref
-from agentos.daemon import KernelRuntime
 from agentos.db import KernelDB, digest, utc_now_iso
 from agentos.llm import LLMError, TransportFn, stdlib_http_transport
+
+if TYPE_CHECKING:
+    from agentos.daemon import KernelRuntime
 
 MAX_TELEGRAM_TEXT_LEN = 4000
 OFFSET_META_KEY = "telegram_update_offset"
@@ -75,10 +77,9 @@ def held(db: KernelDB) -> list[dict[str, Any]]:
 def decide(db: KernelDB, owner: int, event: int, proof: str, decision: str, *, risk: bool = False) -> None:
     with db.conn:
         db.conn.execute("BEGIN IMMEDIATE")
-        pending = held(db)
-        if not pending or pending[0]["event"] != event or pending[0]["proof"] != proof:
-            raise ValueError("Stale decision; inspect held deliveries in order")
-        item = pending[0]
+        item = next((row for row in held(db) if row["event"] == event), None)
+        if not item or item["proof"] != proof:
+            raise ValueError("Stale decision; inspect held deliveries again")
         if owner <= 0 or str(owner) != item["owner"]:
             raise ValueError("Wrong owner")
         target = f"telegram:{owner}"
@@ -191,8 +192,6 @@ class TelegramPoller:
             runtime.db.set_meta("telegram_owner", str(chat_id))
         elif owner != str(chat_id):
             raise TelegramError("Telegram owner changed. Use a separate home.")
-        if pending := held(runtime.db):
-            raise TelegramError(f"Delivery held: event {pending[0]['event']}. Run agentos reconcile locally")
         runtime.pump()
         handled = self._flush(runtime)
         offset = int(runtime.db.get_meta(OFFSET_META_KEY) or 0)
@@ -223,8 +222,13 @@ class TelegramPoller:
                 continue
             source = f"tg:{chat_id}:{upd_id}"
             prior = runtime.db.conn.execute(
-                "SELECT id,status FROM inbox_queue WHERE source=? LIMIT 1", (source,)
+                "SELECT q.id,q.status,d.target FROM inbox_queue q LEFT JOIN deliveries d ON d.event_id=q.id "
+                "WHERE q.source=? LIMIT 1", (source,)
             ).fetchone()
+            # The input is durable. A held output is resolved locally, never by replaying the input.
+            if prior and (prior["status"].startswith("HELD:") or prior["target"] == f"held:telegram:{chat_id}"):
+                _advance_offset(runtime, upd_id + 1)
+                continue
             if prior is None:
                 payload = {"channel": f"telegram:{chat_id}", "text": runtime.scrubber.scrub(user_text)}
                 eid = runtime.db.enqueue_inbox(

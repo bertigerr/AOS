@@ -29,7 +29,11 @@ entity
 - **1 — ChatGPT:** open the displayed link on this computer, confirm **AgentOS** and choose a model number in the terminal. Requires OpenSSL 3 and an eligible account. Uses your [plan limits](https://chatgpt.com/settings/usage), not your ChatGPT history.
 - **2–4 — OpenAI, Anthropic or Gemini API:** enter a model ID and your API key at the hidden prompt. The key is saved locally in a private file. API calls are billed separately. Prefer an environment variable? See [manual API setup](#api-key-setup).
 
-Chat opens automatically. Try **“Help me plan three dinners for two.”** Type `/quit` to exit. Run `entity setup` to reconnect or `entity diagnose` to troubleshoot. Your data lives in `~/.agentos` by default.
+**Personalize Entity.** On the first standalone terminal chat (also after upgrading an existing profile), use ↑/↓ or Tab to move, ←/→ to choose EN/RU and gender, then enter a name (up to 8 Latin letters including optional hyphens, e.g. `Eva-Lyn`). Leave it blank for a local suggestion. Esc on this screen skips setup. The optional five-question brief accepts a nickname in any language. Press Space to mark multiple goals, Enter to continue or Esc to skip a question.
+
+Confirm to save and request a greeting. The wizard itself makes no model calls. Your preferences in `identity/SOUL.md` and `identity/USER.md` are part of the context sent to your model. Use `/settings` in standalone chat to change them or repeat the brief. Changes start a new epoch without deleting the chat archive.
+
+Try **“Help me plan three dinners for two.”** Type `/quit` to exit. Run `entity setup` to reconnect or `entity diagnose` to troubleshoot. Your data lives in `~/.agentos` by default.
 
 **Update:** stop Entity, back up your data and repeat the install command. **Uninstall the CLI** without deleting your assistant data:
 
@@ -65,7 +69,13 @@ entity
 - **1 — ChatGPT.** Откройте ссылку из терминала в браузере на этом же компьютере. Проверьте название **AgentOS**, подтвердите доступ, вернитесь в терминал и введите номер модели. Нужны OpenSSL 3 и подходящий аккаунт ChatGPT.
 - **2, 3 или 4 — API OpenAI, Anthropic или Gemini.** Укажите идентификатор модели и ключ провайдера. При вводе ключ не отображается. Он сохранится в закрытом файле на вашем компьютере. Запросы оплачиваются отдельно от подписки ChatGPT.
 
-**4. Напишите в открывшемся чате:** «Предложи три простых ужина на двоих и составь список покупок». Для выхода введите `/quit`. **Завтра просто запустите `entity`** из любой папки. Для повторной настройки есть `entity setup`.
+**4. Настройте Entity.** При первом запуске чата в отдельном терминале, в том числе после обновления, выберите язык и пол стрелками ←/→. Переключайтесь между полями через ↑/↓ или Tab. Введите имя латиницей (до 8 символов вместе с дефисами, например `Eva-Lyn`) или оставьте поле пустым для автоматического выбора. Esc на первом экране пропустит настройку.
+
+Дальше — необязательный бриф из пяти вопросов. Своё имя можно написать по-русски. Пробел отмечает несколько целей, Enter подтверждает выбор, Esc пропускает вопрос. До подтверждения сохранения мастер не обращается к модели. При подтверждении Entity запросит приветствие. Настройки из `identity/SOUL.md` и `identity/USER.md` передаются модели вместе с контекстом чата.
+
+В локальном чате без запущенного сервиса команда `/settings` позволяет изменить настройки или пройти бриф заново. Изменения начинают новую сессию с сохранением архива.
+
+**5. Напишите в чате:** «Предложи три простых ужина на двоих и составь список покупок». Для выхода введите `/quit`. **Завтра просто запустите `entity`** из любой папки. Для повторной настройки есть `entity setup`.
 
 Настройки и история хранятся в `~/.agentos`. Сообщения и контекст ассистента передаются провайдеру модели. История из ChatGPT не импортируется. Версия экспериментальная — начните без личных документов и паролей.
 

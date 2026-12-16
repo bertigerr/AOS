@@ -35,7 +35,7 @@ from entity.config import (
 from entity.daemon import HomeRuntimeLock, KernelRuntime, RuntimeBusyError
 from entity.db import KernelDB
 from entity.llm import LLMClient, LLMError
-from entity_adapters import http, telegram
+from entity_adapters import http, onboarding, telegram
 from entity_adapters.operator import COMMANDS, diagnose, operator_command, request, service_owner
 
 
@@ -161,8 +161,8 @@ def _cmd_init(home: str | None, *, stdout: TextIO) -> int:
     stdout.write(f"Return to this assistant after setup: entity chat --home {shlex.quote(str(report.home))}\n")
     return 0
 
-def _chat_input(reader: Callable[[str], str]) -> tuple[str, str]:
-    raw = reader("pilot> ")
+def _chat_input(reader: Callable[[str], str], *, ru: bool = False) -> tuple[str, str]:
+    raw = reader("Вы> " if ru else "pilot> ")
     text = raw.strip()
     # A multiline paste is one message, even if its first line looks like a local command.
     return text, "" if "\n" in raw or "\r" in raw else text
@@ -209,7 +209,9 @@ def run_chat_cli(
                         return 0
                     if command in {"/quit", "/exit"}:
                         return 0
-                    if command == "/status":
+                    if command == "/settings":
+                        stdout.write("Stop the service and run entity locally to edit settings.\n")
+                    elif command == "/status":
                         request(cfg, "status", {}, stdout)
                     elif command == "/rotate" or command.startswith("/rotate "):
                         request(cfg, "hot_rotate", {"note": line.removeprefix("/rotate").strip()}, stdout)
@@ -230,15 +232,30 @@ def run_chat_cli(
             stdout.write(f"{turn.reply_text}\n")
             stderr.write(f"{rt.mmu.format_telemetry_footer()}\n")
             return int(turn.status == "stopped")
+        interactive_ui = stdin.isatty() and stdout.isatty() and input_fn is None
+        ru, greeting = False, ""
+        if interactive_ui:
+            try:
+                ru, greeting = onboarding.terminal(rt, stdin, stdout)
+            except (EOFError, KeyboardInterrupt):
+                return 0
         if rt.config.root.chatgpt_session:
-            stdout.write("Using ChatGPT plan · Manage usage: https://chatgpt.com/settings/usage\n")
-        stdout.write(
-            f"AgentOS ROOT REPL (epoch={rt.mmu.epoch_id}, model={rt.config.root.model}) "
-            "— /status, /rotate [note], /quit\n"
-        )
+            label = "Тариф ChatGPT · Расход" if ru else "Using ChatGPT plan · Manage usage"
+            stdout.write(f"{label}: https://chatgpt.com/settings/usage\n")
+        label = "Чат Entity · модель" if ru else "AgentOS ROOT REPL · model"
+        stdout.write(f"{label}={rt.config.root.model} — /settings, /status, /rotate, /quit\n")
         while True:
             try:
-                line, command = _chat_input(reader)
+                if greeting:
+                    line, command, greeting = greeting, "", ""
+                else:
+                    line, command = _chat_input(reader, ru=ru)
+                if command == "/settings":
+                    if interactive_ui:
+                        ru, _ = onboarding.terminal(rt, stdin, stdout, settings=True)
+                    else:
+                        stderr.write("/settings requires an interactive terminal.\n")
+                    continue
             except (EOFError, KeyboardInterrupt):
                 stdout.write("\n")
                 return 0

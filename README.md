@@ -35,7 +35,7 @@ Confirm to save and request a greeting. The wizard itself makes no model calls. 
 
 Try **“Help me plan three dinners for two.”** Type `/quit` to exit. Run `entity setup` to reconnect or `entity diagnose` to troubleshoot. Your data lives in `~/.agentos` by default.
 
-**Update:** stop Entity, back up your data and repeat the install command. **Uninstall the CLI** without deleting your assistant data:
+**Update:** run `entity update --check`, stop Entity, then run `entity update` for the latest stable release. See [updates and rollback](#updates-and-rollback). **Uninstall the CLI** without deleting your assistant data:
 
 ```bash
 UV_TOOL_DIR="$HOME/.local/share/entity/tools" uv tool uninstall agentos
@@ -80,6 +80,22 @@ entity
 Настройки и история хранятся в `~/.agentos`. Сообщения и контекст ассистента передаются провайдеру модели. История из ChatGPT не импортируется. Версия экспериментальная — начните без личных документов и паролей.
 
 </details>
+
+## Updates and rollback
+
+For `install.sh` installations, interactive chat/setup checks GitHub for a new stable version in the background at most once a day. Set `ENTITY_NO_UPDATE_CHECK=1` to disable this. It never installs automatically. Older installations without `entity update` need one more run of `install.sh` first.
+
+```bash
+entity update --check           # check only, no installation
+entity update                   # latest stable GitHub Release, never downgrade automatically
+entity update --version 0.2.3   # example: a specific published release
+entity update --channel dev     # explicitly install the current main commit
+entity update --rollback        # previous installation, keep current history
+```
+
+Stop all Entity processes first and restart them afterwards. The installation is shared by your profiles. Only the selected home (`--home` or `AGENTOS_HOME`) is locked, backed up and migrated. Entity keeps one private copy of the previous tool and that home's SQLite database in `~/.local/share/entity/previous`. Failed installation or migration triggers recovery. Settings, secrets and workbenches stay in place. If the previous version cannot read the new schema, `entity update --rollback --restore-db` **replaces the database with its pre-update snapshot**, discarding newer history from the active profile. It cannot undo external actions. Keep independent backups.
+
+**Обновление:** `entity update --check` только проверяет версию. Закройте все процессы Entity, выполните `entity update` и запустите Entity снова. Если стабильного релиза ещё нет, переход на `main` возможен только явно: `entity update --channel dev`. Команда `entity update --rollback` сохраняет текущую историю. Флаг `--restore-db` дополнительно возвращает БД к снимку до обновления — более поздние записи исчезнут из активного профиля.
 
 ## API key setup
 
@@ -395,6 +411,8 @@ uv sync --frozen --python 3.12
 uv build --out-dir dist
 .venv/bin/python scripts/verify_release.py dist
 ```
+
+For stable updates, publish the verified `agentos-X.Y.Z-py3-none-any.whl` and `SHA256SUMS` together on the GitHub Release tagged `vX.Y.Z`. The updater checks the wheel against this manifest; dev builds use a pinned GitHub commit instead.
 
 The release check installs the wheel offline in a temporary environment, compares the seeded templates, runs a deterministic worker and verifier through the installed service and emits `SHA256SUMS`. Run the namespace test on a Linux host with bubblewrap and user namespaces enabled. A skipped isolation test leaves that host unverified.
 

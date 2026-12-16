@@ -43,6 +43,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="entity", description="AgentOS supervisor CLI")
     parser.add_argument("--version", action="version", version=f"entity {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+    update = sub.add_parser("update", help="Check, install or roll back an Entity update")
+    update.add_argument("--home")
+    update.add_argument("--check", action="store_true", help="Check only; do not install")
+    target = update.add_mutually_exclusive_group()
+    target.add_argument("--channel", choices=("stable", "dev"), help="Latest stable release (default) or main")
+    target.add_argument("--version", help="Install a specific published version, e.g. 0.2.3")
+    target.add_argument("--rollback", action="store_true", help="Return to the previous installation")
+    update.add_argument("--restore-db", action="store_true", help="Also revert SQLite history with --rollback")
     sub.add_parser("setup", help="Connect a model interactively, then open chat").add_argument("--home")
     sub.add_parser("init", help="Initialize $AGENTOS_HOME and probe worker harnesses").add_argument(
         "--home", default=None)
@@ -517,6 +525,14 @@ def _run(argv: Sequence[str] | None = None) -> int:
             connected = bool(root and resolve_secret_ref(root.api_key_ref, required=False))
         words = ["chat" if connected else "setup"]
     args = parser.parse_args(words)
+    if args.command == "update":
+        from entity_adapters.updater import run
+
+        return run(args, resolve_agentos_home(args.home))
+    if args.command in {"chat", "setup"} and sys.stdin.isatty() and sys.stderr.isatty():
+        from entity_adapters.updater import notify
+
+        notify()
     if args.command == "setup":
         if not sys.stdin.isatty():
             raise ValueError("Run entity setup in an interactive terminal")

@@ -1,6 +1,6 @@
 .PHONY: test
 
-# Daily pre-MVP run. CI and pre-commit still run the entire suite.
+# Optional pre-MVP smoke suite, not a commit or push requirement.
 test:
 	.venv/bin/pytest -rs tests/test_clean_room.py tests/test_init_and_db.py \
 		tests/test_cli_and_telegram.py tests/test_mmu.py tests/test_turn_safety.py \

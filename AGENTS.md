@@ -29,14 +29,17 @@ This repository uses **bd (`beads` v1.4+)** for dependency-aware issue tracking 
 - Claim active work with `bd update <id> --claim`, add discovered subtasks with `bd create`, and close verified work with `bd close <id>` + `bd export -o .beads/issues.jsonl`.
 - Keep `--actor bertigerr` (configured in `.beads/config.yaml`) so `.beads/issues.jsonl` remains 100% Clean-Room.
 
-## 4. Mandatory Pre-Commit Quality Gates
-For daily pre-MVP work, run the affected tests or `make test` (core smoke suite). Run tests for affected features outside that suite explicitly.
-Every commit MUST pass all three checks with zero errors or warnings:
-```bash
-.venv/bin/ruff check .
-.venv/bin/mypy --strict src tests scripts toolbox
-.venv/bin/pytest -v
-```
+### Parallel sessions
+- Use one Git worktree and one `feature/<topic>` branch per active session. Reserve the primary `main` checkout for the integration session. Before editing, check `git worktree list` and `git status -sb`; stop if the directory or branch belongs to another session.
+- Start new work from updated `main`: `git worktree add -b feature/<topic> ../AOS-<topic> main`. Open the session **in that directory** and run `uv sync --frozen` there. Do not copy `.env`, credentials or another worktree's virtual environment.
+- Stage only the task's files or hunks. Worktrees share refs, stashes and the beads database, not the index. Never switch, clean, reset or stash another session's work. Coordinate changes to shared files and review the beads export before staging it.
+- Hand off the branch, commit and scoped test results. Only the integration session merges into `main` and pushes it after fetching `origin/main`. Do not force-push. Remove a worktree only after its owner confirms handoff and it is clean and merged.
+
+## 4. Verification policy (including commits, pushes and releases)
+- Documentation-only edits: no tests.
+- Other changes: run only checks affected by the change. Select specific pytest cases or modules and scope lint, type and build checks to the affected code. Do not run `make test` by default.
+- Run the full suite only on the owner's explicit request for that run. Permission to commit, push or publish is not permission to run it. This includes manual CI dispatch and Forge operations that invoke the full suite.
+- On non-documentation pushes and pull requests, CI checks the changed repository's clean-room boundary. Run the affected feature tests locally.
 
 ## 5. Project state tracking
 - Always update `STATE.md` at the end of every turn.
@@ -45,4 +48,4 @@ Every commit MUST pass all three checks with zero errors or warnings:
 ## 6. Engineering & Stage-Proportional Hardening.
 
 - **Velocity Over Defense-in-Depth by Default:** Unless the domain (payments, health, regulated PII, auth infra) or user explicitly requires enterprise hardening, keep zero-overhead hygiene (framework defaults, parameterized queries, secrets out of code, basic authn/authz at external boundaries) and skip heavy controls (granular RBAC, KMS/Vault, mTLS, audit trails, custom crypto, compliance scaffolding) until requested.
-- **Execution Verification:** Run relevant tests, linters, or builds after edits; never alter tests or stub out failing paths merely to mask broken behavior.
+- **Execution Verification:** Follow Section 4 after edits; never alter tests or stub out failing paths merely to mask broken behavior.

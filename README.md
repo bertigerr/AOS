@@ -399,7 +399,9 @@ Inside are `RECOVERY.md`, `manifest.json`, `checksums.sha256`, the detached `sna
 
 ## Development and release verification
 
-For daily work in the checkout, run `make test` after `uv sync --frozen`. This checks startup, chat, epoch state, tool safety, budget enforcement, recovery and worker isolation. Run tests for any other affected features directly. CI and pre-commit use the full suite below.
+Documentation-only changes need no tests. Otherwise run only the affected checks locally, for example `.venv/bin/pytest tests/test_init_and_db.py` for initialization changes. Pushes and pull requests with non-documentation changes run the repository clean-room check.
+
+The full verification below is **only for an explicit request from the project owner**. It can also be started manually in GitHub Actions → Test and package → Run workflow.
 
 Keep the kernel small and stdlib-only. Clean-room checks cover the Git index, tracked edits and the release wheel.
 

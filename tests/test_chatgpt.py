@@ -136,6 +136,19 @@ def login(home: Path, *args: str) -> Path:
     return session
 
 
+def test_interactive_plan_setup_and_resume(setup: tuple[Path, Provider], monkeypatch: pytest.MonkeyPatch) -> None:
+    home, fake = setup
+    monkeypatch.setenv("AGENTOS_HOME", str(home))
+    monkeypatch.delenv("AGENTOS_ROOT_API_KEY")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    answers = iter(["1", "1", "/quit", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    assert main([]) == 0
+    assert KernelConfig.load(home).root.chatgpt_session is not None
+    assert main([]) == 0
+    assert not fake.calls
+
+
 def test_plan_first_chat_and_tool_round_trip(setup: tuple[Path, Provider], capsys: pytest.CaptureFixture[str]) -> None:
     home, fake = setup
     path = login(home)

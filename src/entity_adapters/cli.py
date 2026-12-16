@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import getpass
 import hashlib
 import json
 import secrets
@@ -13,6 +14,7 @@ import sqlite3
 import sys
 import time
 import uuid
+import warnings
 from collections.abc import Callable, Sequence
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -27,6 +29,8 @@ from entity.config import (
     edit_root_settings,
     init_agentos_home,
     mount_workbench,
+    resolve_agentos_home,
+    resolve_secret_ref,
 )
 from entity.daemon import HomeRuntimeLock, KernelRuntime, RuntimeBusyError
 from entity.db import KernelDB
@@ -39,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="entity", description="AgentOS supervisor CLI")
     parser.add_argument("--version", action="version", version=f"entity {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("setup", help="Connect a model interactively, then open chat").add_argument("--home")
     sub.add_parser("init", help="Initialize $AGENTOS_HOME and probe worker harnesses").add_argument(
         "--home", default=None)
     plan = sub.add_parser("chatgpt", help="Connect a ChatGPT plan directly to ROOT (no API key)")
@@ -153,6 +158,7 @@ def _cmd_init(home: str | None, *, stdout: TextIO) -> int:
         stdout.write("Detected worker harnesses:\n")
         for name, binary_path in report.detected_harnesses.items():
             stdout.write(f"  - {name}: {binary_path or 'not found'}\n")
+    stdout.write(f"Return to this assistant after setup: entity chat --home {shlex.quote(str(report.home))}\n")
     return 0
 
 def _chat_input(reader: Callable[[str], str]) -> tuple[str, str]:
@@ -432,9 +438,74 @@ def _chatgpt(cfg: KernelConfig, action: str, model: str, account: str) -> None:
           "No inference requested. Run entity diagnose; changed recipients need a fresh context grant.")
 
 
+def _setup(home: Path) -> bool:
+    lock = HomeRuntimeLock.acquire(home, owner="setup")
+    try:
+        if not (home / "kernel.toml").exists():
+            init_agentos_home(home)
+        cfg = KernelConfig.load(home)
+        print(f"Welcome to Entity · {home}\n"
+              "Messages and assistant context go to the provider you choose.\n"
+              "  1. Sign in with ChatGPT (eligible plans)\n"
+              "  2. OpenAI API key\n  3. Anthropic API key\n  4. Google Gemini API key\n"
+              "API keys use separate billing. Press Enter to quit without connecting.")
+        choice = input("Choose [1-4]: ").strip()
+        if not choice:
+            return False
+        if choice == "1":
+            _chatgpt(cfg, "login", "", "")
+        else:
+            providers = {"2": "openai_compat", "3": "anthropic", "4": "gemini"}
+            if choice not in providers:
+                raise ValueError("Run entity setup and choose a number from 1 to 4")
+            config = home / "kernel.toml"
+            original = config.read_text()
+            model = input("Model ID from your provider: ").strip()
+            if not model or not model.isprintable():
+                raise ValueError("A model ID is required")
+            path = home / "runtime" / (secrets.token_hex(16) + ".key")
+            text = edit_root_settings(home, original, dict(provider=providers[choice], model=model,
+                                      base_url="", chatgpt_account="", api_key_ref="file://" + str(path)))
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                try:
+                    key = getpass.getpass("API key (hidden; saved in a private file on this computer): ").strip()
+                except getpass.GetPassWarning:
+                    raise ValueError("Cannot hide key input. Use an interactive terminal.") from None
+            if not key or not key.isprintable():
+                raise ValueError("Invalid API key")
+            if config.read_text() != original:
+                raise ValueError("Configuration changed during setup; try again")
+            atomic_write_text(path, key)
+            atomic_write_text(config, text)
+        print(f"Next time: entity chat --home {shlex.quote(str(home))}" if home != resolve_agentos_home(None)
+              else "Next time: entity")
+        return True
+    except EOFError:
+        return False
+    finally:
+        lock.release()
+
+
 def _run(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    words = list(sys.argv[1:] if argv is None else argv)
+    if not words and sys.stdin.isatty():
+        home = resolve_agentos_home(None)
+        root = KernelConfig.load(home).root if (home / "kernel.toml").exists() else None
+        if root and root.chatgpt_session:
+            saved = root.chatgpt_session
+            connected = saved.exists() and bool(http.registration(saved).get("refresh_token"))
+        else:
+            connected = bool(root and resolve_secret_ref(root.api_key_ref, required=False))
+        words = ["chat" if connected else "setup"]
+    args = parser.parse_args(words)
+    if args.command == "setup":
+        if not sys.stdin.isatty():
+            raise ValueError("Run entity setup in an interactive terminal")
+        if not _setup(resolve_agentos_home(args.home)):
+            return 0
+        args = parser.parse_args(["chat"] + (["--home", args.home] if args.home else []))
     if args.command == "chatgpt":
         cfg = KernelConfig.load(args.home)
         lock = None if args.action == "status" else HomeRuntimeLock.acquire(cfg.home, owner="chatgpt")

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sqlite3
+import sys
 import tomllib
 from pathlib import Path
 
@@ -102,6 +104,37 @@ def test_first_start_guides_api_and_optional_clients_only_once(
     assert cli_main(["init", "--home", str(tmp_path / "no-tools")]) == 0
     minimal = capsys.readouterr().out
     assert "No extra tools are needed" in minimal and "/login" not in minimal
+
+
+def test_interactive_setup_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                      capsys: pytest.CaptureFixture[str]) -> None:
+    home = tmp_path / "my assistant's home"
+    monkeypatch.setenv("AGENTOS_HOME", str(home))
+    monkeypatch.delenv("AGENTOS_ROOT_API_KEY", raising=False)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    answers = iter(["", "2", "example-model", "/quit", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "local-test-value")
+    assert cli_main([]) == 0
+    assert not list((home / "runtime").glob("*.key"))
+    assert not (home / "runtime/active_epoch.json").exists()
+    assert cli_main([]) == 0
+    root = KernelConfig.load(home).root
+    assert (root.provider, root.model, root.base_url) == ("openai_compat", "example-model", "")
+    assert resolve_secret_ref(root.api_key_ref) == "local-test-value"
+    assert Path(root.api_key_ref.removeprefix("file://")).stat().st_mode & 0o777 == 0o600
+    assert "local-test-value" not in (home / "kernel.toml").read_text()
+    assert "local-test-value" not in capsys.readouterr().out
+    assert cli_main([]) == 0
+    assert "Welcome to Entity" not in capsys.readouterr().out
+    assert cli_main(["init"]) == 0
+    assert f"entity chat --home {shlex.quote(str(home))}" in capsys.readouterr().out
+
+
+def test_setup_requires_a_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert cli_main(["setup", "--home", str(tmp_path / "new")]) == 1
+    assert not (tmp_path / "new").exists()
 
 
 def test_secret_ref_resolution_blocks_raw_literals(

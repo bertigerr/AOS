@@ -1,16 +1,103 @@
 # AgentOS 0.2.0rc1
 
-> **Experimental / Pre-MVP.** Commands, configuration and storage formats may change. Start with a disposable node and test data before granting access to sensitive files or allowing commands to run.
->
-> **Installation:** The `agentos` and `entity` packages on PyPI are unrelated to this project. Use this checkout with `uv sync --frozen` or [install a wheel](#install) built from this repository.
+**[По-русски: как установить и начать чат](#первый-запуск)** · [Quick start](#quick-start) · [Telegram](#telegram) · [Architecture](ARCHITECTURE.md)
 
-AgentOS runs one assistant for one operator on a Linux or WSL2 node. A foreground service owns the model session, delegates work to background processes, records their results and delivers updates even after the client disconnects. It also watches small local text files for a change that unblocks a decision.
+AgentOS is a personal AI assistant you run from a terminal. Chat with it, give it background tasks or ask it to watch a file for changes. The command is called `entity`.
 
-This release targets a **single trusted operator**. Use Python 3.12+ with SQLite 3.35+ and FTS5, a local filesystem with working flock and WAL, and Linux bubblewrap for isolated CLI workers. The Python package has no runtime dependencies. The [architecture](ARCHITECTURE.md) includes the longer-term roadmap.
+Your conversation and settings live on your computer. The AI model runs at your chosen provider, which receives your messages and assistant context. This is not an offline chatbot.
 
-## Stage 3 and Forge (source distribution)
+> **Experimental / Pre-MVP.** Start with test data. Commands, configuration and storage formats may change. Do not run `pip install agentos` or `pip install entity`: both PyPI packages are unrelated.
 
-From a matching source tree, run `uv sync --frozen`, initialize a private home, then
+## Quick start
+
+**1. Install once** in a Linux terminal or Ubuntu on Windows via [WSL2](https://learn.microsoft.com/windows/wsl/install), not PowerShell:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bertigerr/AOS/main/install.sh | sh
+```
+
+The [installer](install.sh) installs [uv](https://docs.astral.sh/uv/) if missing, uses Python 3.12 and installs the CLI from GitHub `main` for your user. It may add the tools directory to your shell's `PATH`. No Git, checkout or `sudo` required.
+
+**2. Open a new terminal** and run this command, both now and next time:
+
+```bash
+entity
+```
+
+**3. Choose how to connect** on the first launch:
+
+- **1 — ChatGPT:** open the displayed link on this computer, confirm **AgentOS** and choose a model number in the terminal. Requires OpenSSL 3 and an eligible account. Uses your [plan limits](https://chatgpt.com/settings/usage), not your ChatGPT history.
+- **2–4 — OpenAI, Anthropic or Gemini API:** enter a model ID and your API key at the hidden prompt. The key is saved locally in a private file. API calls are billed separately. Prefer an environment variable? See [manual API setup](#api-key-setup).
+
+Chat opens automatically. Try **“Help me plan three dinners for two.”** Type `/quit` to exit. Run `entity setup` to reconnect or `entity diagnose` to troubleshoot. Your data lives in `~/.agentos` by default.
+
+**Update:** stop Entity, back up your data and repeat the install command. **Uninstall the CLI** without deleting your assistant data:
+
+```bash
+UV_TOOL_DIR="$HOME/.local/share/entity/tools" uv tool uninstall agentos
+```
+
+## Первый запуск
+
+<details>
+<summary><strong>Открыть инструкцию на русском: от скачивания до первого ответа</strong></summary>
+
+AgentOS — персональный ИИ-ассистент. Пока это программа для терминала, а не приложение с иконкой. Для первого разговора не нужны Telegram, сервер или аккаунт GitHub.
+
+**Где вводить команды:** в терминале Linux. На Windows сначала [установите WSL2 с Ubuntu](https://learn.microsoft.com/ru-ru/windows/wsl/install), затем откройте **Ubuntu** через меню «Пуск». Команды ниже выполняйте в Ubuntu, не в PowerShell.
+
+**1. Установите программу.** Скопируйте команду в терминал и нажмите Enter:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bertigerr/AOS/main/install.sh | sh
+```
+
+[Установщик](install.sh) скачает программу с GitHub и при необходимости установит `uv` и Python. Если Ubuntu пишет `curl: command not found`, выполните `sudo apt update && sudo apt install curl openssl`, затем повторите команду установки.
+
+**2. Откройте новый терминал** и введите:
+
+```bash
+entity
+```
+
+**3. Выберите способ входа.** Введите номер и нажмите Enter:
+
+- **1 — ChatGPT.** Откройте ссылку из терминала в браузере на этом же компьютере. Проверьте название **AgentOS**, подтвердите доступ, вернитесь в терминал и введите номер модели. Нужны OpenSSL 3 и подходящий аккаунт ChatGPT.
+- **2, 3 или 4 — API OpenAI, Anthropic или Gemini.** Укажите идентификатор модели и ключ провайдера. При вводе ключ не отображается. Он сохранится в закрытом файле на вашем компьютере. Запросы оплачиваются отдельно от подписки ChatGPT.
+
+**4. Напишите в открывшемся чате:** «Предложи три простых ужина на двоих и составь список покупок». Для выхода введите `/quit`. **Завтра просто запустите `entity`** из любой папки. Для повторной настройки есть `entity setup`.
+
+Настройки и история хранятся в `~/.agentos`. Сообщения и контекст ассистента передаются провайдеру модели. История из ChatGPT не импортируется. Версия экспериментальная — начните без личных документов и паролей.
+
+</details>
+
+## API key setup
+
+To avoid storing a key on disk, run `entity init` instead of the wizard. Open `~/.agentos/kernel.toml`. Under `[root]`, set `provider` to `anthropic`, `openai_compat` or `gemini` and `model` to a model available to your account. Keep `api_key_ref = "env://AGENTOS_ROOT_API_KEY"`. In Bash, enter the key at the hidden prompt, not in the file or chat:
+
+```bash
+read -rsp 'API key: ' AGENTOS_ROOT_API_KEY; echo
+export AGENTOS_ROOT_API_KEY
+```
+
+Repeat this in each new terminal that needs the key. AgentOS does not load dotenv files. A `file://` reference to a private file is also supported. Use HTTPS for remote providers. Run `entity chat` to start.
+
+## Advanced setup
+
+The rest of this guide is optional for basic chat. AgentOS is designed for **one trusted user**. It requires SQLite 3.35+ with FTS5 and a local filesystem with flock and WAL. Isolated CLI workers require Linux bubblewrap.
+
+### Web dashboard and developer tools (source checkout)
+
+For Mission Control, use a checkout instead of the standalone CLI:
+
+```bash
+git clone https://github.com/bertigerr/AOS.git
+cd AOS
+uv sync --frozen
+.venv/bin/entity
+```
+
+Once connected, exit chat with `/quit`, then
 start **`.venv/bin/entity up --mission`** instead of a separate service. Open
 `http://127.0.0.1:7700` with the session token in the home's `runtime/mission.token`.
 See [Mission Control, Continuity, memory and P3 setup](toolbox/README.md) for
@@ -25,6 +112,8 @@ Synthetic review results are not live-model approval or permission to merge.
 
 ## Install
 
+**Alternative: install from a built wheel.** Skip this if you followed the quick start.
+
 The `agentos` distribution provides the `entity` Python module (`python -m entity`), the `entity` CLI and the `entity-ctl` worker bridge. When upgrading, update service commands and workbench scripts that use `agentos` or `agentos-ctl`. The home directory and `AGENTOS_HOME` are unchanged.
 
 From the directory containing the release files, verify the checksums, then install into a dedicated environment.
@@ -36,10 +125,9 @@ python3.12 -m venv .venv
 python -m pip install --no-index --no-deps ./agentos-0.2.0rc1-py3-none-any.whl
 entity --version
 entity init
-entity diagnose
 ```
 
-On a new home, choose **one** way to connect ROOT: an [API key](#first-task) or [Continue with ChatGPT](#continue-with-chatgpt-preview). `entity init` shows the key pages and checks `PATH` for optional clients. It does not launch them or import Pi, Codex, Claude Code or Google credentials. An unconfigured `diagnose` reports a blocker; connect a provider before starting chat or the service.
+On a new home, choose **one** way to connect ROOT: an [API key](#api-key-setup) or [Continue with ChatGPT](#continue-with-chatgpt-preview). `entity init` shows the key pages and checks `PATH` for optional clients. It does not launch them or import Pi, Codex, Claude Code or Google credentials. An unconfigured `diagnose` reports a blocker; connect a provider before starting chat or the service.
 
 `entity diagnose` checks the local configuration, key availability, running owner, context binding, worker profiles and pending approvals without starting the service or calling a provider. It exits nonzero for blockers such as an unset API key. Run it in the service environment; it cannot verify remote access or sandbox availability.
 
@@ -74,7 +162,7 @@ printf '%s\n' 'Waiting for a decision' > "$demo/decision.txt"
 entity workbench mount "$demo"
 ```
 
-For the API-key path, edit `kernel.toml` in the node home before starting the service. In `[root]`, set `provider` to `anthropic`, `openai_compat` or `gemini`, choose a model available to your account, and configure `api_key_ref`. The default reference reads `AGENTOS_ROOT_API_KEY` from the process environment. A `file://` reference to a private file is also supported. Use an HTTPS endpoint for remote providers. AgentOS does not load dotenv files. Model calls may incur costs.
+This text-only worker requires an [API key](#api-key-setup); ChatGPT plan sign-in alone does not cover it. Start the service in the terminal where you set the key:
 
 ```bash
 entity up

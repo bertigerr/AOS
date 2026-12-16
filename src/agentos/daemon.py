@@ -6,9 +6,10 @@ import contextlib
 import errno
 import fcntl
 import json
+import logging
 import os
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +122,64 @@ class TurnResult:
     rotated_to_epoch: int | None = None
     status: str = "completed"
 
+TRACE_ROTATE_BYTES = 128 * 1024 * 1024
+
+@dataclass(slots=True)
+class _TurnTrace:
+    """Opt-in cold ROOT diagnostics. Never used as input or as an operation journal."""
+
+    path: Path | None
+    event_id: int
+    run_id: int
+    scrub: Callable[[str], str]
+    _previous: LLMRequest | None = None
+
+    def request(self, request: LLMRequest, epoch_id: int, *, fits: bool, compacted: bool) -> None:
+        if self.path is None:
+            return
+        # Each turn stands alone. Within it, repeat a snapshot only if the request stopped being append-only.
+        prev, self._previous = self._previous, request
+        if (prev and not compacted and prev.zone_a == request.zone_a and prev.zone_b == request.zone_b
+                and prev.tools == request.tools and prev.force_tool_name == request.force_tool_name
+                and request.messages[:len(prev.messages)] == prev.messages):
+            self.record("request_delta", epoch_id=epoch_id, fits=fits, offset=len(prev.messages),
+                        messages=request.messages[len(prev.messages):])
+        else:
+            self.record("request", epoch_id=epoch_id, fits=fits, compacted=compacted, request=request)
+
+    def _clean(self, value: object) -> object:
+        # Scrub strings before JSON escaping. Opaque provider signatures are not diagnostic data.
+        if isinstance(value, str):
+            return self.scrub(value)
+        if is_dataclass(value):
+            return {f.name: self._clean(getattr(value, f.name)) for f in fields(value)
+                    if not (isinstance(value, ToolCall) and f.name == "thought_signature")}
+        if isinstance(value, dict):
+            return {self.scrub(str(k)): self._clean(v) for k, v in value.items()}
+        if isinstance(value, (tuple, list)):
+            return [self._clean(item) for item in value]
+        return value
+
+    def record(self, kind: str, **data: object) -> None:
+        if self.path is None:
+            return
+        try:
+            if kind == "start":
+                self.path.parent.mkdir(exist_ok=True, mode=0o700)
+                if self.path.exists() and self.path.lstat().st_size >= TRACE_ROTATE_BYTES:
+                    self.path.replace(self.path.with_suffix(".jsonl.1"))
+            row = {"ts": utc_now_iso(), "event_id": self.event_id, "run_id": self.run_id, "kind": kind,
+                   **{key: self._clean(value) for key, value in data.items()}}
+            line = json.dumps(row, ensure_ascii=False, allow_nan=False)
+            with open(self.path, "a", encoding="utf-8", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as f:
+                os.fchmod(f.fileno(), 0o600)
+                f.write(line + "\n")
+        except Exception as exc:
+            # Never turn an already dispatched operation into a retry over a missing diagnostic.
+            self.path = None
+            logging.getLogger(__name__).warning("Verbose trace unavailable for event %s: %s",
+                                                self.event_id, type(exc).__name__)
+
 class KernelRuntime:
     """Deterministic single-threaded ROOT supervisor loop (single-owner locked, P0 + P1..P3)."""
 
@@ -128,7 +187,7 @@ class KernelRuntime:
         self, config: KernelConfig, db: KernelDB, llm: LLMClient, *, mmu: EpochMMU | None = None,
         scrubber: SecretScrubber | None = None, max_tool_steps: int = 12,
         before_io_hook: Callable[[], None] | None = None, owner: str = "kernel",
-        _lock: HomeRuntimeLock | None = None, _owns_db: bool = True,
+        verbose: bool = False, _lock: HomeRuntimeLock | None = None, _owns_db: bool = True,
     ) -> None:
         self._lock = _lock if _lock is not None else HomeRuntimeLock.acquire(config.home, owner=owner)
         self._owns_db, self._closed = _owns_db, False
@@ -138,7 +197,7 @@ class KernelRuntime:
             extra = [v for r in refs if (v := resolve_secret_ref(r, required=False))]
             self.scrubber = scrubber or SecretScrubber.from_environment_and_mounts(config.mounts, extra_secrets=extra)
             self.db.scrub_fn = self.scrubber.scrub
-            self.owner = owner
+            self.owner, self.verbose = owner, verbose
             self.db.model = config.root.provider + "/" + config.root.model
             private = (config.home / "runtime/continuity.id").exists() or (config.home / "memory").exists()
             if private and (config.security.bash_mode == "host_unsandboxed" or config.security.trusted_local_workers):
@@ -159,7 +218,8 @@ class KernelRuntime:
             raise
 
     @classmethod
-    def open(cls, home: Path | str | None = None, *, llm: LLMClient | None = None, owner: str = "cli") -> KernelRuntime:
+    def open(cls, home: Path | str | None = None, *, llm: LLMClient | None = None, owner: str = "cli",
+             verbose: bool = False) -> KernelRuntime:
         cfg = KernelConfig.load(home)
         lock = HomeRuntimeLock.acquire(cfg.home, owner=owner)
         try:
@@ -167,7 +227,7 @@ class KernelRuntime:
         except Exception:
             lock.release()
             raise
-        return cls(cfg, db, llm or HttpLLMClient(cfg.root), owner=owner, _lock=lock, _owns_db=True)
+        return cls(cfg, db, llm or HttpLLMClient(cfg.root), owner=owner, verbose=verbose, _lock=lock, _owns_db=True)
 
     def __enter__(self) -> KernelRuntime:
         return self
@@ -304,9 +364,12 @@ class KernelRuntime:
         payload = json.dumps({"channel": channel, "text": self.scrubber.scrub(text)}, ensure_ascii=False)
         return self.db.enqueue_inbox(priority=1, source="user", event_type="message", payload=payload)
 
-    def handle_user_message(self, text: str, *, channel: str = "cli") -> TurnResult:
+    def handle_user_message(self, text: str, *, channel: str = "cli",
+                            on_enqueue: Callable[[int], None] | None = None) -> TurnResult:
         self.process_p0_interrupts()
         eid = self.enqueue_user_message(text, channel=channel)
+        if on_enqueue is not None:
+            on_enqueue(eid)
         turn = self.process_next_turn(event_id=eid)
         if turn is None:
             raise RuntimeError("Missing chat event")
@@ -401,18 +464,21 @@ class KernelRuntime:
         with self.db.conn:
             self.db.conn.execute("UPDATE inbox_queue SET status='DISPATCHING' WHERE id=?", (eid,))
 
-    def _answer(self) -> LLMResponse | None:
+    def _answer(self, trace: _TurnTrace) -> LLMResponse | None:
         root = self.config.root
         for attempt in range(2):
             request = self.mmu.build_request(self.active_tools(), session_rotate_tool=SESSION_ROTATE_TOOL)
             # Estimate the entire envelope, including schemas. Not an invoice or a hard token cap.
             size = len(json.dumps(asdict(request), ensure_ascii=False).encode())
-            if (size + 2) // 3 + root.max_output_tokens <= root.context_window_tokens:
+            fits = (size + 2) // 3 + root.max_output_tokens <= root.context_window_tokens
+            trace.request(request, self.mmu.epoch_id, fits=fits, compacted=bool(attempt))
+            if fits:
                 try:
                     return self.complete(request)
                 except LLMError as error:
                     if str(error).split()[-1:] != ["context_length_exceeded"]:
                         raise
+                    trace.record("context_length_exceeded")
             if attempt or not self.mmu.compact():
                 return None
         return None
@@ -446,7 +512,11 @@ class KernelRuntime:
 
     def _model_turn(self, ev: InboxEvent, reply_channel: str, data: dict[str, Any]) -> TurnResult:
         zone_c_checkpoint = len(self.mmu.zone_c)
+        verbose = self.verbose or (ev.source == "operator" and data.get("verbose") == "yes")
+        trace = _TurnTrace(self.config.home / "logs/verbose.jsonl" if verbose else None,
+                           ev.id, self.run_id, self.scrubber.scrub)
         try:
+            trace.record("start", channel=reply_channel, model=self.db.model, event_type=ev.event_type)
             self.check_recipient()
             prior = self.db.event_entry(ev.id, "user")
             if not prior and self.mmu.input_event != ev.id:
@@ -468,10 +538,11 @@ class KernelRuntime:
             for _step in range(self.max_tool_steps):
                 self.process_p0_interrupts()
                 self._release_wal_before_io()
-                resp = self._answer()
+                resp = self._answer(trace)
                 if resp is None:
                     stopped = "context window exceeded; shorten the input or rotate locally"
                     break
+                trace.record("response", response=resp)
                 last_clean = self.scrubber.scrub(resp.text).strip()
                 calls = tuple(ToolCall(
                     tc.call_id, tc.name, json.loads(self.scrubber.scrub(json.dumps(tc.arguments, ensure_ascii=False))),
@@ -492,10 +563,11 @@ class KernelRuntime:
                     op = self.db.intent(self.run_id, "escalate", json.dumps(escalation.arguments), "pilot", "ask")
                     tr, _ = self._execute_syscall(escalation, reply_channel=reply_channel, closing_text="")
                     self.db.outcome(op, "failed" if tr.is_error else "paused", tr.output)
-                    self.mmu.append_tool_results([
-                        tr if c is escalation else ToolResult(c.call_id, c.name, "Paused for review", True)
-                        for c in calls
-                    ])
+                    step_results = [tr if c is escalation else ToolResult(c.call_id, c.name, "Paused for review", True)
+                                    for c in calls]
+                    for result in step_results:
+                        trace.record("tool", result=result, executed=result is tr)
+                    self.mmu.append_tool_results(step_results)
                     total_tools += 1
                     status, final_reply = "paused", tr.output
                     break
@@ -506,9 +578,11 @@ class KernelRuntime:
                         stopped = f"repeated {self.scrubber.scrub(tc.name)[:80]} failure ({reason})"
                     if stopped:
                         step_results.append(ToolResult(tc.call_id, tc.name, "Paused: not run", True))
+                        trace.record("tool", result=step_results[-1], executed=False)
                         continue
                     self._release_wal_before_io()
-                    if tc.name == "session_rotate" and len(calls) != 1:
+                    separate = tc.name == "session_rotate" and len(calls) != 1
+                    if separate:
                         tr, rot = ToolResult(tc.call_id, tc.name, "Rotate in a separate round", True), None
                     else:
                         args = json.dumps(tc.arguments, sort_keys=True, ensure_ascii=False)
@@ -526,6 +600,7 @@ class KernelRuntime:
                                 meter.settle(self.db, op, units=1, unit="commands")
                             self.db.outcome(op, "failed" if tr.is_error else "confirmed", tr.output)
                         total_tools += 1
+                    trace.record("tool", result=tr, executed=not separate)
                     if tr.is_error:
                         kind = tr.error_kind or "tool error"
                         failures[key] = kind, count + 1 if reason == kind else 1
@@ -565,12 +640,15 @@ class KernelRuntime:
                     sender="assistant", channel=reply_channel, epoch_id=self.mmu.epoch_id,
                     content=final_reply, event_id=ev.id,
                 )
-            return TurnResult(
+            turn = TurnResult(
                 final_reply, self.mmu.epoch_id, self.mmu.last_ctx_pct, self.mmu.last_kv_hit_pct, total_tools,
                 rotated_to, status,
             )
-        except Exception:
+            trace.record("finish", turn=turn)
+            return turn
+        except Exception as exc:
             self.mmu.rollback_unanswered_user_turn(zone_c_checkpoint)
+            trace.record("error", error=type(exc).__name__, detail=str(exc))
             raise
         finally:
             self.mmu.heal_dangling_tool_calls()

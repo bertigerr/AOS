@@ -47,7 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat = sub.add_parser("chat", help="Interactive console REPL or single-turn pipe chat with ROOT")
     p_chat.add_argument("prompt", nargs="*", help="Optional single-turn prompt (combines with piped stdin)")
     p_chat.add_argument("--home", default=None)
-    sub.add_parser("telegram", help="Run stdlib Telegram Long-Polling bridge").add_argument("--home", default=None)
+    p_telegram = sub.add_parser("telegram", help="Run stdlib Telegram Long-Polling bridge")
+    p_telegram.add_argument("--home", default=None)
+    trace_help = "Write private ROOT context, calls and replies to logs/verbose.jsonl"
+    for cmd in (p_chat, p_telegram):
+        cmd.add_argument("--verbose", action="store_true", help=trace_help)
     p_wb = sub.add_parser("workbench", help="Manage external workbench cartridges")
     wb_sub = p_wb.add_subparsers(dest="wb_command", required=True)
     p_wb_mount = wb_sub.add_parser("mount", help="Mount an external workbench by its workbench.toml")
@@ -71,6 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
         client = sub.add_parser(command, help=help_text)
         client.add_argument("--home")
         if command == "up":
+            client.add_argument("--verbose", action="store_true", help=trace_help)
             client.add_argument("--mission", action="store_true", help="Enable Mission Control (source install)")
             client.add_argument("--memory", action="store_true", help="Reflect and reindex local memory on idle")
             client.add_argument("--schedule", action="store_true", help="Run due backups and monthly recovery drills")
@@ -102,7 +107,7 @@ def _cmd_init(home: str | None, *, stdout: TextIO) -> int:
 
 def run_chat_cli(
     *, home: str | None, prompt_parts: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO,
-    llm: LLMClient | None = None, input_fn: Callable[[str], str] | None = None
+    llm: LLMClient | None = None, input_fn: Callable[[str], str] | None = None, verbose: bool = False,
 ) -> int:
     prompt_arg = " ".join(p for p in prompt_parts if p).strip()
     is_interactive = stdin.isatty() or input_fn is not None
@@ -112,12 +117,16 @@ def run_chat_cli(
         if (prompt_arg and piped_text)
         else (prompt_arg or piped_text)
     )
+    def report_event(eid: int) -> None:
+        stderr.write(f"[event_id={eid}]\n")
+
+    trace = report_event if verbose else None
     try:
-        rt_ctx = KernelRuntime.open(home, llm=llm, owner="cli:chat")
+        rt_ctx = KernelRuntime.open(home, llm=llm, owner="cli:chat", verbose=verbose)
     except (RuntimeBusyError, FileNotFoundError, ValueError) as exc:
         if isinstance(exc, RuntimeBusyError) and service_owner(cfg := KernelConfig.load(home)):
             if combined:
-                return request(cfg, "message", {"text": combined}, stdout)
+                return request(cfg, "message", {"text": combined}, stdout, trace=trace)
             if is_interactive:
                 reader = input_fn or input
                 while True:
@@ -132,7 +141,7 @@ def run_chat_cli(
                     elif line == "/rotate" or line.startswith("/rotate "):
                         request(cfg, "hot_rotate", {"note": line.removeprefix("/rotate").strip()}, stdout)
                     elif line:
-                        request(cfg, "message", {"text": line}, stdout)
+                        request(cfg, "message", {"text": line}, stdout, trace=trace)
         stderr.write(f"Error: {exc}\n")
         return 1
     with rt_ctx as rt:
@@ -141,7 +150,7 @@ def run_chat_cli(
                 stderr.write("Error: empty chat input.\n")
                 return 1
             try:
-                turn = rt.handle_user_message(combined, channel="cli")
+                turn = rt.handle_user_message(combined, channel="cli", on_enqueue=trace)
             except (LLMError, ValueError) as exc:
                 stderr.write(f"Error: {exc}\n")
                 return 1
@@ -175,7 +184,7 @@ def run_chat_cli(
                     stdout.write(f"{notice}\n")
                 continue
             try:
-                turn = rt.handle_user_message(line, channel="cli")
+                turn = rt.handle_user_message(line, channel="cli", on_enqueue=trace)
             except KeyboardInterrupt:
                 rt.mmu.heal_dangling_tool_calls()
                 stdout.write("\n[Interrupted]\n")
@@ -277,7 +286,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
         return _cmd_init(args.home, stdout=sys.stdout)
     if args.command == "chat":
         return run_chat_cli(
-            home=args.home, prompt_parts=args.prompt, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
+            home=args.home, prompt_parts=args.prompt, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+            verbose=args.verbose)
     if args.command in COMMANDS or args.command in {"telegram", "watch"}:
         return operator_command(args)
     if args.command == "workbench":

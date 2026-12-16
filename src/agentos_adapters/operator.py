@@ -55,16 +55,21 @@ def node_scrubber(cfg: KernelConfig) -> SecretScrubber:
     )
 
 
-def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: TextIO) -> int:
+def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: TextIO, *,
+            trace: Callable[[int], None] | None = None) -> int:
     if not service_owner(cfg):
         raise RuntimeBusyError("Start agentos up for background work")
     scrubber = node_scrubber(cfg)
     clean = {key: scrubber.scrub(val) for key, val in payload.items()}
+    if trace is not None:
+        clean["verbose"] = "yes"
     with KernelDB(cfg.home / "runtime/kernel.sqlite", scrub_fn=scrubber.scrub, initialize=False) as db:
         eid = db.enqueue_inbox(
             priority=int(command in {"spawn", "message"}), source="operator", event_type=command,
             payload=json.dumps(clean, ensure_ascii=False),
         )
+        if trace is not None:
+            trace(eid)
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             row = db.conn.execute("SELECT body FROM deliveries WHERE event_id=? AND target='cli'", (eid,)).fetchone()
@@ -82,9 +87,10 @@ def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: Te
 type Console = Callable[[KernelRuntime], AbstractContextManager[Callable[[], None]]]
 
 
-def run_service(home: str | None, *, require_telegram: bool = False, console: Console | None = None) -> int:
+def run_service(home: str | None, *, require_telegram: bool = False, console: Console | None = None,
+                verbose: bool = False) -> int:
     stop = threading.Event()
-    with KernelRuntime.open(home, owner="service") as rt, ExitStack() as stack:
+    with KernelRuntime.open(home, owner="service", verbose=verbose) as rt, ExitStack() as stack:
         telegram = rt.config.telegram
         if require_telegram and not telegram.enabled:
             raise ValueError("channels.telegram.enabled is false in kernel.toml")
@@ -249,12 +255,12 @@ def operator_command(args: argparse.Namespace) -> int:
         finally:
             sys.path.pop(0)
         os.umask(0o077)
-        return run_service(args.home, console=lambda rt: serve(
+        return run_service(args.home, verbose=args.verbose, console=lambda rt: serve(
             rt, schedule=args.schedule, remember=args.memory, vec=Path(args.vec) if args.vec else None))
     if cmd == "up" and (args.memory or args.schedule or args.vec):
         raise ValueError("Use --mission to enable operator services")
     if cmd in {"up", "telegram"}:
-        return run_service(args.home, require_telegram=cmd == "telegram")
+        return run_service(args.home, require_telegram=cmd == "telegram", verbose=args.verbose)
     cfg = KernelConfig.load(args.home)
     if cmd == "trigger":
         result = rpc_call(cfg.home / "runtime/cron.sock", {"name": args.name}, timeout_sec=4)

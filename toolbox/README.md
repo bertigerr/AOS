@@ -6,6 +6,8 @@ the service and search boundary but not the dashboard, recovery tools or Forge.
 Use a private Linux filesystem, Python 3.12+, SQLite FTS5, OpenSSL 3, Git and
 bubblewrap with user namespaces. No Node or browser build is required.
 
+To add a worker tool, see [Custom tools, Agent Skills and MCP](TOOLS.md) (Russian). To capture a pilot case, see [Pilot diagnostics](../README.md#pilot-diagnostics).
+
 ## First start
 
 From the repository root, using a fresh disposable home:

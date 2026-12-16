@@ -68,6 +68,22 @@ Use the actual task ID returned by `submit`. The service prints background notic
 
 Without a running service, `agentos chat` supports standalone messages, piped input and an interactive REPL. Worker launches and resumptions require a long-lived owner. Standalone REPL commands include `/status`, `/rotate [note]` and `/quit`. Restart the service after changing mounts or configuration. Rotate the epoch to refresh its identity and index. Local workbench state is read on demand.
 
+## Pilot diagnostics
+
+Start the owner with `agentos up --verbose` to trace all ROOT turns, or use `agentos chat --verbose` for just that client, including when attached to a running service. `agentos telegram --verbose` requires an already configured Telegram channel. **`up` also starts Telegram if enabled.** Check the configuration before starting a local-only pilot.
+
+`chat --verbose` prints `[event_id=N]` on stderr, even if the model fails. For service chat the same number appears in `agentos inbox`. This is the input event ID, not a `ui_log` line, a task ID or a delivery receipt. With `AGENTOS_HOME` explicitly set to your private node, inspect one event and record a manual case, replacing the example values:
+
+```bash
+event=42
+grep -hE "^[^,]+, \"event_id\": $event," "$AGENTOS_HOME"/logs/verbose.jsonl*
+(umask 077; printf '%s | expected: read state.md → actual: guessed the status\n' "$event" >> "$AGENTOS_HOME/eval-inbox.md")
+```
+
+The first `request` per turn records the actual assembled A/B prefix, messages and tool schemas before provider conversion. `request_delta` appends `messages` at `offset`; a new `request` replaces the snapshot after compaction or a tool set change. `fits=false` means the request did not pass the local size check. Follow `response`, `tool`, then `finish` or `error` for the same `run_id`. A request is **not proof** of dispatch, billing or delivery. Direct `submit` jobs do not invoke ROOT; use `ps` and `result` instead.
+
+The log is off by default. It is local, **private plaintext**, including history, identity and possibly private recall. Known secrets are scrubbed; never rely on that for arbitrary sensitive text. The trace and `eval-inbox.md` are not model input. Once `logs/verbose.jsonl` reaches 128 MiB, the next traced turn moves it to `verbose.jsonl.1`, replacing the older copy. Preserve important cases privately before rotation. Stop the owner and restart without the flag to end service-wide tracing.
+
 ## Return to a decision
 
 With the demo mounted, the following works without an API key. Only the local service needs to be running.
@@ -109,6 +125,8 @@ Configure `[channels.telegram]` with `enabled = true`, the owner's positive `all
 Telegram jobs return to their owner. CLI jobs stay local. The outbox remembers sent chunks. If an acknowledgement is lost, only that delivery is held. Polling can advance past its recorded input without repeating the job. Inspect `agentos reconcile` locally, even while the service is running. Select any held item with `--owner USER --event EVENT --proof PROOF`. Add `--decision confirm` only with independent evidence, or `--decision cancel` to abandon it. An explicit `--decision retry --accept-duplicate-risk` can duplicate an unknown delivery but does not rerun the model or job. Review holds before reconnecting a restored channel.
 
 ## Worker configuration and approval
+
+See the [hands-on guide to custom tools, Agent Skills and MCP (Russian)](toolbox/TOOLS.md) for a disposable workbench, broker permissions, a local MCP stdio example and removal steps. MCP clients run outside the kernel; there is no automatic MCP or Skill registration in ROOT.
 
 External CLI examples in the generated config are disabled. Enable a harness only after testing its installed version, authentication and JSON output. A minimal offline worker profile in `kernel.toml` looks like this.
 

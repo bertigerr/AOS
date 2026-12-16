@@ -1,9 +1,25 @@
 name: Test and package
-on: [push, pull_request]
+on:
+  push:
+    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE', '.beads/issues.jsonl']
+  pull_request:
+    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE', '.beads/issues.jsonl']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  clean-room:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.18"
+      - run: uv sync --frozen --python 3.12
+      - run: .venv/bin/pytest tests/test_clean_room.py::test_clean_room_repository_integrity
   release:
+    if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 12
     strategy:

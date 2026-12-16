@@ -1,0 +1,14 @@
+{
+  "name": "entity-bug-inbox",
+  "main": "worker.mjs",
+  "compatibility_date": "2025-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "ratelimits": [
+    {
+      "name": "BUG_LIMIT",
+      "namespace_id": "7319",
+      "simple": { "limit": 5, "period": 60 }
+    }
+  ]
+}

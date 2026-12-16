@@ -11,7 +11,13 @@ from test_cli_and_telegram import EchoLLM
 from entity.config import init_agentos_home
 from entity.daemon import KernelRuntime
 from entity_adapters import onboarding as ui
+from entity_adapters.bug_report import crash_enabled
 from entity_adapters.cli import run_chat_cli
+
+
+@pytest.fixture(autouse=True)
+def default_inbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv('AGENTOS_BUG_URL', raising=False)
 
 
 @pytest.mark.parametrize(('raw', 'expected'), [('-aI--rA', 'Ai-Ra'), ('a1 *ЁB', 'Ab'), ('mary-jane', 'Mary-Jan'),
@@ -30,7 +36,7 @@ def test_real_terminal_first_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv('LC_ALL', 'C')
     master, slave = os.openpty()
     keys = iter(['\x1b[C', '\t', '\x1b[C', '\t', *'aI-rA', '\n', '\n', *'Аня', '\n', '\x1b[B', '\n',
-                 '\n', ' ', '\x1b[B', ' ', '\n', '\n', '\n'])
+                 '\n', ' ', '\x1b[B', ' ', '\n', '\n', '\n', '\n'])
     read_key = ui.read_key
 
     def send(fd: int) -> str:
@@ -55,6 +61,7 @@ def test_real_terminal_first_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         monkeypatch.setattr('builtins.input', chat)
         assert run_chat_cli(home=str(tmp_path), prompt_parts=(), stdin=stdin, stdout=stdout,
                             stderr=io.StringIO(), llm=llm) == 0
+    assert not crash_enabled(tmp_path)
     first = llm.requests[0]
     assert all(value in first.zone_a for value in ('Ai-Ra', 'Male', 'RU', 'Аня', 'Formal', 'Work, Everyday tasks'))
     assert 'по-русски' in first.messages[-1].content
@@ -80,9 +87,15 @@ def test_skip_brief_review_and_cancel(tmp_path: Path, monkeypatch: pytest.Monkey
         assert 'A-B · EN · Female' in screens[-1]
         assert 'A-B' not in rt.mmu.zone_a
         assert not ui.preferences(tmp_path / 'identity/SOUL.md', ui.SOUL)
-        keys = iter(['enter', 'enter', 'enter', 'down', 'enter', 'enter'])
+        keys = iter(['enter', 'enter', 'enter', 'down', 'enter', 'enter', 'down', 'enter'])
         ru, greeting = ui.configure(rt, choose, settings=False)
         assert not ru and 'English' in greeting
+        assert 'Automatically send crash reports?' in screens[-1]
+        assert crash_enabled(tmp_path)
+        epoch = rt.mmu.epoch_id
+        keys = iter(['down', 'down', 'enter', 'up', 'enter'])
+        ui.configure(rt, choose, settings=True)
+        assert not crash_enabled(tmp_path) and rt.mmu.epoch_id == epoch
         assert 'Systems & AI Engineer' not in rt.mmu.zone_a
         assert not llm.requests
 

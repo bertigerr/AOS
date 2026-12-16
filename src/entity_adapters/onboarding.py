@@ -14,6 +14,7 @@ from typing import TextIO
 
 from entity.config import _read_template, atomic_write_text
 from entity.daemon import KernelRuntime
+from entity_adapters.bug_report import crash_enabled, inbox_url, set_crash_enabled
 
 Pair = tuple[str, str]
 GENDER = [('Female', 'Женский'), ('Male', 'Мужской')]
@@ -201,6 +202,21 @@ def save(path: Path, prefix: str, data: dict[str, str]) -> None:
     atomic_write_text(path, ''.join(lines))
 
 
+def crash_settings(w: Wizard, home: Path) -> None:
+    destination = inbox_url()
+    if not destination:
+        w.menu(w.t('Disabled by AGENTOS_BUG_URL', 'Отключено через AGENTOS_BUG_URL'), [('Back', 'Назад')])
+        return
+    title = w.t('Automatically send crash reports?\nOnly error type, code location, versions and OS. '
+                'No chat, logs or error text.',
+                'Автоматически отправлять отчёты о сбоях?\nТолько тип ошибки, место в коде, версии и ОС. '
+                'Без переписки, логов и текста ошибки.')
+    choice = w.menu(f'{title}\n{destination}', [('Off', 'Нет'), ('On', 'Да')],
+                    'On' if crash_enabled(home) else 'Off')
+    if choice is not None:
+        set_crash_enabled(home, choice == 'On')
+
+
 def configure(rt: KernelRuntime, ask: Callable[[str], str], *, settings: bool) -> tuple[bool, str]:
     folder = rt.config.home / 'identity'
     soul, user = folder / 'SOUL.md', folder / 'USER.md'
@@ -213,7 +229,11 @@ def configure(rt: KernelRuntime, ask: Callable[[str], str], *, settings: bool) -
     action = 'Identity'
     if settings:
         choice = w.menu(w.t('◆ Settings', '◆ Настройки'), [('Identity', 'Личность Entity'),
-                        ('My profile', 'Мой профиль'), ('Repeat brief', 'Пройти бриф заново')])
+                        ('My profile', 'Мой профиль'), ('Crash reports', 'Отчёты о сбоях'),
+                        ('Repeat brief', 'Пройти бриф заново')])
+        if choice == 'Crash reports':
+            crash_settings(w, rt.config.home)
+            return ru, ''
         if choice is None:
             return ru, ''
         action = choice
@@ -248,6 +268,8 @@ def configure(rt: KernelRuntime, ask: Callable[[str], str], *, settings: bool) -
         if new_identity != identity:
             save(soul, SOUL, new_identity)
         rt.mmu.rotate_epoch('', reason='identity_setup')
+    if not settings and inbox_url():
+        crash_settings(w, rt.config.home)
     greeting = w.t('Briefly introduce yourself by name in English and greet me using my preferences. No tools.',
                    'Представься по имени и коротко поприветствуй меня по-русски с учётом профиля. Без инструментов.')
     return w.ru, '' if settings else greeting

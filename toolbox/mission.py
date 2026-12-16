@@ -24,14 +24,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from agentos import __version__
-from agentos.config import KernelConfig, atomic_write_text, resolve_agentos_home
-from agentos.ctl import BrokerError, _open_unix_addr, rpc_call
-from agentos.daemon import KernelRuntime
-from agentos.db import KernelDB
-from agentos.model import LLMError
-from agentos_adapters import memory
-from agentos_adapters.operator import run_service
+from entity import __version__
+from entity.config import KernelConfig, atomic_write_text, resolve_agentos_home
+from entity.ctl import BrokerError, _open_unix_addr, rpc_call
+from entity.daemon import KernelRuntime
+from entity.db import KernelDB
+from entity.mmu import snapshot_kv_hit_pct
+from entity.model import LLMError
+from entity_adapters import memory
+from entity_adapters.operator import run_service
 from scripts import continuity
 from scripts.continuity import require
 from scripts.vault import ERRORS, SLUG, Vault, private
@@ -99,8 +100,9 @@ def observe(cfg: KernelConfig, db: sqlite3.Connection) -> Row:
         "OR d.body LIKE 'Turn interrupted%') ORDER BY d.event_id DESC LIMIT 20")]
     grant = db.execute("SELECT value FROM kernel_meta WHERE key=?", (f"focus:{epoch}",)).fetchone()
     pending = db.execute("SELECT COUNT(*) FROM inbox_queue WHERE status IN ('PENDING','PROCESSING','DISPATCHING')")
-    return dict(version=__version__, node=cfg.node.name, model=cfg.root.model, epoch=epoch, ctx=active["last_ctx_pct"],
-                hit=active["last_kv_hit_pct"], messages=messages[::-1], inbox=inbox,
+    return dict(version=__version__, node=cfg.node.name, model=cfg.root.model, provider=cfg.root.provider,
+                epoch=epoch, ctx=active["last_ctx_pct"],
+                hit=snapshot_kv_hit_pct(active), messages=messages[::-1], inbox=inbox,
                 pending=pending.fetchone()[0], private=memory.seen(cfg.home, epoch).exists(),
                 focus=grant[0].partition(":")[0] if grant else "")
 

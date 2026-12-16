@@ -12,11 +12,11 @@ from test_procmgr import _ScriptedLLM
 from test_recovery_contract import OK, authorize
 from test_service import service_home
 
-from agentos import artifacts, meter
-from agentos.config import KernelConfig
-from agentos.daemon import ContextDenied, KernelRuntime
-from agentos.db import KernelDB
-from agentos_adapters import tasks
+from entity import artifacts, meter
+from entity.config import KernelConfig
+from entity.daemon import ContextDenied, KernelRuntime
+from entity.db import KernelDB
+from entity_adapters import tasks
 from scripts import continuity
 
 DRAFT = """import hashlib

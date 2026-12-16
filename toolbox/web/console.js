@@ -1,5 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
+const percent = value => value == null ? 'N/A' : value + '%';
 function el(tag, text = '', cls = '') {
   const node = document.createElement(tag);
   node.className = cls;
@@ -145,7 +146,7 @@ function refresh() {
   if (!fetching) fetching = request('state').then(next => {
     const changed = (...names) => names.some(name => JSON.stringify(state?.[name]) !== JSON.stringify(next[name]));
     for (const id of ['node','epoch','ctx','hit','model']) {
-      $(id).textContent = next[id] + (['ctx','hit'].includes(id) ? '%' : '');
+      $(id).textContent = ['ctx','hit'].includes(id) ? percent(next[id]) : next[id];
     }
     $('pending').textContent = next.pending ? next.pending + ' pending' : 'Enter to send · Shift + Enter for a new line';
     if (changed('messages')) renderChat(next);
@@ -251,7 +252,7 @@ function renderWorkers(s) {
   daily.append(el('strong', b.day+' · confirmed '+money(b.confirmed_micros)),
     el('p','Available '+money(b.remaining_micros)+' · reserved '+money(b.held_micros)),
     el('p', ['measured','estimated','free','unknown'].map(k => k+': '+(b.by_price[k] || 0)).join(' · ')));
-  if (b.outstanding.length) daily.append(el('p',b.outstanding.length+' unsettled across days — inspect agentos budget'));
+  if (b.outstanding.length) daily.append(el('p',b.outstanding.length+' unsettled across days — inspect entity budget'));
   list('usage', [daily,...Object.entries(s.totals).map(([k,v]) => {
     const item = el('div','','item');
     item.append(bar(el('strong',k),tag('$'+v.usd.toFixed(6)+(v.unknown ? ' + '+v.unknown+' unknown' : ''))),el('p',v.tokens + ' tokens · cached: ' + (v.cached ?? 'unknown')));
@@ -345,6 +346,13 @@ function renderEngines(s) {
     form.dataset.rev = s.engine.revision;
   }
   $('runningModel').textContent = s.model;
+  $('planUsage').hidden = s.provider !== 'chatgpt';
+  form.elements.provider.onchange = () => {
+    const plan = form.elements.provider.value === 'chatgpt';
+    for (const field of ['model','base_url','key']) form.elements[field].disabled = plan;
+    form.querySelector('button').disabled = plan;
+  };
+  form.elements.provider.onchange();
   list('binaries',Object.entries(s.engine.installed).map(([name, ok]) =>
     bar(el('strong',name), tag(ok?'Installed':'Not found',ok?'ok':''))));
 }
@@ -359,7 +367,7 @@ formAction($('engine'), async data => {
 on('probe',async ()=>{
   if (!confirm('Make two potentially billable calls with synthetic data to the active engine?')) return;
   const result = await request('probe',{confirmed:true});
-  $('probeResult').textContent = result.first+'% → '+result.second+'% · '+result.cached_tokens+' cached tokens';
+  $('probeResult').textContent = percent(result.first)+' → '+percent(result.second)+' · '+(result.cached_tokens ?? 'N/A')+' cached tokens';
 });
 function receipt(value) {
   $('receipt').hidden = false;

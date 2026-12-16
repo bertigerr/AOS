@@ -14,10 +14,10 @@ import pytest
 from test_procmgr import _ScriptedLLM, _setup_worker_node
 from test_release import USAGE, Offline
 
-from agentos.config import TelegramConfig, init_agentos_home, mount_workbench
-from agentos.daemon import KernelRuntime
-from agentos.llm import LLMRequest, LLMResponse, ToolCall
-from agentos.telegram import TelegramError, TelegramPoller
+from entity.config import TelegramConfig, init_agentos_home, mount_workbench
+from entity.daemon import KernelRuntime
+from entity.llm import LLMRequest, LLMResponse, ToolCall
+from entity.telegram import TelegramError, TelegramPoller
 
 
 def service_home(tmp_path: Path) -> Path:
@@ -46,7 +46,7 @@ def service_home(tmp_path: Path) -> Path:
 def test_cli_service_survives_disconnect_kill_and_crash(tmp_path: Path) -> None:
     home = service_home(tmp_path)
     env = {**os.environ, "AGENTOS_HOME": str(home)}
-    args = [sys.executable, "-m", "agentos"]
+    args = [sys.executable, "-m", "entity"]
     calls = tmp_path / "harness.calls"
 
     def cli(*command: str, ok: bool = True) -> str:
@@ -67,7 +67,7 @@ def test_cli_service_survives_disconnect_kill_and_crash(tmp_path: Path) -> None:
             time.sleep(0.1)
         pytest.fail(cli(cmd))
 
-    assert "Start agentos up" in cli("submit", "local", "no service", ok=False)
+    assert "Start entity up" in cli("submit", "local", "no service", ok=False)
     daemon = start()
     try:
         assert "task_0001" in cli("submit", "local", "test")
@@ -141,7 +141,7 @@ def test_telegram_idle_delivery_no_repeated_spawn_or_recipient_change(tmp_path: 
     with KernelRuntime.open(home, llm=Offline()) as rt:
         with pytest.raises(TelegramError, match="owner"):
             poller(43).poll_once(rt)
-        from agentos_adapters.telegram import decide, held
+        from entity_adapters.telegram import decide, held
 
         assert poller(42).poll_once(rt) == 0
         pending = held(rt.db)[0]
@@ -184,7 +184,7 @@ def test_attached_chat_uses_existing_owner_and_cli_request_id(tmp_path: Path) ->
     model = _ScriptedLLM([LLMResponse("local answer", (), USAGE)])
     with KernelRuntime.open(home, llm=model, owner="service") as rt:
         with subprocess.Popen(
-            [sys.executable, "-m", "agentos", "chat", "--home", str(home), "connected"],
+            [sys.executable, "-m", "entity", "chat", "--home", str(home), "connected"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
         ) as client:
             for _ in range(100):

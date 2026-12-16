@@ -10,11 +10,11 @@ from urllib.parse import quote
 
 import pytest
 
-from agentos.config import KernelConfig, atomic_write_text, init_agentos_home
-from agentos.daemon import KernelRuntime
-from agentos.db import KernelDB
-from agentos.llm import LLMRequest, LLMResponse, ToolCall, UsageStats
-from agentos.sandbox import REDACTED, SecretScrubber
+from entity.config import KernelConfig, atomic_write_text, init_agentos_home
+from entity.daemon import KernelRuntime
+from entity.db import KernelDB
+from entity.llm import LLMRequest, LLMResponse, ToolCall, UsageStats
+from entity.sandbox import REDACTED, SecretScrubber
 
 
 class ScriptedLLM:

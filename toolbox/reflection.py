@@ -9,7 +9,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agentos_adapters import memory as index
+from entity_adapters import memory as index
 from toolbox.memory import Ledger, Row, field, identifier
 
 FIELDS = ("id", "model", "basis", "choice", "alternatives", "exposed")

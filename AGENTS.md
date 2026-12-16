@@ -5,7 +5,7 @@ All design decisions, database tables, epoch KV-cache zones, worker harness cont
 
 ## 2. Non-Negotiable Kernel Guardrails (Enforced in CI / `tests/test_clean_room.py`)
 1. **Zero Runtime Dependencies (`dependencies = []`):**
-   - `src/agentos/` MUST use **Python 3.12+ standard library only** (`asyncio`, `sqlite3`, `tomllib`, `urllib`, `http.client`, `http.server`, `subprocess`, `socket`, `array`, `dataclasses`, `pathlib`).
+   - `src/entity/` MUST use **Python 3.12+ standard library only** (`asyncio`, `sqlite3`, `tomllib`, `urllib`, `http.client`, `http.server`, `subprocess`, `socket`, `array`, `dataclasses`, `pathlib`).
    - Third-party packages (`ruff`, `mypy`, `pytest`) are permitted strictly inside `[dependency-groups] dev`.
 2. **Keep the deterministic kernel small:**
    - Prefer straightforward code and keep domain logic in Userland. No line quotas or growth approvals.
@@ -30,6 +30,7 @@ This repository uses **bd (`beads` v1.4+)** for dependency-aware issue tracking 
 - Keep `--actor bertigerr` (configured in `.beads/config.yaml`) so `.beads/issues.jsonl` remains 100% Clean-Room.
 
 ## 4. Mandatory Pre-Commit Quality Gates
+For daily pre-MVP work, run the affected tests or `make test` (core smoke suite). Run tests for affected features outside that suite explicitly.
 Every commit MUST pass all three checks with zero errors or warnings:
 ```bash
 .venv/bin/ruff check .

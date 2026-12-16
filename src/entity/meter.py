@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from agentos.db import KernelDB, utc_now_iso
-from agentos.model import ChatMessage, LLMRequest
+from entity.db import KernelDB, utc_now_iso
+from entity.model import ChatMessage, LLMRequest
 
 PROBE = LLMRequest("Answer OK. " + "Static synthetic context. " * 350, "", (ChatMessage("user", "Cache check"),), ())
 
@@ -57,7 +57,7 @@ def _signal(conn: sqlite3.Connection, window: str, level: int) -> None:
         row = conn.execute("INSERT INTO inbox_queue(priority,source,event_type,payload,status,created_at) "
                            "VALUES(2,'budget','notice','','DONE',?)", (utc_now_iso(),))
         conn.execute("INSERT INTO deliveries(event_id,target,body) VALUES(?,'cli',?)",
-                     (row.lastrowid, f"Budget {window}: {level}% threshold; inspect agentos budget"))
+                     (row.lastrowid, f"Budget {window}: {level}% threshold; inspect entity budget"))
 
 
 def reserve(db: KernelDB, op: int, config: dict[str, Any], executor: str, *, local: bool = False,

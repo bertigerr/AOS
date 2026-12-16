@@ -1,4 +1,4 @@
-"""Stage 1.5 tests: Console REPL/pipe CLI (`agentos chat`) and stdlib Telegram Long-Polling adapter."""
+"""Stage 1.5 tests: Console REPL/pipe CLI (`entity chat`) and stdlib Telegram Long-Polling adapter."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ from typing import Any
 
 import pytest
 
-from agentos.cli import run_chat_cli
-from agentos.config import TelegramConfig, init_agentos_home
-from agentos.daemon import KernelRuntime
-from agentos.llm import LLMRequest, LLMResponse, UsageStats
-from agentos.telegram import TelegramError, TelegramPoller, split_telegram_chunks
+from entity.cli import run_chat_cli
+from entity.config import TelegramConfig, init_agentos_home
+from entity.daemon import KernelRuntime
+from entity.llm import LLMRequest, LLMResponse, UsageStats
+from entity.telegram import TelegramError, TelegramPoller, split_telegram_chunks
 
 
 class EchoLLM:
@@ -56,7 +56,8 @@ def test_cli_chat_pipe_mode_combines_prompt_and_stdin(tmp_path: Path) -> None:
     )
     assert rc == 0
     assert stdout.getvalue().strip() == "ack: Review migration"
-    assert "[kernel: epoch=1 | ctx=1% | kv_hit=90% | running=none]" in stderr.getvalue()
+    assert ("[kernel: epoch=1 | ctx=1% | kv_hit=90% | running=none | provider=anthropic | "
+            "model=claude-sonnet-4-5 | auth=api_key | effort=provider_default]") in stderr.getvalue()
     sent_body = llm.requests[0].messages[0].content
     assert "<stdin>\ndiff --git a/foo.py b/foo.py" in sent_body
 
@@ -84,6 +85,33 @@ def test_cli_chat_interactive_repl_status_rotate_and_quit(tmp_path: Path) -> Non
     assert "ack: First interactive turn" in rendered
     assert "[P0 interrupt] Hot-rotated epoch 1 -> 2" in rendered
     assert "epoch=2" in rendered
+
+
+@pytest.mark.parametrize("attached", [False, True])
+def test_paste_is_one_message_not_commands(tmp_path: Path, attached: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = init_agentos_home(tmp_path / "node").home
+    llm = EchoLLM()
+    paste = "/rotate not a command\n\n/quit\nlast line\n"
+    inputs = deque([paste])
+    sent: list[tuple[str, dict[str, str]]] = []
+
+    def read(prompt: str) -> str:
+        if not inputs:
+            raise KeyboardInterrupt
+        return inputs.popleft()
+
+    def chat() -> int:
+        return run_chat_cli(home=str(home), prompt_parts=(), stdin=io.StringIO(), stdout=io.StringIO(),
+                            stderr=io.StringIO(), llm=llm, input_fn=read)
+
+    if attached:
+        monkeypatch.setattr("entity_adapters.cli.request", lambda cfg, cmd, data, out, **kw: sent.append((cmd, data)))
+        with KernelRuntime.open(home, llm=llm, owner="service"):
+            assert chat() == 0
+        assert sent == [("message", {"text": paste.strip()})] and not llm.requests
+    else:
+        assert chat() == 0 and len(llm.requests) == 1
+        assert llm.requests[0].messages[-1].content.startswith(paste.strip() + "\n\n[kernel: epoch=1")
 
 
 def test_telegram_poller_enforces_allowed_user_id_offsets_and_redacts_errors(tmp_path: Path) -> None:
@@ -233,7 +261,7 @@ def test_telegram_held_output_retries_only_unsent_chunks(tmp_path: Path) -> None
         assert delivered_chunks == []
         assert rt.db.get_meta("telegram_update_offset", "0") == "0"
 
-        from agentos_adapters.telegram import decide, held
+        from entity_adapters.telegram import decide, held
 
         assert poller.poll_once(rt) == 0  # Held output does not block or replay the input.
         assert rt.db.get_meta("telegram_update_offset") == "201"

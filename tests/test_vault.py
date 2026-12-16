@@ -12,7 +12,7 @@ import pytest
 from test_capsule import keys
 from test_continuity import node as node
 
-from agentos.daemon import KernelRuntime
+from entity.daemon import KernelRuntime
 from scripts import capsule, continuity
 from scripts.vault import MONTH, Vault, kept
 
@@ -274,7 +274,7 @@ def test_real_https_object_roundtrip(vault: Vault, tmp_path: Path, monkeypatch: 
 
 @pytest.mark.parametrize("protected", ["disk", "usb", "token", "key", "below"])
 def test_new_mount_must_not_cover_existing_enrollment(vault: Vault, tmp_path: Path, protected: str) -> None:
-    from agentos.config import KernelConfig, mount_workbench
+    from entity.config import KernelConfig, mount_workbench
 
     work = tmp_path / "new"
     config = vault.home / "continuity.toml"
@@ -297,8 +297,8 @@ def test_new_mount_must_not_cover_existing_enrollment(vault: Vault, tmp_path: Pa
 
 
 def test_do_not_share_or_nest_recovery_files(node: Path, tmp_path: Path) -> None:
-    from agentos.config import mount_workbench
-    from agentos.sandbox import SecretScrubber, copy_workspace, safe_read_file
+    from entity.config import mount_workbench
+    from entity.sandbox import SecretScrubber, copy_workspace, safe_read_file
     from scripts.forge.runner import RunError, check_path
 
     wb = tmp_path / "tree"

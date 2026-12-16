@@ -1,4 +1,4 @@
-"""Stage 2.1 tests: workbench.toml manifest parser, idempotent `agentos workbench mount`, and Zone A immutability."""
+"""Stage 2.1 tests: workbench.toml manifest parser, idempotent `entity workbench mount`, and Zone A immutability."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from agentos.cli import main as cli_main
-from agentos.config import KernelConfig, WorkbenchManifest, init_agentos_home, mount_workbench
-from agentos.db import KernelDB
-from agentos.mmu import EpochMMU
+from entity.cli import main as cli_main
+from entity.config import KernelConfig, WorkbenchManifest, init_agentos_home, mount_workbench
+from entity.db import KernelDB
+from entity.mmu import EpochMMU
 
 
 def _repo_root() -> Path:

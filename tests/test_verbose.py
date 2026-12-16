@@ -16,13 +16,13 @@ import pytest
 from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 
-from agentos import daemon
-from agentos.cli import run_chat_cli
-from agentos.config import init_agentos_home
-from agentos.daemon import KernelRuntime
-from agentos.llm import LLMError, LLMRequest, LLMResponse, ToolCall
-from agentos.sandbox import REDACTED
-from agentos_adapters import memory
+from entity import daemon
+from entity.cli import run_chat_cli
+from entity.config import init_agentos_home
+from entity.daemon import KernelRuntime
+from entity.llm import LLMError, LLMRequest, LLMResponse, ToolCall
+from entity.sandbox import REDACTED
+from entity_adapters import memory
 from toolbox.memory import Ledger
 
 
@@ -161,7 +161,7 @@ def test_service_and_attached_chat_trace_scope(tmp_path: Path, service_verbose: 
     home = init_agentos_home(tmp_path / "node").home
     # Missing key fails before transport. Exercise both sides of the actual local queue.
     env = {**os.environ, "AGENTOS_HOME": str(home), "AGENTOS_ROOT_API_KEY": ""}
-    cli = [sys.executable, "-m", "agentos"]
+    cli = [sys.executable, "-m", "entity"]
     flags = ["--verbose"] if service_verbose else []
     with subprocess.Popen([*cli, "up", *flags], env=env, stdout=subprocess.PIPE, text=True) as proc:
         try:

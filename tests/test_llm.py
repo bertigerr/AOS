@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 
-from agentos.config import RootConfig
-from agentos.llm import (
+from entity.config import RootConfig
+from entity.llm import (
     ChatMessage,
     HttpLLMClient,
     LLMError,
@@ -30,6 +30,57 @@ SAMPLE_TOOL = ToolSpec(
         "required": ["new_global_state_md"],
     },
 )
+
+
+def test_optional_direct_api_counters_do_not_change_token_totals() -> None:
+    client = HttpLLMClient(RootConfig())
+    anthropic = client._parse_anthropic({"usage": {"input_tokens": 42, "cache_creation_input_tokens": 8,
+                                                   "output_tokens": 7}}).usage
+    compat = client._parse_openai_compat({"usage": {"prompt_tokens": 50, "completion_tokens": 7,
+                                                   "prompt_tokens_details": {"cached_tokens": None},
+                                                   "completion_tokens_details": {"reasoning_tokens": 4}}}).usage
+    gemini = client._parse_gemini({"usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 7,
+                                                    "thoughtsTokenCount": 3}}).usage
+    for usage in (anthropic, compat, gemini):
+        assert usage.reported and (usage.input_tokens, usage.output_tokens) == (50, 7)
+        assert usage.cached_tokens is None and usage.kv_hit_pct is None
+    assert anthropic.cache_write_tokens == 8 and anthropic.reasoning_tokens is None
+    assert compat.reasoning_tokens == 4 and gemini.reasoning_tokens == 3
+    assert compat.cache_write_tokens is gemini.cache_write_tokens is None
+    split = client._parse_openai_compat({"usage": {"prompt_cache_hit_tokens": 8, "prompt_cache_miss_tokens": 24,
+                                                  "completion_tokens": 7}}).usage
+    assert (split.input_tokens, split.cached_tokens, split.kv_hit_pct) == (32, 8, 25.0)
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "gemini"])
+def test_root_history_grows_after_stable_cache_prefix(provider: str) -> None:
+    sent: list[dict[str, Any]] = []
+
+    def send(method: str, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+        sent.append(json.loads(body))
+        return 200, b'{}'
+
+    client = HttpLLMClient(RootConfig(provider=provider), api_key="local", transport=send)
+    zone_b = "snapshot\n\n<recent_ui_log_tail>\nold logs\n</recent_ui_log_tail>"
+    first = (ChatMessage("user", "question"),)
+    next_step = (*first, ChatMessage("assistant", tool_calls=(ToolCall("a", "fs_list", {}),)),
+                 ChatMessage("tool", tool_results=(ToolResult("a", "fs_list", "result"),)))
+    for messages in (first, next_step):
+        client.complete(LLMRequest("frozen", zone_b, messages, (SAMPLE_TOOL,)))
+    before, after = sent
+    assert before["tools"] == after["tools"]
+    if provider == "anthropic":
+        assert before["system"] == after["system"] and before["messages"] == after["messages"][:1]
+        assert before["cache_control"] == after["cache_control"] == {"type": "ephemeral"}
+        assert after["messages"][-1]["content"][0]["type"] == "tool_result"
+        client.complete(LLMRequest("frozen", zone_b, first, prefix_version=1))
+        assert "cache_control" not in sent[-1]
+        client.complete(LLMRequest("brief", "", first))
+        assert "cache_control" not in sent[-1]
+    else:
+        assert before["systemInstruction"] == after["systemInstruction"]
+        assert before["contents"] == after["contents"][:1]
+        assert "cache_control" not in after and "cachedContent" not in after
 
 
 def test_anthropic_cache_breakpoints_custom_base_url_and_kv_hit() -> None:
@@ -96,6 +147,7 @@ def test_anthropic_cache_breakpoints_custom_base_url_and_kv_hit() -> None:
 
     assert captured["url"] == "https://llm-gateway.acme.internal/anthropic/v1/messages"
     assert captured["headers"]["x-api-key"] == "test-anthropic-key"
+    assert "cache_control" not in captured["payload"]
     sys_blocks = captured["payload"]["system"]
     assert len(sys_blocks) == 2
     assert sys_blocks[0] == {

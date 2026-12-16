@@ -17,14 +17,14 @@ from dataclasses import asdict
 from itertools import zip_longest
 from pathlib import Path
 
-import agentos
-import agentos_adapters
-from agentos import __version__, artifacts
-from agentos.config import SUPPORTED_ROOT_PROVIDERS, KernelConfig, WorkbenchManifest
-from agentos.daemon import HomeRuntimeLock
-from agentos.db import KernelDB, utc_now_iso
-from agentos.mmu import EpochMMU
-from agentos_adapters.memory import read_history
+import entity
+import entity_adapters
+from entity import __version__, artifacts
+from entity.config import SUPPORTED_ROOT_PROVIDERS, KernelConfig, WorkbenchManifest
+from entity.daemon import HomeRuntimeLock
+from entity.db import KernelDB, utc_now_iso
+from entity.mmu import EpochMMU
+from entity_adapters.memory import read_history
 
 DB = Path("runtime/kernel.sqlite")
 WAL = Path("runtime/kernel.sqlite-wal")
@@ -266,9 +266,9 @@ def engine_files() -> dict[str, str]:
     # Pin the actual installed modules, not just a release number or arbitrary checkout contents.
     hashes = {}
     for package, names in (
-        (agentos, "__init__ __main__ artifacts cli config ctl daemon db guard llm meter mmu model "
+        (entity, "__init__ __main__ artifacts cli config ctl daemon db guard llm meter mmu model "
                   "procmgr sandbox telegram watch"),
-        (agentos_adapters, "__init__ cli http memory operator tasks telegram"),
+        (entity_adapters, "__init__ cli http memory operator tasks telegram"),
     ):
         if not package.__file__:
             raise ValueError("Missing engine source")

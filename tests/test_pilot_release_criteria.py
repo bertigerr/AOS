@@ -10,11 +10,11 @@ from urllib.parse import quote
 
 import pytest
 
-from agentos.cli import run_chat_cli
-from agentos.config import KernelConfig, atomic_write_text, init_agentos_home
-from agentos.daemon import KernelRuntime, RuntimeBusyError
-from agentos.llm import LLMRequest, LLMResponse, ToolCall, UsageStats
-from agentos.sandbox import SandboxViolationError, SecretScrubber, run_configured_bash, worker_command
+from entity.cli import run_chat_cli
+from entity.config import KernelConfig, atomic_write_text, init_agentos_home
+from entity.daemon import KernelRuntime, RuntimeBusyError
+from entity.llm import LLMRequest, LLMResponse, ToolCall, UsageStats
+from entity.sandbox import SandboxViolationError, SecretScrubber, run_configured_bash, worker_command
 
 
 class _ScriptedLLM:

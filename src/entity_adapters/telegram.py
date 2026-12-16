@@ -10,12 +10,12 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-from agentos.config import TelegramConfig, resolve_secret_ref
-from agentos.db import KernelDB, digest, utc_now_iso
-from agentos.llm import LLMError, TransportFn, stdlib_http_transport
+from entity.config import TelegramConfig, resolve_secret_ref
+from entity.db import KernelDB, digest, utc_now_iso
+from entity.llm import LLMError, TransportFn, stdlib_http_transport
 
 if TYPE_CHECKING:
-    from agentos.daemon import KernelRuntime
+    from entity.daemon import KernelRuntime
 
 MAX_TELEGRAM_TEXT_LEN = 4000
 OFFSET_META_KEY = "telegram_update_offset"

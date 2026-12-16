@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from agentos.config import KernelConfig, atomic_write_text
-from agentos.daemon import KernelRuntime
+from entity.config import KernelConfig, atomic_write_text
+from entity.daemon import KernelRuntime
 from scripts import capsule, continuity
 from scripts.continuity import require
 

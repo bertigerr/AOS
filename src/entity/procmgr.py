@@ -17,13 +17,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from agentos import artifacts, meter
-from agentos.config import HarnessConfig, KernelConfig, ProfileConfig, WorkbenchManifest, atomic_write_text
-from agentos.ctl import WorkerSocketBroker
-from agentos.db import KernelDB, utc_now_iso
-from agentos.guard import capture, guarded, stop_group, suspend
-from agentos.llm import ChatMessage, LLMRequest, LLMResponse
-from agentos.sandbox import (
+from entity import artifacts, meter
+from entity.config import HarnessConfig, KernelConfig, ProfileConfig, WorkbenchManifest, atomic_write_text
+from entity.ctl import WorkerSocketBroker
+from entity.db import KernelDB, utc_now_iso
+from entity.guard import capture, guarded, stop_group, suspend
+from entity.llm import ChatMessage, LLMRequest, LLMResponse
+from entity.sandbox import (
     SandboxViolationError,
     SecretScrubber,
     build_sanitized_env,
@@ -32,7 +32,7 @@ from agentos.sandbox import (
     resolve_workbench_secrets_dir,
     worker_command,
 )
-from agentos_adapters.memory import worker_search
+from entity_adapters.memory import worker_search
 
 DEFAULT_MAX_TOKENS = 200_000
 MAX_VERIFY_RETRIES = 2
@@ -130,8 +130,8 @@ class ProcessManager:
         inbox = inbox_p.read_text(encoding="utf-8").strip() if inbox_p.is_file() else ""
         parts = [
             "Execute the task in the working directory. Read AGENTS.md and state.md if present.",
-            "Use `agentos-ctl run-skill <skill> [args]` for credentialed tools; "
-            '`agentos-ctl escalate --question "..."` if blocked.',
+            "Use `entity-ctl run-skill <skill> [args]` for credentialed tools; "
+            '`entity-ctl escalate --question "..."` if blocked.',
             f"<brief>\n{brief}\n</brief>",
         ]
         if inbox:

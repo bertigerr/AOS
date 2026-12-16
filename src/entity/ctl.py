@@ -1,4 +1,4 @@
-"""Sandbox bridge `agentos-ctl` and Out-of-Process `.creds/` Secret Broker over `<pid>.sock`."""
+"""Sandbox bridge `entity-ctl` and Out-of-Process `.creds/` Secret Broker over `<pid>.sock`."""
 
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from agentos.config import WorkbenchManifest
-from agentos.guard import capture
-from agentos.sandbox import (
+from entity.config import WorkbenchManifest
+from entity.guard import capture
+from entity.sandbox import (
     MAX_OUTPUT_CHARS,
     SandboxViolationError,
     SecretScrubber,
@@ -33,7 +33,7 @@ MAX_RPC_BYTES = 65_536
 EscalateCallback = Callable[[str, str, str], None]
 
 class BrokerError(RuntimeError):
-    """Raised when `agentos-ctl` cannot complete an RPC with the supervisor socket."""
+    """Raised when `entity-ctl` cannot complete an RPC with the supervisor socket."""
 
 def _open_unix_addr(sock_path: Path) -> tuple[str, int | None]:
     raw = str(sock_path)
@@ -237,7 +237,7 @@ def rpc_call(sock_path: Path, payload: dict[str, Any], *, timeout_sec: float = 1
     return parsed
 
 def build_ctl_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agentos-ctl", description="AgentOS worker sandbox RPC client")
+    parser = argparse.ArgumentParser(prog="entity-ctl", description="AgentOS worker sandbox RPC client")
     parser.add_argument("--socket", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
     search = sub.add_parser("mem-search", help="Search this workbench’s shared documents only")

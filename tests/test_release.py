@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 from test_procmgr import _ScriptedLLM, _setup_worker_node
 
-from agentos.config import init_agentos_home, mount_workbench
-from agentos.daemon import KernelRuntime
-from agentos.db import KernelDB
-from agentos.llm import LLMError, LLMRequest, LLMResponse, ToolCall, UsageStats
+from entity.config import init_agentos_home, mount_workbench
+from entity.daemon import KernelRuntime
+from entity.db import KernelDB
+from entity.llm import LLMError, LLMRequest, LLMResponse, ToolCall, UsageStats
 
 USAGE = UsageStats.compute(input_tokens=10, cached_tokens=0, output_tokens=5, context_window_tokens=10000)
 
@@ -127,7 +127,7 @@ for name in ['AGENTS.md', 'verifiers/check.py']:
         continue
     raise RuntimeError(name)
 assert not any(name != 'lo' for _, name in socket.if_nameindex())
-denied = subprocess.run(['agentos-ctl','run-skill','sample'], capture_output=True)
+denied = subprocess.run(['entity-ctl','run-skill','sample'], capture_output=True)
 assert b'not authorized' in denied.stderr, denied.stderr
 Path('answer').write_text('42')
 print("isolated")
@@ -195,7 +195,7 @@ def test_deadline_kills_a_worker_that_never_writes_stdout(tmp_path: Path) -> Non
 def test_retry_rejects_link_in_place_of_protected_mount(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agentos.sandbox import SandboxViolationError, worker_command
+    from entity.sandbox import SandboxViolationError, worker_command
 
     work = tmp_path / "work"
     work.mkdir()
@@ -208,8 +208,8 @@ def test_retry_rejects_link_in_place_of_protected_mount(
 def test_starter_text_worker_uses_only_brief_and_injected_transport(tmp_path: Path) -> None:
     from collections.abc import Mapping
 
-    from agentos.config import KernelConfig
-    from agentos.llm import HttpLLMClient
+    from entity.config import KernelConfig
+    from entity.llm import HttpLLMClient
 
     home = init_agentos_home(tmp_path / "home").home
     wb = tmp_path / "demo"
@@ -237,7 +237,7 @@ def test_starter_text_worker_uses_only_brief_and_injected_transport(tmp_path: Pa
 def test_release_candidate_agrees_with_lock_metadata_and_console() -> None:
     import tomllib
 
-    from agentos import __version__
+    from entity import __version__
 
     root = Path(__file__).resolve().parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text())["project"]

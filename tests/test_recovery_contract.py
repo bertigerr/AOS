@@ -11,10 +11,10 @@ import pytest
 from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 
-from agentos.config import KernelConfig, TelegramConfig, init_agentos_home
-from agentos.daemon import ContextDenied, KernelRuntime
-from agentos.llm import LLMError, LLMRequest, LLMResponse, ToolCall
-from agentos_adapters.telegram import TelegramError, TelegramPoller, decide, held
+from entity.config import KernelConfig, TelegramConfig, init_agentos_home
+from entity.daemon import ContextDenied, KernelRuntime
+from entity.llm import LLMError, LLMRequest, LLMResponse, ToolCall
+from entity_adapters.telegram import TelegramError, TelegramPoller, decide, held
 from scripts import continuity
 
 OK = LLMResponse("ok", (), USAGE)

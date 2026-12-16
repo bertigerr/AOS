@@ -14,9 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agentos.db import KernelDB
+from entity.db import KernelDB
 
-SUPPORTED_ROOT_PROVIDERS = frozenset({"anthropic", "openai_compat", "gemini"})
+SUPPORTED_ROOT_PROVIDERS = frozenset({"anthropic", "openai_compat", "gemini", "chatgpt"})
 SUPPORTED_BASH_MODES = frozenset({"disabled", "bwrap", "host_unsandboxed"})
 SUPPORTED_WB_SANDBOXES = frozenset({"local", "bwrap", "docker"})
 WB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -52,6 +52,7 @@ class RootConfig:
     rotate_soft_pct: int = 65
     rotate_hard_oom_pct: int = 90
     ui_tail_messages: int = 8
+    chatgpt_session: Path | None = None
 
 @dataclass(frozen=True, slots=True)
 class SupervisorConfig:
@@ -152,8 +153,10 @@ class KernelConfig:
     def recipient(self) -> str:
         """Pin the model destination, not local tools or workspace configuration."""
         root = self.root
-        binding = ("recipient-v2", root.provider, root.model, root.base_url,
-                   resolve_secret_ref(root.api_key_ref, required=False))
+        # OAuth access tokens rotate. Pin the verified subject + issued client (workspace) instead.
+        identity = root.chatgpt_session.stem if root.chatgpt_session else resolve_secret_ref(
+            root.api_key_ref, required=False)
+        binding = ("recipient-v2", root.provider, root.model, root.base_url, identity)
         return hashlib.sha256(repr(binding).encode()).hexdigest()
 
     @classmethod
@@ -161,7 +164,7 @@ class KernelConfig:
         resolved_home = resolve_agentos_home(home)
         cfg_path = resolved_home / "kernel.toml"
         if not cfg_path.is_file():
-            raise FileNotFoundError(f"Missing kernel config at {cfg_path}; run 'agentos init' first.")
+            raise FileNotFoundError(f"Missing kernel config at {cfg_path}; run 'entity init' first.")
         return cls.from_dict(resolved_home, tomllib.loads(cfg_path.read_text(encoding="utf-8")))
 
     @classmethod
@@ -175,6 +178,12 @@ class KernelConfig:
             raise ValueError(f"Unsupported security.bash_mode={bash_mode!r}; expected {sorted(SUPPORTED_BASH_MODES)}")
         if (provider := str(root_tb.get("provider", "anthropic"))) not in SUPPORTED_ROOT_PROVIDERS:
             raise ValueError(f"Unsupported root.provider={provider!r}; expected {sorted(SUPPORTED_ROOT_PROVIDERS)}")
+        session = None
+        if provider == "chatgpt":
+            account = str(root_tb.get("chatgpt_account", ""))
+            if root_tb.get("base_url") or root_tb.get("api_key_ref") or not re.fullmatch("[0-9a-f]{64}", account):
+                raise ValueError("ChatGPT uses a fixed endpoint and no API key; run entity chatgpt login")
+            session = home / "runtime" / "chatgpt" / f"{account}.json"
         soft_pct, hard_pct = int(root_tb.get("rotate_soft_pct", 65)), int(root_tb.get("rotate_hard_oom_pct", 90))
         if not (1 <= soft_pct < hard_pct <= 100):
             raise ValueError(f"Invalid rotation thresholds: soft={soft_pct}, hard={hard_pct}")
@@ -234,9 +243,9 @@ class KernelConfig:
                 int(tg_tb.get("allowed_user_id", 0))),
             root=RootConfig(
                 provider, str(root_tb.get("base_url", "")).rstrip("/"), str(root_tb.get("model", "claude-sonnet-4-5")),
-                str(root_tb.get("api_key_ref", "env://AGENTOS_ROOT_API_KEY")), ctx_win,
+                "" if session else str(root_tb.get("api_key_ref", "env://AGENTOS_ROOT_API_KEY")), ctx_win,
                 int(root_tb.get("max_output_tokens", 4096)), int(root_tb.get("cache_ttl_minutes", 60)),
-                soft_pct, hard_pct, ui_tail,
+                soft_pct, hard_pct, ui_tail, session,
             ),
             supervisor=SupervisorConfig(int(sup_tb.get("max_concurrent_workers", 5)),
                                         int(sup_tb.get("max_spawn_depth", 1))),
@@ -298,6 +307,26 @@ def atomic_write_text(target: Path, content: str, *, mode: int = 0o600) -> None:
         tmp_path.unlink(missing_ok=True)
         raise
 
+def edit_root_settings(home: Path, original: str, values: dict[str, str]) -> str:
+    """Change simple ROOT fields only. Refuse to rewrite unrelated TOML policy."""
+    updated = []
+    inside = False
+    for line in original.splitlines():
+        if line.strip().startswith("["):
+            inside = bool(re.fullmatch(r"\s*\[root\]\s*(#.*)?", line))
+            updated.append(line)
+            if inside:
+                updated.extend(f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in values.items())
+        elif not inside or line.partition("=")[0].strip() not in values:
+            updated.append(line)
+    text = "\n".join(updated) + "\n"
+    expected = tomllib.loads(original)
+    expected.setdefault("root", {}).update(values)
+    if tomllib.loads(text) != expected:
+        raise ValueError("Edit complex TOML manually")
+    KernelConfig.from_dict(home, expected)
+    return text
+
 def _read_template(filename: str, fallback: str) -> str:
     cand = Path(__file__).with_name("templates") / filename
     if not cand.exists():
@@ -315,7 +344,7 @@ def render_index_md(mounts: Mapping[str, Path], toolbox_dir: Path | None = None)
             except (OSError, ValueError, tomllib.TOMLDecodeError):
                 lines.append(f"- `{wb_id}` -> `{wb_path}`")
     else:
-        lines.append("- None mounted yet (`agentos workbench mount <path>`).")
+        lines.append("- None mounted yet (`entity workbench mount <path>`).")
     tb = toolbox_dir if toolbox_dir is not None else (Path(__file__).resolve().parents[2] / "toolbox")
     skills = [f"- `{s.parent.name}`" for s in sorted(tb.glob("*/SKILL.md"))] if tb.is_dir() else []
     return "\n".join([*lines, "", "## Shared Toolbox", *(skills or ["- No shared skills installed."])]) + "\n"

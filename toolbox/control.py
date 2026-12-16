@@ -3,21 +3,18 @@ from __future__ import annotations
 
 import difflib
 import hashlib
-import json
 import os
-import re
 import secrets
 import shutil
 import sqlite3
 import subprocess
 import time
-import tomllib
 from urllib.parse import urlsplit
 
-from agentos import meter
-from agentos.config import KernelConfig, atomic_write_text
-from agentos.daemon import KernelRuntime
-from agentos.sandbox import SecretScrubber
+from entity import meter
+from entity.config import KernelConfig, atomic_write_text, edit_root_settings
+from entity.daemon import KernelRuntime
+from entity.sandbox import SecretScrubber
 from scripts.continuity import regular, require
 from toolbox.memory import Row, field
 
@@ -99,7 +96,8 @@ def engine(cfg: KernelConfig) -> Row:
     except ValueError:
         base_url = None
     return dict(provider=cfg.root.provider, model=cfg.root.model, base_url=base_url,
-                configured=bool(cfg.root.api_key_ref), revision=revision((cfg.home / "kernel.toml").read_text()),
+                configured=bool(cfg.root.api_key_ref or cfg.root.chatgpt_session),
+                revision=revision((cfg.home / "kernel.toml").read_text()),
                 installed={cmd: bool(shutil.which(cmd)) for cmd in ("pi", "claude", "codex", "agy")})
 
 
@@ -120,25 +118,12 @@ def configure(cfg: KernelConfig, data: Row) -> str:
         require(secret.isprintable(), "Invalid key")
         path = cfg.home / "runtime" / (secrets.token_hex(16) + ".key")
         values["api_key_ref"] = "file://" + str(path)
-    updated = []
-    inside = False
-    for line in original.splitlines():
-        if line.strip().startswith("["):
-            inside = bool(re.fullmatch(r"\s*\[root\]\s*(#.*)?", line))
-            updated.append(line)
-            if inside:
-                updated.extend(f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in values.items())
-        elif not inside or line.partition("=")[0].strip() not in values:
-            updated.append(line)
-    text = "\n".join(updated) + "\n"
-    expected = tomllib.loads(original)
-    expected["root"].update(values)
-    require(tomllib.loads(text) == expected, "Edit complex TOML manually")
-    KernelConfig.from_dict(cfg.home, expected)
+    require(provider != "chatgpt", "Stop the service and run entity chatgpt login to configure plan usage")
+    text = edit_root_settings(cfg.home, original, values)
     if secret:
         atomic_write_text(path, secret)
     atomic_write_text(config, text)
-    return "Saved. Restart the owner; changed recipients require local agentos context approval."
+    return "Saved. Restart the owner; changed recipients require local entity context approval."
 
 
 def probe(rt: KernelRuntime) -> Row:
@@ -171,7 +156,9 @@ def processes(cfg: KernelConfig, db: sqlite3.Connection) -> Row:
     totals = {r[0]: {"tokens": r[1], "usd": r[2] / 1_000_000, "unknown": r[3], "cached": r[4]}
               for r in db.execute(
                   "SELECT COALESCE(p.workbench,c.task),COALESCE(SUM(CASE WHEN unit='tokens' THEN units END),0),"
-                  "COALESCE(SUM(actual),0),COUNT(*)-COUNT(actual),SUM(cached) FROM charges c "
+                  "COALESCE(SUM(actual),0),COUNT(*)-COUNT(actual),"
+                  "CASE WHEN COUNT(*) FILTER(WHERE unit='tokens' AND cached IS NULL)=0 THEN SUM(cached) END "
+                  "FROM charges c "
                   "LEFT JOIN proc_table p ON c.task=p.pid WHERE window=? AND c.state!='cancelled' GROUP BY 1",
                   (meter.day(config),))}
     return {"rows": rows, "totals": totals, "budget": meter.summary(db, config)}

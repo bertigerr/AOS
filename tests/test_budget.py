@@ -10,11 +10,11 @@ from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 from test_service import service_home
 
-from agentos import meter
-from agentos.config import init_agentos_home
-from agentos.daemon import KernelRuntime
-from agentos.db import KernelDB
-from agentos.llm import LLMRequest, LLMResponse, UsageStats
+from entity import meter
+from entity.config import init_agentos_home
+from entity.daemon import KernelRuntime
+from entity.db import KernelDB
+from entity.llm import LLMRequest, LLMResponse, UsageStats
 from toolbox.control import processes
 
 TARIFF: dict[str, Any] = dict(strict=True, price="fixed", per_call_micros=80, daily_micros=100,
@@ -120,6 +120,17 @@ def test_native_worker_distinguishes_fifteen_tokens_and_free(tmp_path: Path, pri
         assert row["cost_usd"] == (None if price == "unknown" else 0)
         assert page["totals"]["local"]["unknown"] == int(price == "unknown")
         assert page["budget"]["by_price"] == {price: 1}
+
+
+def test_cache_total_only_requires_counters_on_token_receipts(tmp_path: Path) -> None:
+    home = init_agentos_home(tmp_path / "node").home
+    with KernelRuntime.open(home) as rt:
+        for unit, cached in [("tokens", 12), ("commands", None)]:
+            op = intent(rt.db)
+            meter.reserve(rt.db, op, {}, "mock")
+            meter.dispatch(rt.db, op)
+            meter.settle(rt.db, op, units=20, unit=unit, cached=cached)
+        assert processes(rt.config, rt.db.conn)["totals"]["job"]["cached"] == 12
 
 
 def test_complete_history_not_dashboard_page(tmp_path: Path) -> None:

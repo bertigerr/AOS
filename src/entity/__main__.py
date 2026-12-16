@@ -1,4 +1,4 @@
-from agentos.cli import main
+from entity.cli import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

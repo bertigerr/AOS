@@ -63,7 +63,7 @@ def verify_source(source: tarfile.TarFile, version: str) -> None:
             require((tree / name).is_file(), f"Missing operator source {name}")
         env = {"HOME": str(base), "AGENTOS_HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
                "PYTHONPATH": str(tree / "src")}
-        cli = [sys.executable, "-S", "-P", "-m", "agentos"]
+        cli = [sys.executable, "-S", "-P", "-m", "entity"]
         subprocess.run([*cli, "init"], cwd=base, env=env, check=True, timeout=10, stdout=subprocess.DEVNULL)
         config = home / "kernel.toml"
         config.write_text(config.read_text().replace("127.0.0.1:7700", "127.0.0.1:0"))
@@ -104,7 +104,7 @@ def verify(directory: Path) -> None:
         for member in binary.infolist():
             check_public_file(member.filename, binary.read(member))
         for template in (root / "templates").glob("*.example.*"):
-            require(binary.read(f"agentos/templates/{template.name}") == template.read_bytes(), template.name)
+            require(binary.read(f"entity/templates/{template.name}") == template.read_bytes(), template.name)
         require(not any(p.startswith(("scripts/", "toolbox/")) for p in binary.namelist()),
                 "Operator-only code in runtime wheel")
         verify_source(source, version)
@@ -122,13 +122,13 @@ def verify(directory: Path) -> None:
         subprocess.run([uv, "pip", "install", "--offline", "--no-deps", "--python", str(venv / "bin/python"),
                         str(wheel)], check=True)
         env = {"HOME": str(base), "AGENTOS_HOME": str(home), "PATH": f"{venv}/bin:/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
-        exe = str(venv / "bin/agentos")
+        exe = str(venv / "bin/entity")
 
         def cli(*args: str) -> str:
             return subprocess.check_output([exe, *args], env=env, cwd=base, text=True, timeout=15)
 
-        require(cli("--version").strip() == f"agentos {version}", "Version mismatch")
-        subprocess.run([str(venv / "bin/agentos-ctl"), "--help"], cwd=base, env=env, check=True,
+        require(cli("--version").strip() == f"entity {version}", "Version mismatch")
+        subprocess.run([str(venv / "bin/entity-ctl"), "--help"], cwd=base, env=env, check=True,
                        stdout=subprocess.DEVNULL)
         cli("init")
         require("idempotent" in cli("init"), "Non-idempotent bootstrap")

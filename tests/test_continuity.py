@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from agentos.config import KernelConfig, init_agentos_home, mount_workbench
-from agentos.daemon import HomeRuntimeLock
-from agentos.db import KernelDB
-from agentos.mmu import EpochMMU
+from entity.config import KernelConfig, init_agentos_home, mount_workbench
+from entity.daemon import HomeRuntimeLock
+from entity.db import KernelDB
+from entity.mmu import EpochMMU
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/continuity.py"
 DB = "runtime/kernel.sqlite"

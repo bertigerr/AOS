@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from agentos.config import KernelConfig, init_agentos_home
-from agentos.db import KernelDB
-from agentos.llm import ToolSpec, UsageStats
-from agentos.mmu import EpochMMU
+from entity.config import KernelConfig, init_agentos_home
+from entity.db import KernelDB
+from entity.llm import ToolSpec, UsageStats
+from entity.mmu import EpochMMU
 
 ROTATE_SPEC = ToolSpec(
     name="session_rotate",
@@ -42,7 +42,8 @@ def test_zones_a_and_b_are_byte_for_byte_immutable_across_turns_and_reloads(tmp_
 
         # Turn 1
         mmu.append_user_turn("Inspect node status")
-        assert "[kernel: epoch=1 | ctx=0% | kv_hit=0% | running=none]" in mmu.zone_c[-1].content
+        engine = "provider=anthropic | model=claude-sonnet-4-5 | auth=api_key | effort=provider_default"
+        assert f"[kernel: epoch=1 | ctx=0% | kv_hit=N/A | running=none | {engine}]" in mmu.zone_c[-1].content
         mmu.append_assistant_turn(
             "Node healthy.",
             (),
@@ -65,7 +66,7 @@ def test_zones_a_and_b_are_byte_for_byte_immutable_across_turns_and_reloads(tmp_
         req = mmu.build_request((BASH_SPEC, ROTATE_SPEC), session_rotate_tool=ROTATE_SPEC)
         assert req.zone_a.encode("utf-8") == zone_a_initial
         assert req.zone_b.encode("utf-8") == zone_b_initial
-        assert "[kernel: epoch=1 | ctx=5% | kv_hit=94% | running=none]" in req.messages[-1].content
+        assert f"[kernel: epoch=1 | ctx=5% | kv_hit=94% | running=none | {engine}]" in req.messages[-1].content
 
         # Reloading EpochMMU in a new CLI invocation restores the exact frozen prefix
         mmu_reloaded = EpochMMU(cfg, db)
@@ -81,6 +82,28 @@ def test_zones_a_and_b_are_byte_for_byte_immutable_across_turns_and_reloads(tmp_
         assert "Edited mid-epoch" in mmu_reloaded.zone_a
         assert "Global State v2" in mmu_reloaded.zone_b
         assert len(list(mmu_reloaded.zone_c)) == 0
+        assert "kv_hit=N/A" in mmu_reloaded.format_telemetry_footer()
+        assert json.loads(rec.archive_path.read_text().splitlines()[0])["last_kv_hit_pct"] == 94
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(("legacy_hit", "expected"), [(0.0, "N/A"), (74.4, "74.4%")])
+def test_legacy_snapshot_only_trusts_nonzero_hit(tmp_path: Path, legacy_hit: float, expected: str) -> None:
+    cfg, db, mmu = _boot_mmu(tmp_path)
+    try:
+        mmu.append_user_turn("original")
+        path = cfg.home / "runtime/active_epoch.json"
+        old = json.loads(path.read_bytes())
+        old.pop("last_cached_tokens")
+        old.pop("last_reasoning_tokens")
+        old["last_kv_hit_pct"] = legacy_hit
+        path.write_text(json.dumps(old))
+        before = path.read_bytes()
+        restored = EpochMMU(cfg, db)
+        assert f"kv_hit={expected}" in restored.format_telemetry_footer()
+        assert (restored.zone_a, restored.zone_b, restored.zone_c) == (mmu.zone_a, mmu.zone_b, mmu.zone_c)
+        assert path.read_bytes() == before
     finally:
         db.close()
 

@@ -7,11 +7,11 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from agentos import artifacts
-from agentos.config import KernelConfig, WorkbenchManifest
-from agentos.db import KernelDB, utc_now_iso
-from agentos.sandbox import safe_read_file
-from agentos_adapters.operator import node_scrubber
+from entity import artifacts
+from entity.config import KernelConfig, WorkbenchManifest
+from entity.db import KernelDB, utc_now_iso
+from entity.sandbox import safe_read_file
+from entity_adapters.operator import node_scrubber
 
 Row = dict[str, Any]
 

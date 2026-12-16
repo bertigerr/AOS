@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 from test_procmgr import _ScriptedLLM
 
-from agentos.cli import main
-from agentos.config import init_agentos_home
-from agentos.daemon import KernelRuntime
-from agentos.llm import HttpLLMClient
+from entity.cli import main
+from entity.config import init_agentos_home
+from entity.daemon import KernelRuntime
+from entity.llm import HttpLLMClient
 
 
 def test_diagnose_is_local_and_never_takes_ownership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -45,6 +45,22 @@ def test_diagnose_is_local_and_never_takes_ownership(tmp_path: Path, monkeypatch
     config.write_text('broken = "' + secret)
     assert main(["diagnose"]) == 1
     assert secret not in capsys.readouterr().out
+
+
+def test_first_chat_without_key_does_not_pin_empty_recipient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+
+    home = init_agentos_home(tmp_path / "node").home
+    monkeypatch.delenv("AGENTOS_ROOT_API_KEY", raising=False)
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    assert main(["chat", "--home", str(home), "hello"]) == 1
+    assert "chatgpt login" in capsys.readouterr().err
+    assert not (home / "runtime/active_epoch.json").exists()
+    monkeypatch.setenv("AGENTOS_ROOT_API_KEY", "configured-later")
+    assert main(["diagnose", "--home", str(home)]) == 0
+    assert json.loads(capsys.readouterr().out)["context"] == "first start"
 
 
 def test_service_reports_http_status_not_provider_body(tmp_path: Path) -> None:

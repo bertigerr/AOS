@@ -13,13 +13,13 @@ from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
-from agentos import meter
-from agentos.config import KernelConfig, WorkbenchManifest, atomic_write_text, resolve_secret_ref
-from agentos.db import InboxEvent, KernelDB, digest, utc_now_iso
-from agentos.llm import HttpLLMClient, LLMClient, LLMError, LLMRequest, LLMResponse, ToolCall, ToolResult, ToolSpec
-from agentos.mmu import EpochMMU, RotationRecord
-from agentos.procmgr import ProcessManager
-from agentos.sandbox import (
+from entity import meter
+from entity.config import KernelConfig, WorkbenchManifest, atomic_write_text, resolve_secret_ref
+from entity.db import InboxEvent, KernelDB, digest, utc_now_iso
+from entity.llm import HttpLLMClient, LLMClient, LLMError, LLMRequest, LLMResponse, ToolCall, ToolResult, ToolSpec
+from entity.mmu import EpochMMU, RotationRecord
+from entity.procmgr import ProcessManager
+from entity.sandbox import (
     SandboxViolationError,
     SecretScrubber,
     ensure_within_directory,
@@ -29,8 +29,8 @@ from agentos.sandbox import (
     safe_read_file,
     safe_read_target,
 )
-from agentos.watch import check_watches
-from agentos_adapters import memory, telegram
+from entity.watch import check_watches
+from entity_adapters import memory, telegram
 
 
 def _spec(name: str, desc: str, props: dict[str, str], req: tuple[str, ...] = ()) -> ToolSpec:
@@ -117,7 +117,7 @@ class TurnResult:
     reply_text: str
     epoch_id: int
     ctx_pct: float
-    kv_hit_pct: float
+    kv_hit_pct: float | None
     tool_calls_executed: int
     rotated_to_epoch: int | None = None
     status: str = "completed"
@@ -223,6 +223,9 @@ class KernelRuntime:
         cfg = KernelConfig.load(home)
         lock = HomeRuntimeLock.acquire(cfg.home, owner=owner)
         try:
+            # Attached clients use the service's credentials. Never pin an empty key at first chat.
+            if owner == "cli:chat" and llm is None:
+                HttpLLMClient(cfg.root).check_configured()
             db = KernelDB(cfg.home / "runtime" / "kernel.sqlite", ui_log_jsonl_path=cfg.home / "logs" / "ui_log.jsonl")
         except Exception:
             lock.release()
@@ -248,9 +251,9 @@ class KernelRuntime:
     def check_recipient(self) -> None:
         if (self.route != self.mmu.recipient or KernelConfig.load(self.config.home).recipient() != self.route
                 or isinstance(self.llm, HttpLLMClient) and self.llm.config != self.config.root):
-            raise ContextDenied("Context held: stop the owner and inspect agentos context")
+            raise ContextDenied("Context held: stop the owner and inspect entity context")
         if self.db.get_meta("recipient") != self.route:
-            raise ContextDenied("No local recipient grant. Inspect agentos context")
+            raise ContextDenied("No local recipient grant. Inspect entity context")
         epoch = self.mmu.epoch_id
         log = memory.seen(self.config.home, epoch)
         if log.exists() and json.loads(log.read_bytes())["scope"] != self.db.get_meta(f"focus:{epoch}"):
@@ -266,6 +269,8 @@ class KernelRuntime:
         if task == "root":
             self.check_recipient()
             run = self.run_id
+        if self.config.root.chatgpt_session and task not in {"root", "probe"}:
+            raise ContextDenied("ChatGPT plan usage is for ROOT only; configure a separate CLI worker")
         if task == "probe" and request != meter.PROBE:
             raise ContextDenied("Only the fixed synthetic probe is allowed")
         with KernelDB(self.db.db_path, initialize=False) as db:
@@ -393,7 +398,7 @@ class KernelRuntime:
         check = " (verifier passed)" if data.get("verified") else " (unverified)" if state == "DONE" else ""
         body = str(result or data.get("summary") or ev.payload)
         if len(body) > 12000:
-            body = body[:11900] + f"\n[truncated, see agentos result {ev.source}]"
+            body = body[:11900] + f"\n[truncated, see entity result {ev.source}]"
         return f"{ev.source} {state}{check}\n{body}"
 
     def process_next_turn(
@@ -443,9 +448,9 @@ class KernelRuntime:
                 if isinstance(exc, ContextDenied | meter.BudgetError):
                     message = f"Error: {exc}"
                 elif isinstance(exc, LLMError) and str(exc).startswith("LLM HTTP "):
-                    message = f"Error: {self.scrubber.scrub(str(exc))}. Check provider settings and agentos diagnose."
+                    message = f"Error: {self.scrubber.scrub(str(exc))}. Check provider settings and entity diagnose."
                 elif isinstance(exc, ValueError):
-                    message = "Error: Check configuration and inputs with agentos diagnose."
+                    message = "Error: Check configuration and inputs with entity diagnose."
                 else:
                     message = "[kernel: temporary LLM error, no action taken. Please retry.]"
                 if ev.priority > 1:
@@ -549,7 +554,7 @@ class KernelRuntime:
                     tc.thought_signature,
                 ) for tc in resp.tool_calls)
                 if self.owner == "cli:chat" and any(tc.name == "proc_spawn" for tc in calls):
-                    raise LLMError("Start agentos up before delegating work")
+                    raise LLMError("Start entity up before delegating work")
                 if not calls and not last_clean:
                     raise LLMError("Empty model response")
                 self.mmu.append_assistant_turn(last_clean, calls, resp.usage)
@@ -713,10 +718,10 @@ class KernelRuntime:
             if tc.name == "proc_ctl":
                 act = str(a.get("action", "")).strip().lower()
                 if self.owner == "cli:chat" and act == "resume":
-                    raise ValueError("Start agentos up first")
+                    raise ValueError("Start entity up first")
                 out = self.procmgr.control(str(a.get("pid", "")), act, str(a.get("payload") or ""))
                 if act == "result" and len(out) > 16000:
-                    out = out[:16000] + "\n[truncated, use agentos result for full output]"
+                    out = out[:16000] + "\n[truncated, use entity result for full output]"
                 return ToolResult(tc.call_id, tc.name, out, False), None
             if tc.name == "escalate":
                 kind = str(a.get("kind", "approval")).strip().lower()
@@ -756,7 +761,7 @@ class KernelRuntime:
 
     def _syscall_proc_spawn(self, args: dict[str, Any], channel: str) -> str:
         if self.owner == "cli:chat":
-            raise ValueError("Start agentos up before delegating work")
+            raise ValueError("Start entity up before delegating work")
         wb_id = str(args.get("workbench", "")).strip()
         if "verifier_cmd" in args:
             raise ValueError("Only a workbench manifest can configure a verifier")

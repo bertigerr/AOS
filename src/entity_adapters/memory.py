@@ -13,9 +13,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from agentos.config import KernelConfig, WorkbenchManifest, atomic_write_text
-from agentos.db import KernelDB
-from agentos.sandbox import SecretScrubber, safe_read_file
+from entity.config import KernelConfig, WorkbenchManifest, atomic_write_text
+from entity.db import KernelDB
+from entity.sandbox import SecretScrubber, safe_read_file
 
 type Row = dict[str, Any]
 type Chunk = tuple[str, str, int, int, str, bytes, str]

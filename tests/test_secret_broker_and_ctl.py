@@ -1,13 +1,13 @@
-"""Stage 2.2 tests: Out-of-process `.creds/` secret broker (`<pid>.sock`) and `agentos-ctl` CLI."""
+"""Stage 2.2 tests: Out-of-process `.creds/` secret broker (`<pid>.sock`) and `entity-ctl` CLI."""
 
 from __future__ import annotations
 
 import io
 from pathlib import Path
 
-from agentos.config import WorkbenchManifest
-from agentos.ctl import WorkerSocketBroker, run_ctl
-from agentos.sandbox import REDACTED
+from entity.config import WorkbenchManifest
+from entity.ctl import WorkerSocketBroker, run_ctl
+from entity.sandbox import REDACTED
 
 
 def _create_workbench_and_toolbox(tmp_path: Path) -> tuple[WorkbenchManifest, Path]:

@@ -9,9 +9,9 @@ import stat
 import tomllib
 from pathlib import Path
 
-from agentos.config import atomic_write_text
-from agentos.db import KernelDB
-from agentos.sandbox import SecretScrubber
+from entity.config import atomic_write_text
+from entity.db import KernelDB
+from entity.sandbox import SecretScrubber
 
 
 def declarations(home: Path, bench: str) -> dict[str, bool]:

@@ -42,23 +42,28 @@ class ChatMessage:
 @dataclass(frozen=True, slots=True)
 class UsageStats:
     input_tokens: int
-    cached_tokens: int
-    cache_write_tokens: int
+    cached_tokens: int | None
+    cache_write_tokens: int | None
     output_tokens: int
     ctx_pct: float
-    kv_hit_pct: float
-    reported: bool = True
+    kv_hit_pct: float | None
+    reported: bool = True  # Token totals, independent of optional provider counters.
+    reasoning_tokens: int | None = None
 
     @classmethod
     def compute(
-        cls, *, input_tokens: int, cached_tokens: int, output_tokens: int, context_window_tokens: int,
-        cache_write_tokens: int = 0, reported: bool = True
+        cls, *, input_tokens: int, cached_tokens: int | None, output_tokens: int, context_window_tokens: int,
+        cache_write_tokens: int | None = None, reported: bool = True, reasoning_tokens: int | None = None
     ) -> UsageStats:
-        safe_in = max(0, input_tokens)
-        safe_cached, safe_out = max(0, min(cached_tokens, safe_in)), max(0, output_tokens)
-        kv_hit = round((100.0 * safe_cached) / safe_in, 1) if safe_in > 0 else 0.0
+        safe_in, safe_out = max(0, input_tokens), max(0, output_tokens)
+        safe_cached = None if cached_tokens is None or not safe_in else max(0, min(cached_tokens, safe_in))
+        kv_hit = None
+        if safe_cached is not None:
+            pct = 100.0 * safe_cached / safe_in
+            kv_hit = round(pct, 1) or pct  # A small positive hit is not a measured zero.
         ctx = round((100.0 * (safe_in + safe_out)) / max(1, context_window_tokens), 1)
-        return cls(safe_in, safe_cached, max(0, cache_write_tokens), safe_out, ctx, kv_hit, reported)
+        written = None if cache_write_tokens is None else max(0, cache_write_tokens)
+        return cls(safe_in, safe_cached, written, safe_out, ctx, kv_hit, reported, reasoning_tokens)
 
 @dataclass(frozen=True, slots=True)
 class LLMRequest:
@@ -67,6 +72,8 @@ class LLMRequest:
     messages: tuple[ChatMessage, ...]
     tools: tuple[ToolSpec, ...] = ()
     force_tool_name: str | None = None
+    prefix_version: int = 3  # Wire layout, fixed for the lifetime of a ROOT epoch.
+    cache_session_id: str | None = None  # Opaque routing ID, not an authentication credential.
 
 @dataclass(frozen=True, slots=True)
 class LLMResponse:

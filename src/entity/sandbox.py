@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, quote_plus
 
-from agentos.config import WorkbenchManifest
-from agentos.guard import capture
+from entity.config import WorkbenchManifest
+from entity.guard import capture
 
 REDACTED = "***REDACTED***"
 MIN_SECRET_LEN = 6
@@ -324,13 +324,13 @@ def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: 
     args.extend(["--bind" if socket else "--ro-bind", str(work), "/work", "--chdir", "/work"])
     env.update(HOME="/worker", TMPDIR="/scratch", PATH="/usr/bin:/bin", WORKBENCH_RUNTIME="/scratch")
     if socket:
-        args.extend(["--ro-bind", str(socket), "/broker.sock", "--ro-bind", str(Path(__file__).parent), "/opt/agentos"])
-        launcher = work.parent / "agentos-ctl"
+        args.extend(["--ro-bind", str(socket), "/broker.sock", "--ro-bind", str(Path(__file__).parent), "/opt/entity"])
+        launcher = work.parent / "entity-ctl"
         if not launcher.exists():
             launcher.write_text("#!/bin/sh\nexec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0,\"/opt\"); "
-                                "from agentos.ctl import main; sys.exit(main())' \"$@\"\n")
+                                "from entity.ctl import main; sys.exit(main())' \"$@\"\n")
             launcher.chmod(0o500)
-        args.extend(["--ro-bind", str(launcher), "/opt/bin/agentos-ctl"])
+        args.extend(["--ro-bind", str(launcher), "/opt/bin/entity-ctl"])
         env.update(AGENTOS_SOCKET="/broker.sock", PATH="/opt/bin:/usr/bin:/bin")
         for name in ("AGENTS.md", "state.md", "verifiers", "skills"):
             if (work / name).is_symlink():

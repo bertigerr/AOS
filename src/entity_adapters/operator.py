@@ -16,15 +16,15 @@ from contextlib import AbstractContextManager, ExitStack, closing
 from pathlib import Path
 from typing import Any, TextIO
 
-from agentos import __version__, meter
-from agentos.config import KernelConfig, resolve_agentos_home, resolve_secret_ref
-from agentos.ctl import rpc_call
-from agentos.daemon import KernelRuntime, RuntimeBusyError
-from agentos.db import KernelDB, utc_now_iso
-from agentos.llm import LLMError
-from agentos.sandbox import SecretScrubber
-from agentos.telegram import TelegramError, TelegramPoller
-from agentos.watch import add_watch, cancel_watch
+from entity import __version__, meter
+from entity.config import KernelConfig, resolve_agentos_home, resolve_secret_ref
+from entity.ctl import rpc_call
+from entity.daemon import KernelRuntime, RuntimeBusyError
+from entity.db import KernelDB, utc_now_iso
+from entity.llm import LLMError
+from entity.sandbox import SecretScrubber
+from entity.telegram import TelegramError, TelegramPoller
+from entity.watch import add_watch, cancel_watch
 
 COMMANDS = {
     "up": "Own the node and process queued commands, tasks and optional Telegram updates",
@@ -32,7 +32,7 @@ COMMANDS = {
     "ps": "List processes and delivery state",
     "result": "Read the recorded task result",
     "inbox": "Read recent local replies and task notifications",
-    "submit": "Delegate a brief to a mounted workbench through agentos up",
+    "submit": "Delegate a brief to a mounted workbench through entity up",
     "kill": "Cancel a live or blocked task",
     "review": "Inspect a worker's pending approval request",
     "approve": "Approve a stopped worker's current request and resume once",
@@ -58,7 +58,7 @@ def node_scrubber(cfg: KernelConfig) -> SecretScrubber:
 def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: TextIO, *,
             trace: Callable[[int], None] | None = None) -> int:
     if not service_owner(cfg):
-        raise RuntimeBusyError("Start agentos up for background work")
+        raise RuntimeBusyError("Start entity up for background work")
     scrubber = node_scrubber(cfg)
     clean = {key: scrubber.scrub(val) for key, val in payload.items()}
     if trace is not None:
@@ -81,7 +81,7 @@ def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: Te
                     db.conn.execute("UPDATE deliveries SET delivered_at=? WHERE event_id=?", (utc_now_iso(), eid))
                 return int(body.startswith(("Error:", "[kernel: temporary", "Turn interrupted")))
             time.sleep(0.1)
-    raise TimeoutError(f"Request {eid} still pending. Check agentos inbox before retrying.")
+    raise TimeoutError(f"Request {eid} still pending. Check entity inbox before retrying.")
 
 
 type Console = Callable[[KernelRuntime], AbstractContextManager[Callable[[], None]]]
@@ -156,19 +156,27 @@ def diagnose(home: str | None) -> dict[str, Any]:
         report.update(provider=cfg.root.provider, model=cfg.root.model, owner=_owner_status(runtime),
                       api_key_present=bool(resolve_secret_ref(cfg.root.api_key_ref, required=False)),
                       bwrap_installed=bool(shutil.which("bwrap")), mounts=sorted(cfg.mounts))
-        if not report["api_key_present"]:
-            blockers.append("Set root.api_key_ref in the service environment")
+        if cfg.root.chatgpt_session:
+            from entity_adapters.http import USAGE, check_session
+
+            report.update(chatgpt_account=cfg.root.chatgpt_session.stem[:12], manage_usage=USAGE)
+            try:
+                check_session(cfg.root.chatgpt_session)
+            except (ValueError, OSError):
+                blockers.append("ChatGPT plan not connected; run entity chatgpt login")
+        elif not report["api_key_present"]:
+            blockers.append("Set root.api_key_ref in the service environment or run entity chatgpt login")
         if cfg.telegram.enabled and (cfg.telegram.allowed_user_id <= 0 or not resolve_secret_ref(
                 cfg.telegram.bot_token_ref, required=False)):
             blockers.append("Check Telegram owner and token")
         if policy.get("strict") and policy.get("price") != "free" and (
                 policy.get("price") != "fixed" or not policy.get("per_call_micros") or not policy.get("daily_micros")):
-            blockers.append("Strict budget needs a free or bounded fixed tariff; check agentos budget")
+            blockers.append("Strict budget needs a free or bounded fixed tariff; check entity budget")
         profiles = {}
         for name, profile in cfg.profiles.items():
             harness = cfg.harnesses.get(profile.harness)
             if profile.harness == "native_lite":
-                profiles[name] = "built-in"
+                profiles[name] = "not available on ChatGPT plan" if cfg.root.chatgpt_session else "built-in"
             elif not harness or not harness.enabled:
                 profiles[name] = "disabled or missing"
             else:
@@ -176,7 +184,7 @@ def diagnose(home: str | None) -> dict[str, Any]:
         report["profiles"] = profiles
         route = cfg.recipient()
     except (OSError, ValueError, TypeError, OverflowError):
-        blockers.append("Check kernel.toml and secret references; run agentos init if missing")
+        blockers.append("Check kernel.toml and secret references; run entity init if missing")
         return report
     try:
         uri = (runtime / "kernel.sqlite").as_uri() + "?mode=ro"
@@ -190,7 +198,7 @@ def diagnose(home: str | None) -> dict[str, Any]:
                 "SELECT count(*) FROM deliveries WHERE target LIKE 'held:telegram:%' AND delivered_at IS NULL"
             ).fetchone()[0]
     except sqlite3.Error:
-        blockers.append("Check runtime/kernel.sqlite; stop the owner and run agentos init for a missing schema")
+        blockers.append("Check runtime/kernel.sqlite; stop the owner and run entity init for a missing schema")
         return report
     if cfg.telegram.enabled and meta.get("telegram_owner") not in (None, str(cfg.telegram.allowed_user_id)):
         blockers.append("Telegram owner changed; use a separate home")
@@ -208,7 +216,7 @@ def diagnose(home: str | None) -> dict[str, Any]:
                 report["context"] = "authorized"
             else:
                 report["context"] = "held"
-                blockers.append("Stop the owner and inspect agentos context before authorizing a fresh epoch")
+                blockers.append("Stop the owner and inspect entity context before authorizing a fresh epoch")
         except (OSError, ValueError):
             blockers.append("Check runtime/active_epoch.json against the node history")
     return report
@@ -245,7 +253,7 @@ def operator_command(args: argparse.Namespace) -> int:
     if cmd == "up" and args.mission:
         # Never discover operator code in the caller's working directory or a private mount.
         checkout = Path(__file__).resolve().parents[2]
-        if checkout / "src/agentos_adapters" != Path(__file__).resolve().parent or not (
+        if checkout / "src/entity_adapters" != Path(__file__).resolve().parent or not (
             checkout / "toolbox/mission.py"
         ).is_file():
             raise ValueError("Mission Control requires the matching source checkout; run uv sync --frozen there")
@@ -277,7 +285,7 @@ def operator_command(args: argparse.Namespace) -> int:
             else:
                 wid = add_watch(db, cfg, node_scrubber(cfg), args.workbench, args.path, args.reason, args.decision,
                                 args.next_step, args.every, args.telegram)
-                print(f"Watch {wid} saved. Checks run while agentos up is active.")
+                print(f"Watch {wid} saved. Checks run while entity up is active.")
         return 0
     pid = getattr(args, "pid", "")
     if cmd in {"ps", "inbox", "result"}:
@@ -292,6 +300,6 @@ def operator_command(args: argparse.Namespace) -> int:
         return request(cfg, cmd, payload, sys.stdout)
     with runtime:
         if cmd in {"spawn", "approve", "resume"}:
-            raise RuntimeBusyError("Start agentos up first")
+            raise RuntimeBusyError("Start entity up first")
         print(runtime.procmgr.control(pid, cmd, operator=True))
     return 0

@@ -1,4 +1,4 @@
-"""Stage 1.1 tests: templates, kernel.toml parser, SQLite WAL+FTS5 schema, and idempotent `agentos init`."""
+"""Stage 1.1 tests: templates, kernel.toml parser, SQLite WAL+FTS5 schema, and idempotent `entity init`."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from agentos.cli import main as cli_main
-from agentos.config import KernelConfig, init_agentos_home, resolve_agentos_home, resolve_secret_ref
-from agentos.db import KernelDB
+from entity.cli import main as cli_main
+from entity.config import KernelConfig, init_agentos_home, resolve_agentos_home, resolve_secret_ref
+from entity.db import KernelDB
 
 
 def _repo_root() -> Path:
@@ -62,7 +62,7 @@ def test_agentos_init_is_idempotent_and_creates_contour2_layout(
     for path in expected_paths:
         assert path.exists(), f"Missing initialized path: {path}"
 
-    # Customize SOUL.md and ensure a second `agentos init` preserves operator edits
+    # Customize SOUL.md and ensure a second `entity init` preserves operator edits
     custom_soul = "# Custom SOUL\nStrict peer review.\n"
     (home / "identity" / "SOUL.md").write_text(custom_soul, encoding="utf-8")
     report2 = init_agentos_home(home)
@@ -74,6 +74,34 @@ def test_agentos_init_is_idempotent_and_creates_contour2_layout(
     assert cfg.root.rotate_soft_pct == 65
     assert cfg.root.rotate_hard_oom_pct == 90
     assert "agy" in cfg.harnesses
+
+
+def test_first_start_guides_api_and_optional_clients_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "new node"
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("AGENTOS_ROOT_API_KEY", "private-test-value")
+    for name in ("pi", "codex", "claude", "agy", "gemini"):
+        tool = tmp_path / name
+        tool.write_text('#!/bin/sh\n: > "$0.started"\n')
+        tool.chmod(0o700)
+    args = ["init", "--home", str(home)]
+    assert cli_main(args) == 0
+    welcome = capsys.readouterr().out
+    for hint in ("aistudio.google.com", "platform.claude.com", "platform.openai.com", "custom base_url",
+                 "plan not checked", "Pi:", "/login", "codex login status", "claude auth status", "agy usage",
+                 "Gemini CLI", f"entity diagnose --home '{home}'"):
+        assert hint in welcome
+    assert "private-test-value" not in welcome and not list(tmp_path.glob("*.started"))
+    assert not (home / "runtime/active_epoch.json").exists()
+    assert cli_main(args) == 0
+    assert "Before your first chat" not in capsys.readouterr().out
+
+    monkeypatch.setenv("PATH", str(home))
+    assert cli_main(["init", "--home", str(tmp_path / "no-tools")]) == 0
+    minimal = capsys.readouterr().out
+    assert "No extra tools are needed" in minimal and "/login" not in minimal
 
 
 def test_secret_ref_resolution_blocks_raw_literals(

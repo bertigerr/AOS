@@ -8,10 +8,10 @@ import sys
 from collections import deque
 from pathlib import Path
 
-from agentos.config import atomic_write_text, init_agentos_home, mount_workbench
-from agentos.daemon import KernelRuntime
-from agentos.llm import LLMRequest, LLMResponse, ToolCall, UsageStats
-from agentos.sandbox import REDACTED
+from entity.config import atomic_write_text, init_agentos_home, mount_workbench
+from entity.daemon import KernelRuntime
+from entity.llm import LLMRequest, LLMResponse, ToolCall, UsageStats
+from entity.sandbox import REDACTED
 
 
 class _ScriptedLLM:
@@ -46,10 +46,10 @@ def _setup_worker_node(tmp_path: Path, *, allow_resume: bool = True) -> tuple[Pa
         "# Mode 1: Escalation test\n"
         "if 'NEED_CLARIFICATION' in prompt and 'Pilot/ROOT answer:' not in prompt:\n"
         "    print(json.dumps({'session_id': sid, 'usage': {'input_tokens': 50, 'output_tokens': 10}}), flush=True)\n"
-        "    subprocess.run(['agentos-ctl', 'escalate', '--question', 'Use v1 or v2 token?'], check=False)\n"
+        "    subprocess.run(['entity-ctl', 'escalate', '--question', 'Use v1 or v2 token?'], check=False)\n"
         "    sys.exit(0)\n"
         "# Mode 2: Credentialed skill call + verifier auto-retry test\n"
-        "cmd_s = ['agentos-ctl', 'run-skill', 'db-check']\n"
+        "cmd_s = ['entity-ctl', 'run-skill', 'db-check']\n"
         "skill_run = subprocess.run(cmd_s, capture_output=True, text=True, check=False)\n"
         "if 'Verifier' not in prompt and 'Pilot/ROOT answer:' not in prompt:\n"
         "    # Attempt 1 writes broken output so verifier_cmd fails and triggers resume_cmd!\n"

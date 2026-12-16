@@ -5,10 +5,10 @@ from pathlib import Path
 import pytest
 from test_procmgr import _ScriptedLLM
 
-from agentos.config import init_agentos_home
-from agentos.daemon import KernelRuntime
-from agentos.llm import ToolCall
-from agentos.sandbox import MAX_OUTPUT_CHARS, MAX_READ_FILE_BYTES, SecretScrubber, safe_read_file
+from entity.config import init_agentos_home
+from entity.daemon import KernelRuntime
+from entity.llm import ToolCall
+from entity.sandbox import MAX_OUTPUT_CHARS, MAX_READ_FILE_BYTES, SecretScrubber, safe_read_file
 
 
 def cursor(output: str) -> str:

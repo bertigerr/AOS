@@ -5,15 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from agentos.config import KernelConfig, atomic_write_text, render_index_md
-from agentos.db import KernelDB, utc_now_iso
-from agentos.llm import ChatMessage, LLMRequest, ToolCall, ToolResult, ToolSpec, UsageStats
-from agentos_adapters.memory import seen
+from entity.config import KernelConfig, atomic_write_text, render_index_md
+from entity.db import KernelDB, utc_now_iso
+from entity.llm import ChatMessage, LLMRequest, ToolCall, ToolResult, ToolSpec, UsageStats
+from entity_adapters.memory import seen
 
 MAX_GLOBAL_STATE_LINES = 120
 DEFAULT_IDLE_TAIL_TOKENS = 30_000
@@ -32,6 +33,13 @@ You are ROOT, the supervisor process of an AgentOS node. Operate under these sys
    plus bash only when enabled in security.bash_mode ('bwrap' OS namespace or 'host_unsandboxed' opt-in).
 4. Rotation: Watch [kernel: epoch=N | ctx=X% | kv_hit=Y% | running=...]. Rotate at logical pause when
    ctx >= 65%, and immediately when ctx >= 90% (hard OOM)."""
+
+def snapshot_kv_hit_pct(raw: dict[str, Any]) -> float | None:
+    # Before per-counter telemetry, zero also meant the provider omitted cache usage.
+    hit = raw.get("last_kv_hit_pct")
+    if hit is None or (hit == 0 and raw.get("last_cached_tokens") is None):
+        return None
+    return float(hit)
 
 def _est_tokens(text: str) -> int:
     return max(1, len(text) // 4) if text else 0
@@ -67,7 +75,10 @@ class EpochMMU:
         self.zone_a = self.zone_b = ""
         self._zone_c: list[ChatMessage] = []
         self.started_at_ts = self.last_activity_ts = float(self._now_fn())
-        self.last_ctx_pct = self.last_kv_hit_pct = 0.0
+        self.last_ctx_pct = 0.0
+        self.last_kv_hit_pct: float | None = None
+        self.last_cached_tokens: int | None = None
+        self.last_reasoning_tokens: int | None = None
         self.measured_tail_tokens = 0
         self.hot_rotate_requested = False
         if db.get_meta("rotation_in_progress"):
@@ -144,7 +155,7 @@ class EpochMMU:
         """Operator only. Never relabel an old prefix or move its history to a new recipient."""
         recipient = self.config.recipient()
         if proof != f"{self.epoch_id}:{recipient}" or self.db.current_epoch_id() != self.epoch_id:
-            raise ValueError("Stale approval; inspect agentos context again")
+            raise ValueError("Stale approval; inspect entity context again")
         last = self.db.recent_ui_log(1)
         self.db.set_meta("history_floor", str(last[-1].id if last else 0))
         self.recipient = recipient
@@ -155,19 +166,27 @@ class EpochMMU:
         stamp = float(self._now_fn()) if now_ts is None else now_ts
         self.input_event = None
         self.epoch_id = epoch_id
+        self.cache_session_id = str(uuid.uuid4()) if self.config.root.provider == "chatgpt" else None
+        self.prefix_version = 3 if self.cache_session_id else 2
         self.db.set_current_epoch_id(epoch_id)
         self.zone_a, self.zone_b, self._zone_c = self._assemble_zone_a(), self._assemble_zone_b(epoch_id), []
         self.started_at_ts = self.last_activity_ts = stamp
-        self.last_ctx_pct = self.last_kv_hit_pct = 0.0
+        self.last_ctx_pct = 0.0
+        self.last_kv_hit_pct = self.last_cached_tokens = self.last_reasoning_tokens = None
         self.measured_tail_tokens, self.hot_rotate_requested = 0, False
         self._persist_active_epoch()
 
     def format_telemetry_footer(self) -> str:
         running = ",".join(self.db.running_process_summaries()) or "none"
+        root = self.config.root
+        auth = "chatgpt_plan" if root.provider == "chatgpt" else "api_key"
+        hit = "N/A" if self.last_kv_hit_pct is None else f"{self.last_kv_hit_pct:g}%"
         parts = [
-            f"epoch={self.epoch_id}", f"ctx={self.last_ctx_pct:.0f}%",
-            f"kv_hit={self.last_kv_hit_pct:.0f}%", f"running={running}",
+            f"epoch={self.epoch_id}", f"ctx={self.last_ctx_pct:.0f}%", f"kv_hit={hit}", f"running={running}",
+            f"provider={root.provider}", f"model={root.model}", f"auth={auth}", "effort=provider_default",
         ]
+        if self.last_reasoning_tokens is not None:
+            parts.append(f"reasoning_tokens={self.last_reasoning_tokens}")
         if self.hard_oom_active:
             parts.append("notice=HARD_OOM_ROTATE_NOW")
         elif self.soft_rotate_due:
@@ -207,6 +226,7 @@ class EpochMMU:
     ) -> None:
         self._zone_c.append(ChatMessage(role="assistant", content=text, tool_calls=tuple(tool_calls)))
         self.last_ctx_pct, self.last_kv_hit_pct = usage.ctx_pct, usage.kv_hit_pct
+        self.last_cached_tokens, self.last_reasoning_tokens = usage.cached_tokens, usage.reasoning_tokens
         p_est = _est_tokens(self.zone_a) + _est_tokens(self.zone_b)
         if (total_used := usage.input_tokens + usage.output_tokens) > p_est:
             self.measured_tail_tokens = max(self.measured_tail_tokens, total_used - p_est)
@@ -248,11 +268,10 @@ class EpochMMU:
 
     def build_request(
         self, all_tools: Sequence[ToolSpec], *, session_rotate_tool: ToolSpec | None = None) -> LLMRequest:
-        if self.hard_oom_active and session_rotate_tool is not None:
-            return LLMRequest(
-                self.zone_a, self.zone_b, tuple(self._zone_c), (session_rotate_tool,), session_rotate_tool.name
-            )
-        return LLMRequest(self.zone_a, self.zone_b, tuple(self._zone_c), tuple(all_tools), None)
+        forced = session_rotate_tool if self.hard_oom_active else None
+        return LLMRequest(self.zone_a, self.zone_b, tuple(self._zone_c), (forced,) if forced else tuple(all_tools),
+                          forced.name if forced else None, prefix_version=self.prefix_version,
+                          cache_session_id=self.cache_session_id)
 
     def normalize_global_state(self, new_global_state_md: str, *, allow_emergency_clamp: bool = False) -> str:
         normalized = new_global_state_md.rstrip() + "\n" if new_global_state_md.strip() else ""
@@ -281,11 +300,15 @@ class EpochMMU:
         self.db.set_meta("rotation_in_progress", "")
         return RotationRecord(closed_id, closed_id + 1, archive_path, reason, note)
 
+    def _telemetry_snapshot(self) -> dict[str, float | None]:
+        return {"last_ctx_pct": self.last_ctx_pct, "last_kv_hit_pct": self.last_kv_hit_pct,
+                "last_cached_tokens": self.last_cached_tokens, "last_reasoning_tokens": self.last_reasoning_tokens}
+
     def _archive_closed_epoch(self, epoch_id: int, *, reason: str, note: str) -> Path:
         archive_path = self.config.home / "logs" / "epochs" / f"epoch_{epoch_id:04d}.jsonl"
         header = {
             "type": "epoch_meta", "epoch_id": epoch_id, "closed_at": utc_now_iso(), "reason": reason, "note": note,
-            "last_ctx_pct": self.last_ctx_pct, "last_kv_hit_pct": self.last_kv_hit_pct,
+            **self._telemetry_snapshot(), "prefix_version": self.prefix_version,
             "zone_a_sha256": hashlib.sha256(self.zone_a.encode("utf-8")).hexdigest(),
             "zone_b_sha256": hashlib.sha256(self.zone_b.encode("utf-8")).hexdigest(), "zone_b_snapshot": self.zone_b,
         }
@@ -299,12 +322,17 @@ class EpochMMU:
     def _persist_active_epoch(self) -> None:
         payload = {
             "epoch_id": self.epoch_id, "zone_a": self.zone_a, "zone_b": self.zone_b,
-            "input_event": self.input_event,
+            "input_event": self.input_event, "prefix_version": self.prefix_version,
             "zone_c": [asdict(m) for m in self._zone_c], "recipient": self.recipient,
             "started_at_ts": self.started_at_ts, "last_activity_ts": self.last_activity_ts,
-            "last_ctx_pct": self.last_ctx_pct, "last_kv_hit_pct": self.last_kv_hit_pct,
+            **self._telemetry_snapshot(),
             "measured_tail_tokens": self.measured_tail_tokens, "hot_rotate_requested": self.hot_rotate_requested,
         }
+        if self.cache_session_id:
+            payload["cache_session_id"] = self.cache_session_id
+        # Older owners default a missing percentage to zero but cannot load float(null).
+        if self.last_kv_hit_pct is None:
+            del payload["last_kv_hit_pct"]
         atomic_write_text(self._active_snapshot_path, json.dumps(payload, ensure_ascii=False), mode=0o600)
 
     def _try_restore_active_epoch(self) -> bool:
@@ -314,15 +342,23 @@ class EpochMMU:
         if (not isinstance(raw, dict) or raw.get("epoch_id") != self.epoch_id or not raw.get("zone_a")
                 or not raw.get("zone_b") or not isinstance(raw.get("zone_c"), list)):
             raise ValueError("Inconsistent active epoch: operator reconciliation required")
+        # Existing epochs retain the original transport layout until rotation, even across restarts.
+        self.prefix_version = raw.get("prefix_version", 1)
+        if self.prefix_version not in (1, 2, 3):
+            raise ValueError("Unsupported epoch prefix version")
+        self.cache_session_id = None
+        if self.prefix_version == 3:
+            self.cache_session_id = str(uuid.UUID(str(raw.get("cache_session_id", ""))))
         self.input_event = raw.get("input_event")
         self.recipient = str(raw.get("recipient", ""))
         self.zone_a, self.zone_b = str(raw["zone_a"]), str(raw["zone_b"])
         self._zone_c = [_deserialize_msg(x) for x in raw["zone_c"]] if isinstance(raw.get("zone_c"), list) else []
         self.started_at_ts = float(raw.get("started_at_ts", self.started_at_ts))
         self.last_activity_ts = float(raw.get("last_activity_ts", self.started_at_ts))
-        self.last_ctx_pct, self.last_kv_hit_pct = float(raw.get("last_ctx_pct", 0.0)), float(
-            raw.get("last_kv_hit_pct", 0.0)
-        )
+        self.last_ctx_pct = float(raw.get("last_ctx_pct", 0.0))
+        self.last_kv_hit_pct = snapshot_kv_hit_pct(raw)
+        self.last_cached_tokens = raw.get("last_cached_tokens")
+        self.last_reasoning_tokens = raw.get("last_reasoning_tokens")
         self.measured_tail_tokens = int(raw.get("measured_tail_tokens", 0))
         self.hot_rotate_requested = bool(raw.get("hot_rotate_requested", False))
         return True

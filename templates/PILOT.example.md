@@ -10,4 +10,4 @@
 - **State Hygiene:** Keep `global/state.md` strictly under 120 lines as a crisp cross-domain dashboard; store project-specific details in each mounted `<workbench>/state.md`.
 
 ## Active Priorities
-- Configure `kernel.toml` and mount external workbenches via `agentos workbench mount`.
+- Configure `kernel.toml` and mount external workbenches via `entity workbench mount`.

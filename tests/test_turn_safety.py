@@ -5,9 +5,9 @@ import pytest
 from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 
-from agentos.config import init_agentos_home
-from agentos.daemon import KernelRuntime
-from agentos.llm import LLMRequest, LLMResponse, ToolCall
+from entity.config import init_agentos_home
+from entity.daemon import KernelRuntime
+from entity.llm import LLMRequest, LLMResponse, ToolCall
 
 
 def read(index: int, path: str = "absent") -> ToolCall:

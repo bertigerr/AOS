@@ -9,19 +9,19 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from agentos.config import KernelConfig, RootConfig, TelegramConfig, atomic_write_text, init_agentos_home
-from agentos.daemon import KernelRuntime
-from agentos.db import KernelDB
-from agentos.llm import ChatMessage, HttpLLMClient, LLMError, LLMRequest, LLMResponse, ToolCall, ToolResult, UsageStats
-from agentos.mmu import EpochMMU
-from agentos.sandbox import (
+from entity.config import KernelConfig, RootConfig, TelegramConfig, atomic_write_text, init_agentos_home
+from entity.daemon import KernelRuntime
+from entity.db import KernelDB
+from entity.llm import ChatMessage, HttpLLMClient, LLMError, LLMRequest, LLMResponse, ToolCall, ToolResult, UsageStats
+from entity.mmu import EpochMMU
+from entity.sandbox import (
     REDACTED,
     SandboxViolationError,
     SecretScrubber,
     resolve_workbench_secrets_dir,
     run_configured_bash,
 )
-from agentos.telegram import TelegramError, TelegramPoller
+from entity.telegram import TelegramError, TelegramPoller
 
 
 class ScriptedLLM:

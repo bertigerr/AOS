@@ -15,14 +15,14 @@ From the repository root, using a fresh disposable home:
 ```bash
 uv sync --frozen
 export AGENTOS_HOME="$(mktemp -d)/node"
-.venv/bin/agentos init
-.venv/bin/agentos up --mission
+.venv/bin/entity init
+.venv/bin/entity up --mission
 ```
 
 Open **http://127.0.0.1:7700** and paste the contents of
 `$AGENTOS_HOME/runtime/mission.token` into the login form. Use the exact host
 and port (the port is configurable in `[node].listen`). This is the **same**
-foreground owner as `agentos up`, not a second daemon. Ordinary `agentos up`
+foreground owner as `entity up`, not a second daemon. Ordinary `entity up`
 opens no web port. TLS termination, LAN binding and remote ingress are not
 supported. Do not forward the port. The bearer is owner-only, rotates per
 startup and is never part of a URL. EventSource receives only invalidations
@@ -117,7 +117,7 @@ every = 604800
    above with `due`. To authorize periodic transfers during service operation:
 
 ```bash
-.venv/bin/agentos up --mission --memory --schedule
+.venv/bin/entity up --mission --memory --schedule
 ```
 
    Without `--schedule` there are no scheduled uploads. The owner checks
@@ -182,7 +182,7 @@ JSON
   it is not a remote semantic embedding API. Optional `--vec /absolute/library.so`
   loads operator-trusted sqlite-vec on the ROOT connection only. Never load a
   library from an untrusted source. Workers may use
-  `agentos-ctl mem-search QUERY [--from DATE] [--to DATE]` for their own
+  `entity-ctl mem-search QUERY [--from DATE] [--to DATE]` for their own
   shared documents only. Date limits refer to the document modification time.
 - Private recall requires **Allow recall this epoch** (or `focus`) in the
   selected scope. A private result goes into Zone C, so it can reach the
@@ -208,7 +208,7 @@ JSON
   is read-only. Promotion of skills belongs to Stage 4.
 - For local cron ingress, create `$AGENTOS_HOME/triggers.toml` (0600) with
   `[triggers]` and an entry such as `digest = "Summarize pending decisions"`.
-  An external scheduler under the same UID may run `agentos trigger digest`.
+  An external scheduler under the same UID may run `entity trigger digest`.
   Only names in that file are accepted on `runtime/cron.sock`; callers cannot
   supply a prompt, priority or recipient. Duplicate pending requests are rejected.
   P3 is a real ROOT turn, subject to normal permissions and potential API cost.

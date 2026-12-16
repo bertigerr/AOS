@@ -13,10 +13,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from agentos.config import KernelConfig, atomic_write_text
-from agentos.db import KernelDB
-from agentos_adapters import memory as index
-from agentos_adapters.operator import node_scrubber
+from entity.config import KernelConfig, atomic_write_text
+from entity.db import KernelDB
+from entity_adapters import memory as index
+from entity_adapters.operator import node_scrubber
 
 type Row = dict[str, Any]
 

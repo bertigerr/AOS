@@ -13,10 +13,10 @@ from pathlib import Path
 import pytest
 from test_continuity import cli
 
-from agentos.config import KernelConfig, init_agentos_home, mount_workbench
-from agentos.daemon import HomeRuntimeLock
-from agentos.db import KernelDB
-from agentos.mmu import EpochMMU
+from entity.config import KernelConfig, init_agentos_home, mount_workbench
+from entity.daemon import HomeRuntimeLock
+from entity.db import KernelDB
+from entity.mmu import EpochMMU
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/capsule.py"
@@ -150,7 +150,7 @@ def test_snapshot_from_a_different_engine_build_cannot_be_sealed(tmp_path: Path,
     _, cert = keys(tmp_path, "owner")
     path = source / "manifest.json"
     record = json.loads(path.read_bytes())
-    record["engine"]["src/agentos/db.py"] = "0" * 64
+    record["engine"]["src/entity/db.py"] = "0" * 64
     path.write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
     pin = hashlib.sha256(path.read_bytes()).hexdigest()
     cli("verify", source, fails=True)

@@ -21,11 +21,11 @@ from test_release import USAGE
 from test_vault import store as store
 from test_vault import vault as vault
 
-from agentos.config import KernelConfig
-from agentos.ctl import rpc_call
-from agentos.daemon import KernelRuntime
-from agentos.db import KernelDB
-from agentos.llm import LLMResponse
+from entity.config import KernelConfig
+from entity.ctl import rpc_call
+from entity.daemon import KernelRuntime
+from entity.db import KernelDB
+from entity.llm import LLMResponse, UsageStats
 from scripts.vault import Vault
 from toolbox import control
 from toolbox.mission import Panel, Server, serve, trigger_path
@@ -101,7 +101,7 @@ def test_reconcile_one_delivery_on_live_owner(node: Path) -> None:
             eid = rt.db.enqueue_inbox(priority=1, source=f"tg:55:{uid}", event_type="message", payload="{}")
             rt.db.queue_delivery(eid, "held:telegram:55", "pending")
     with owner(node, model):
-        args = [sys.executable, "-m", "agentos", "reconcile", "--home", str(node)]
+        args = [sys.executable, "-m", "entity", "reconcile", "--home", str(node)]
         first, second = json.loads(subprocess.check_output(args, timeout=10))
         decision = [*args, "--owner", "55", "--event", str(second["event"]), "--proof", second["proof"],
                     "--decision", "cancel"]
@@ -178,6 +178,16 @@ def test_identity_edits_preserve_prefix_and_check_revision(node: Path) -> None:
         assert len(list((node / "identity/history").glob("*.md"))) == 2
 
 
+def test_cache_probe_and_mixed_totals_preserve_unknown(node: Path) -> None:
+    unknown = UsageStats.compute(input_tokens=100, cached_tokens=None, output_tokens=4, context_window_tokens=10000)
+    with owner(node, _ScriptedLLM([LLMResponse("ok", (), USAGE), LLMResponse("ok", (), unknown)])) as page:
+        before = page.post("state")["hit"]
+        assert page.post("probe", confirmed=True) == {"first": 0.0, "second": None, "cached_tokens": None}
+        state = page.post("state")
+        assert state["hit"] == before
+        assert state["totals"]["probe"]["cached"] is None
+
+
 def test_engine_key_and_cache_probe(node: Path) -> None:
     model = _ScriptedLLM([LLMResponse("OK", (), USAGE)]*2)
     with owner(node, model) as page:
@@ -229,7 +239,7 @@ def test_reject_nonlocal_console_and_read_only_quarantine(node: Path, tmp_path: 
 
 @pytest.mark.usefixtures("isolated")
 def test_pause_reaches_real_worker_across_bwrap_session(node: Path, tmp_path: Path) -> None:
-    from agentos.config import mount_workbench
+    from entity.config import mount_workbench
 
     work = tmp_path / "bench"
     work.mkdir()
@@ -275,7 +285,7 @@ def test_source_cli_selects_matching_userland_and_cleans_up(tmp_path: Path, node
     (tmp_path / "toolbox.py").write_text("raise RuntimeError('untrusted cwd')")
     env = {"HOME": str(tmp_path), "PATH": os.defpath, "AGENTOS_HOME": str(node),
            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
-    command = [sys.executable, "-P", "-m", "agentos"]
+    command = [sys.executable, "-P", "-m", "entity"]
     with subprocess.Popen([*command, "up", "--mission"], cwd=tmp_path, env=env, stdout=subprocess.PIPE,
                           text=True) as service:
         try:
@@ -299,7 +309,7 @@ def test_source_cli_selects_matching_userland_and_cleans_up(tmp_path: Path, node
 def test_idle_owner_reflects_and_rebuilds_without_a_turn(node: Path, tmp_path: Path) -> None:
     from test_self_memory import choice
 
-    from agentos.config import mount_workbench
+    from entity.config import mount_workbench
 
     wb = tmp_path / "red"
     wb.mkdir()
@@ -334,7 +344,7 @@ import subprocess
 from pathlib import Path
 assert not Path("memory").exists()
 def search(text):
-    return subprocess.check_output(["agentos-ctl", "mem-search", text], text=True)
+    return subprocess.check_output(["entity-ctl", "mem-search", text], text=True)
 found = search("navigation")
 assert "red navigation" in found and "blue" not in found and "Private" not in found
 assert search("telescope").strip() == "[]"
@@ -357,7 +367,7 @@ print("only public documents")
 def test_pilot_recall_consent_cannot_follow_rotation_or_leak_into_a_new_prefix(ready: Path) -> None:
     from test_memory import episode
 
-    from agentos.llm import ToolCall
+    from entity.llm import ToolCall
 
     recall = ToolCall("find", "mem_search", {"workbench": "red", "query": "telescope"})
     model = _ScriptedLLM([LLMResponse("", (recall,), USAGE), LLMResponse("remembered telescope", (), USAGE)])

@@ -1,5 +1,5 @@
 """Public model and transport API."""
-from agentos.model import (
+from entity.model import (
     ChatMessage,
     LLMClient,
     LLMError,
@@ -12,7 +12,7 @@ from agentos.model import (
     TransportFn,
     UsageStats,
 )
-from agentos_adapters.http import HttpLLMClient, stdlib_http_transport
+from entity_adapters.http import HttpLLMClient, stdlib_http_transport
 
 __all__ = [
     "ChatMessage", "HttpLLMClient", "LLMClient", "LLMError", "LLMRequest", "LLMResponse", "Role",

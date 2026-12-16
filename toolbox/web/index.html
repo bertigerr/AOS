@@ -71,7 +71,8 @@
         <article>
           <h2>ROOT engine</h2><p>Changes apply at the next service start. Updating the endpoint requires a new key.</p>
           <form id="engine">
-            <label>Provider<select name="provider"><option>anthropic</option><option>openai_compat</option><option>gemini</option></select></label>
+            <label>Provider<select name="provider"><option>anthropic</option><option>openai_compat</option><option>gemini</option><option value="chatgpt" disabled>ChatGPT plan (CLI)</option></select></label>
+            <small>To use a ChatGPT plan, stop this service and run <code>entity chatgpt login</code> for this home. Never enter OAuth tokens here.</small>
             <label>Base URL<input type="url" name="base_url" placeholder="Provider default" autocomplete="off"></label>
             <label>Model<input name="model" required maxlength="255"></label>
             <label>New API key<input name="key" type="password" autocomplete="new-password" placeholder="Leave blank to keep current key"></label>
@@ -79,7 +80,7 @@
           </form>
         </article>
         <div class="stack">
-          <article><h2>Active engine</h2><p id="runningModel"></p><button id="probe">Test cache</button><p id="probeResult"></p></article>
+          <article><h2>Active engine</h2><p id="runningModel"></p><p id="planUsage" hidden>Using ChatGPT plan · <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">Manage usage</a></p><button id="probe">Test cache</button><p id="probeResult"></p></article>
           <article><h2>Worker binaries</h2><div id="binaries"></div></article>
         </div>
       </section>

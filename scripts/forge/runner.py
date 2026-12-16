@@ -101,15 +101,16 @@ def _check_tools(args: list[str], env: dict[str, str], tools: Path) -> None:
     if sys.prefix == sys.base_prefix or not (packages / "pytest").is_dir():
         raise RunError("Run Forge from the project development venv")
     for item in packages.iterdir():
-        if item.is_symlink() or item.name.startswith(("agentos", "_editable", "__pycache__")) or item.suffix == ".pth":
+        if (item.is_symlink() or item.suffix == ".pth"
+                or item.name.startswith(("agentos", "entity", "_editable", "__pycache__"))):
             continue
         args.extend(["--ro-bind", str(item), "/tools/lib/" + item.name])
     # Recreate the console entry points against the candidate instead of
     # forwarding installed scripts with absolute host interpreter paths.
-    for name, module in (("agentos", "cli"), ("agentos-ctl", "ctl")):
+    for name, module in (("entity", "cli"), ("entity-ctl", "ctl")):
         script = tools / name
         script.write_text("#!/usr/bin/env python3\nimport sys\nsys.path.insert(0, '/work/src')\n"
-                          f"from agentos.{module} import main\nsys.exit(main())\n")
+                          f"from entity.{module} import main\nsys.exit(main())\n")
         script.chmod(0o500)
         args.extend(["--ro-bind", str(script), "/tools/bin/" + name])
     args.extend(["--ro-bind", str(Path(sys.prefix) / "bin/ruff"), "/tools/bin/ruff"])

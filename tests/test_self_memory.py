@@ -14,8 +14,8 @@ from test_memory import ready as ready
 from test_vault import store as store
 from test_vault import vault as vault
 
-from agentos.daemon import KernelRuntime
-from agentos_adapters import memory
+from entity.daemon import KernelRuntime
+from entity_adapters import memory
 from scripts.vault import Vault
 from toolbox.memory import Ledger, current
 from toolbox.reflection import evaluate, reflect
@@ -151,7 +151,7 @@ def test_joint_reflection_is_not_approval_or_execution(
                     receipt["sha256"], pack=False)
     continuity.restore(tmp_path / "open/snapshot", tmp_path / "roundtrip")
     restored = tmp_path / "roundtrip/home"
-    from agentos.db import KernelDB
+    from entity.db import KernelDB
     with KernelDB(restored / continuity.DB) as db:
         assert questions(memory.read_history(restored, db.conn)) == [active]
 

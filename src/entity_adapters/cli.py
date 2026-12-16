@@ -1,29 +1,51 @@
-"""Command-line interface for AgentOS (`agentos init`, `agentos chat`, `agentos telegram`)."""
+"""Command-line interface for AgentOS (`entity init`, `entity chat`, `entity telegram`)."""
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
+import secrets
+import shlex
+import shutil
 import sqlite3
 import sys
+import time
+import uuid
 from collections.abc import Callable, Sequence
-from typing import TextIO
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any, TextIO
+from urllib.parse import parse_qs, urlencode, urlsplit
 
-from agentos import __version__, meter
-from agentos.config import KernelConfig, WorkbenchManifest, init_agentos_home, mount_workbench
-from agentos.daemon import HomeRuntimeLock, KernelRuntime, RuntimeBusyError
-from agentos.db import KernelDB
-from agentos.llm import LLMClient, LLMError
-from agentos_adapters import telegram
-from agentos_adapters.operator import COMMANDS, diagnose, operator_command, request, service_owner
+from entity import __version__, meter
+from entity.config import (
+    KernelConfig,
+    WorkbenchManifest,
+    atomic_write_text,
+    edit_root_settings,
+    init_agentos_home,
+    mount_workbench,
+)
+from entity.daemon import HomeRuntimeLock, KernelRuntime, RuntimeBusyError
+from entity.db import KernelDB
+from entity.llm import LLMClient, LLMError
+from entity_adapters import http, telegram
+from entity_adapters.operator import COMMANDS, diagnose, operator_command, request, service_owner
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agentos", description="AgentOS supervisor CLI")
-    parser.add_argument("--version", action="version", version=f"agentos {__version__}")
+    parser = argparse.ArgumentParser(prog="entity", description="AgentOS supervisor CLI")
+    parser.add_argument("--version", action="version", version=f"entity {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="Initialize $AGENTOS_HOME and probe worker harnesses").add_argument(
         "--home", default=None)
+    plan = sub.add_parser("chatgpt", help="Connect a ChatGPT plan directly to ROOT (no API key)")
+    plan.add_argument("action", choices=("login", "status", "logout"))
+    plan.add_argument("--home")
+    plan.add_argument("--model", default="", help="Select a model slug from your account instead of prompting")
+    plan.add_argument("--account", default="", help="Registration prefix from status, or new for another account")
     sub.add_parser("diagnose", help="Check local pilot readiness without provider calls").add_argument("--home")
     task = sub.add_parser("task", help="List open cards or inspect a task without calling a model")
     task.add_argument("--home")
@@ -100,10 +122,45 @@ def _cmd_init(home: str | None, *, stdout: TextIO) -> int:
         if report.created_files
         else "All Contour 2 files already present (idempotent no-op).\n"
     )
-    stdout.write(msg + "Detected worker harnesses:\n")
-    for name, binary_path in report.detected_harnesses.items():
-        stdout.write(f"  - {name}: {binary_path or 'not found'}\n")
+    stdout.write(msg)
+    if report.db_path in report.created_files and report.home / "kernel.toml" in report.created_files:
+        stdout.write("\nBefore your first chat, choose ONE option:\n"
+                     "1. Continue with ChatGPT (eligible plans, no API key):\n"
+                     f"   entity chatgpt login --home {shlex.quote(str(report.home))}\n"
+                     "2. Use a provider API key (separate billing). Choose a provider in kernel.toml [root]:\n"
+                     "  gemini         Google AI Studio   https://aistudio.google.com/api-keys\n"
+                     "  anthropic      Claude Console     https://platform.claude.com/settings/keys\n"
+                     "  openai_compat  OpenAI             https://platform.openai.com/api-keys\n"
+                     "For a custom base_url, get the key and model from that service instead.\n"
+                     "Set provider and model, then set AGENTOS_ROOT_API_KEY in the service environment.\n"
+                     "Never paste a key into chat. Check locally before starting:\n"
+                     f"  entity diagnose --home {shlex.quote(str(report.home))}\n\n"
+                     "Optional tools found on this computer (sign-in and plan not checked):\n")
+        tips = {
+            "pi": "Pi: open /login to see supported plans and /model to select a model.",
+            "codex": "Codex / ChatGPT: check sign-in with codex login status.",
+            "claude_code": "Claude Code: check sign-in with claude auth status.",
+            "agy": "Google Antigravity: check your quota with agy usage.",
+        }
+        for name, hint in tips.items():
+            if report.detected_harnesses.get(name):
+                stdout.write(f"  - {hint}\n")
+        if shutil.which("gemini"):
+            stdout.write("  - Gemini CLI: separate from the Gemini API key used for chat.\n")
+        elif not any(report.detected_harnesses.values()):
+            stdout.write("  None. No extra tools are needed for chat.\n")
+    else:
+        stdout.write("Detected worker harnesses:\n")
+        for name, binary_path in report.detected_harnesses.items():
+            stdout.write(f"  - {name}: {binary_path or 'not found'}\n")
     return 0
+
+def _chat_input(reader: Callable[[str], str]) -> tuple[str, str]:
+    raw = reader("pilot> ")
+    text = raw.strip()
+    # A multiline paste is one message, even if its first line looks like a local command.
+    return text, "" if "\n" in raw or "\r" in raw else text
+
 
 def run_chat_cli(
     *, home: str | None, prompt_parts: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO,
@@ -117,6 +174,17 @@ def run_chat_cli(
         if (prompt_arg and piped_text)
         else (prompt_arg or piped_text)
     )
+    reader = input_fn or input
+    if is_interactive and not combined and input_fn is None:
+        try:
+            import readline
+        except ImportError:
+            stderr.write("No readline: pipe multiline input to chat instead of pasting it.\n")
+        else:
+            readline.set_auto_history(False)
+            if "GNU readline" in (readline.__doc__ or ""):
+                readline.parse_and_bind("set enable-bracketed-paste on")
+
     def report_event(eid: int) -> None:
         stderr.write(f"[event_id={eid}]\n")
 
@@ -128,17 +196,16 @@ def run_chat_cli(
             if combined:
                 return request(cfg, "message", {"text": combined}, stdout, trace=trace)
             if is_interactive:
-                reader = input_fn or input
                 while True:
                     try:
-                        line = reader("pilot> ").strip()
+                        line, command = _chat_input(reader)
                     except (KeyboardInterrupt, EOFError):
                         return 0
-                    if line in {"/quit", "/exit"}:
+                    if command in {"/quit", "/exit"}:
                         return 0
-                    if line == "/status":
+                    if command == "/status":
                         request(cfg, "status", {}, stdout)
-                    elif line == "/rotate" or line.startswith("/rotate "):
+                    elif command == "/rotate" or command.startswith("/rotate "):
                         request(cfg, "hot_rotate", {"note": line.removeprefix("/rotate").strip()}, stdout)
                     elif line:
                         request(cfg, "message", {"text": line}, stdout, trace=trace)
@@ -157,25 +224,26 @@ def run_chat_cli(
             stdout.write(f"{turn.reply_text}\n")
             stderr.write(f"{rt.mmu.format_telemetry_footer()}\n")
             return int(turn.status == "stopped")
-        reader = input_fn if input_fn is not None else input
+        if rt.config.root.chatgpt_session:
+            stdout.write("Using ChatGPT plan · Manage usage: https://chatgpt.com/settings/usage\n")
         stdout.write(
             f"AgentOS ROOT REPL (epoch={rt.mmu.epoch_id}, model={rt.config.root.model}) "
             "— /status, /rotate [note], /quit\n"
         )
         while True:
             try:
-                line = reader("pilot> ").strip()
+                line, command = _chat_input(reader)
             except (EOFError, KeyboardInterrupt):
                 stdout.write("\n")
                 return 0
             if not line:
                 continue
-            if line in {"/quit", "/exit"}:
+            if command in {"/quit", "/exit"}:
                 return 0
-            if line == "/status":
+            if command == "/status":
                 stdout.write(f"{rt.mmu.format_telemetry_footer()}\n")
                 continue
-            if line == "/rotate" or line.startswith("/rotate "):
+            if command == "/rotate" or command.startswith("/rotate "):
                 note = rt.scrubber.scrub(line.removeprefix("/rotate").strip() or "manual CLI hot-rotate")
                 rt.db.enqueue_inbox(
                     priority=0, source="cli", event_type="hot_rotate",
@@ -214,11 +282,170 @@ def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) 
         return 1
     return 1
 
+def _authorize(host: str, previous: dict[str, Any]) -> tuple[str, str, dict[str, str]]:
+    """Use a one-time local launch URL so the terminal never receives a returning ID token."""
+    state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    start = "/start/" + secrets.token_urlsafe(24)
+    callback: dict[str, str] = {}
+    dynamic = "dynamic_agent_client"
+
+    class Callback(BaseHTTPRequestHandler):
+        timeout = 5
+
+        def log_message(self, format: str, *args: object) -> None:
+            return  # Authorization codes and the one-time launch URL are not log data.
+
+        def do_GET(self) -> None:
+            request = urlsplit(self.path)
+            if self.headers.get("Host") != authority:
+                self.send_error(403)
+                return
+            if request.path == start:
+                self.send_response(302)
+                self.send_header("Location", url)
+            elif request.path == "/auth/callback":
+                values = parse_qs(request.query, keep_blank_values=True)
+                if values.get("state") != [state] or any(len(v) != 1 for v in values.values()):
+                    self.send_error(400)
+                    return
+                callback.update({k: v[0] for k, v in values.items()})
+                self.send_response(200)
+            else:
+                self.send_error(404)
+                return
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"Return to the AgentOS terminal to finish sign-in.")
+
+    with HTTPServer(("127.0.0.1", 0), Callback) as server:
+        authority = f"127.0.0.1:{server.server_port}"
+        redirect = f"http://{authority}/auth/callback"
+        client = previous.get("client_id", dynamic)
+        params = dict(client_id=client, ext_agent_host_id=host, response_type="code", redirect_uri=redirect,
+                      scope=f"openid profile email offline_access resource.invoke {http.DIRECT}",
+                      resource=http.RESOURCE, state=state, nonce=nonce,
+                      code_challenge_method="S256", code_challenge=challenge)
+        if client == dynamic:
+            params["agent_name_hint"] = "AgentOS"
+        elif previous.get("id_token"):
+            params["id_token_hint"] = previous["id_token"]
+        url = http.ISSUER + "/api/accounts/authorize?" + urlencode(params)
+        print(f"Continue with ChatGPT in your browser: http://{authority}{start}", flush=True)
+        deadline = time.monotonic() + 180
+        server.timeout = 1
+        while not callback and time.monotonic() < deadline:
+            server.handle_request()
+    if not callback or "error" in callback or not callback.get("code"):
+        raise ValueError("ChatGPT sign-in cancelled or timed out")
+    issued = callback.get("client_id", client)
+    if not issued or issued == dynamic or (client != dynamic and client != issued):
+        raise ValueError("Missing or mismatched ChatGPT registration")
+    return issued, nonce, dict(grant_type="authorization_code", code=callback["code"], code_verifier=verifier,
+                               redirect_uri=redirect)
+
+
+def _choose_model(path: Path, desired: str) -> str:
+    headers = {"Authorization": "Bearer " + http.bearer(path, http.stdlib_http_transport)}
+    status, raw = http.stdlib_http_transport("GET", http.RESOURCE + "/models", headers, b"", 20)
+    if status != 200:
+        raise ValueError(f"ChatGPT model list unavailable (HTTP {status}). Check plan and workspace access.")
+    models = {m["slug"]: m.get("display_name", m["slug"]) for m in http.json_object(raw).get("models", [])
+              if isinstance(m, dict) and m.get("visibility") == "list" and isinstance(m.get("slug"), str)}
+    if not models:
+        raise ValueError("No ChatGPT models available to this account")
+    if not desired:
+        for number, (slug, label) in enumerate(models.items(), 1):
+            print(f"  {number}. {label} ({slug})")
+        try:
+            choice = input("Choose a model number: ").strip()
+        except EOFError:
+            raise ValueError("Use --model SLUG when running without interactive input") from None
+        if choice in {str(n) for n in range(1, len(models) + 1)}:
+            desired = list(models)[int(choice) - 1]
+    if desired not in models:
+        raise ValueError("Choose a model from this account's ChatGPT catalog")
+    return desired
+
+
+def _chatgpt(cfg: KernelConfig, action: str, model: str, account: str) -> None:
+    """Mutating commands run under the node owner lock, never inside a SQLite transaction."""
+    directory = cfg.home / "runtime/chatgpt"
+    current = cfg.root.chatgpt_session
+    saved = sorted(directory.glob("*.json"))
+    if action == "status":
+        print(f"ROOT: {cfg.root.provider} / {cfg.root.model}. Manage usage: {http.USAGE}")
+        if not saved:
+            print(f"No local ChatGPT registration. {http.LOGIN}")
+        for path in saved:
+            state = "connected locally" if http.registration(path).get("refresh_token") else "sign-in required"
+            print(f"{'*' if path == current else '-'} {path.stem[:12]}: {state}")
+        return
+    selected = current
+    if account:
+        matches = [p for p in saved if p.stem.startswith(account)]
+        if account != "new" and len(matches) != 1:
+            raise ValueError("Select one account from entity chatgpt status or use --account new")
+        selected = matches[0] if matches else None
+    elif current is None and len(saved) == 1:
+        selected = saved[0]
+    elif current is None and saved:
+        raise ValueError("Choose --account from entity chatgpt status")
+    # Host-local credentials are intentionally omitted from a transferred node.
+    if action == "login" and selected and not selected.exists():
+        selected = None
+    old = http.registration(selected) if selected else {}
+    if action == "logout":
+        if not selected:
+            raise ValueError("No ChatGPT account selected")
+        confirmed = False
+        try:
+            if refresh := old.get("refresh_token"):
+                form = urlencode({"token": refresh, "token_type_hint": "refresh_token", "client_id": old["client_id"]})
+                status, _ = http.stdlib_http_transport(
+                    "POST", http.ISSUER + "/api/accounts/oauth/revoke",
+                    {"Content-Type": "application/x-www-form-urlencoded"}, form.encode(), 15)
+                confirmed = status == 200
+        except LLMError:
+            confirmed = False
+        finally:
+            http.clear_session(selected, old)
+        print("Signed out." if confirmed else f"Signed out locally. Remote revocation not confirmed: {http.USAGE}")
+        return
+    http.openssl()
+    config = cfg.home / "kernel.toml"
+    original = config.read_text()
+    host = directory / "host"
+    if not host.exists():
+        atomic_write_text(host, uuid.uuid4().urn)
+    client, nonce, grant = _authorize(host.read_text(), old)
+    path = http.exchange(directory, old, client, nonce, grant, http.stdlib_http_transport)
+    choice = _choose_model(path, model)
+    text = edit_root_settings(cfg.home, original, dict(provider="chatgpt", model=choice, chatgpt_account=path.stem,
+                                                       base_url="", api_key_ref=""))
+    if config.read_text() != original:
+        raise ValueError("Configuration changed during sign-in. ROOT was not switched.")
+    atomic_write_text(config, text)
+    print(f"Using ChatGPT plan: {choice} ({path.stem[:12]}). Manage usage: {http.USAGE}\n"
+          "No inference requested. Run entity diagnose; changed recipients need a fresh context grant.")
+
+
 def _run(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "chatgpt":
+        cfg = KernelConfig.load(args.home)
+        lock = None if args.action == "status" else HomeRuntimeLock.acquire(cfg.home, owner="chatgpt")
+        try:
+            _chatgpt(cfg, args.action, args.model, args.account)
+        finally:
+            if lock:
+                lock.release()
+        return 0
     if args.command == "task":
-        from agentos_adapters import tasks
+        from entity_adapters import tasks
 
         cfg = KernelConfig.load(args.home)
         change = json.loads(sys.stdin.read(8193)) if args.record else None
@@ -239,7 +466,7 @@ def _run(argv: Sequence[str] | None = None) -> int:
             if args.op is not None:
                 if args.actual_micros is None or not args.receipt:
                     raise ValueError("Supply both amount and receipt")
-                from agentos.db import digest
+                from entity.db import digest
 
                 meter.settle(db, args.op, actual=args.actual_micros, receipt=digest(args.receipt))
                 meter.sync_worker(db, db.conn.execute("SELECT task FROM charges WHERE op=?", (args.op,)).fetchone()[0])
@@ -259,7 +486,7 @@ def _run(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(telegram.held(db)))
                 return 0
             if not (args.event and args.owner and args.proof):
-                raise ValueError("Specify --event, --owner and --proof from agentos reconcile")
+                raise ValueError("Specify --event, --owner and --proof from entity reconcile")
             # Serialize with sendMessage: a hold also exists while a send is still in flight.
             try:
                 lock = HomeRuntimeLock.acquire(cfg.home)
@@ -302,5 +529,5 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("Interrupted. Check agentos inbox before retrying.", file=sys.stderr)
+        print("Interrupted. Check entity inbox before retrying.", file=sys.stderr)
         return 130

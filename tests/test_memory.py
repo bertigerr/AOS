@@ -12,12 +12,12 @@ from test_release import USAGE
 from test_vault import store as store
 from test_vault import vault as vault
 
-from agentos.config import WorkbenchManifest, mount_workbench
-from agentos.ctl import WorkerSocketBroker, rpc_call, run_ctl
-from agentos.daemon import KernelRuntime
-from agentos.db import KernelDB
-from agentos.llm import LLMResponse, ToolCall
-from agentos_adapters import memory
+from entity.config import WorkbenchManifest, mount_workbench
+from entity.ctl import WorkerSocketBroker, rpc_call, run_ctl
+from entity.daemon import KernelRuntime
+from entity.db import KernelDB
+from entity.llm import LLMResponse, ToolCall
+from entity_adapters import memory
 from scripts import capsule, continuity
 from scripts.vault import Vault
 from toolbox.memory import Ledger

@@ -5,9 +5,9 @@ import difflib
 import time
 from pathlib import Path
 
-from agentos.config import KernelConfig, WorkbenchManifest
-from agentos.db import KernelDB, utc_now_iso
-from agentos.sandbox import SecretScrubber, safe_read_file
+from entity.config import KernelConfig, WorkbenchManifest
+from entity.db import KernelDB, utc_now_iso
+from entity.sandbox import SecretScrubber, safe_read_file
 
 
 def _snapshot(cfg: KernelConfig, scrubber: SecretScrubber, key: str, root: str, path: str) -> str:

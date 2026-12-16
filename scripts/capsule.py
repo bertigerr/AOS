@@ -23,7 +23,7 @@ SUPPORT = (
     "toolbox/reflect.py", "toolbox/reflection.py", "toolbox/mission.py", "toolbox/control.py",
     "toolbox/web/index.html", "toolbox/web/console.js", "toolbox/web/console.css",
     "templates/kernel.example.toml", "templates/workbench.example.toml", "templates/SOUL.example.md",
-    "templates/PILOT.example.md", "src/agentos/py.typed", "src/agentos_adapters/py.typed",
+    "templates/PILOT.example.md", "src/entity/py.typed", "src/entity_adapters/py.typed",
 )
 RECOVERY = b"""# AOS recovery capsule v1
 
@@ -110,7 +110,7 @@ def archive(stream: BinaryIO, snapshot: Path, pin: str) -> None:
     record = json.loads(original)
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     require(isinstance(record, dict) and record.get("format") == 2 and record.get("agentos") == version
-            and isinstance(record.get("engine"), dict) and "src/agentos/__init__.py" in record["engine"]
+            and isinstance(record.get("engine"), dict) and "src/entity/__init__.py" in record["engine"]
             and isinstance(record.get("files"), dict) and "home/runtime/kernel.sqlite" in record["files"],
             "Take a new snapshot with matching engine fingerprints")
     meta = {"format": "aos-capsule", "version": 1, "agentos": version, "snapshot_id": pin,
@@ -136,7 +136,7 @@ def archive(stream: BinaryIO, snapshot: Path, pin: str) -> None:
             require(name.startswith(("home/", "workbenches/")) and isinstance(expected, str), "Invalid snapshot entry")
             add(f"snapshot/{name}", snapshot / member(name), expected)
         for name, expected in record["engine"].items():
-            require(name.startswith(("src/agentos/", "src/agentos_adapters/")) and name.endswith(".py")
+            require(name.startswith(("src/entity/", "src/entity_adapters/")) and name.endswith(".py")
                     and isinstance(expected, str), "Invalid engine entry")
             add(f"engine/{name}", ROOT / member(name), expected)
         for name in SUPPORT:

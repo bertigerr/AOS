@@ -208,6 +208,38 @@ Use the actual task ID returned by `submit`. The service prints background notic
 
 Without a running service, `entity chat` supports standalone messages, piped input and an interactive REPL. Worker launches and resumptions require a long-lived owner. Standalone REPL commands include `/status`, `/rotate [note]` and `/quit`. With GNU Readline and a terminal supporting bracketed paste, review a multiline paste before pressing Enter; embedded slash commands are message text. Otherwise pipe multiline text to `entity chat` to send it as one turn. Restart the service after changing mounts or configuration. Rotate the epoch to refresh its identity and index. Local workbench state is read on demand.
 
+## Bug reports / Сообщить об ошибке
+
+Type `/bug Chat freezes after /rotate` on **one line** in the interactive terminal chat or run `entity bug "Chat freezes after /rotate"`. This sends your description and basic diagnostics through Cloudflare to the project's private GitHub inbox by default and prints the issue number. No GitHub account required. Omit secrets. Use `/bug --local description` to skip delivery. A copy remains in `$AGENTOS_HOME/reports/` even if delivery is unconfirmed; there are no automatic retries.
+
+В чате терминала напишите одной строкой `/bug Чат завис после /rotate`. Описание и базовая диагностика сразу отправятся через Cloudflare в приватный репозиторий проекта на GitHub. В ответ получите номер отчёта. Не указывайте секреты. Для черновика без отправки: `/bug --local описание`.
+
+Set `AGENTOS_BUG_URL` to your own endpoint or to an **empty string** to disable delivery. Unsetting it restores the project inbox. The optional GitHub link shown with `--local` contains the draft in the URL and targets a public issue form. Review before opening. Для отключения отправки задайте `export AGENTOS_BUG_URL=''`. Ссылка в режиме `--local` содержит текст отчёта и ведёт на публичную форму GitHub.
+
+**Optional logs / Если попросили логи:** `/bug --logs Чат завис` или `entity bug --logs "Чат завис"`. Only times, IDs and statuses of up to 10 recent runs are added. Добавятся только время, идентификаторы и статусы последних 10 запусков. Переписка и `verbose.jsonl` не прикладываются.
+
+### Crash reports / Отчёты о сбоях
+
+Off by default. Opt in during first-run setup or in standalone `/settings → Crash reports`. This is separate from `/bug`. Only unexpected programming errors escaping a CLI command are eligible. Entity sends the exception class, Entity module/function/line, version, OS family and Python version. No exception message, traceback, file path, chat, logs or stable user ID. Network services still see connection metadata. Changing the inbox requires fresh consent for that destination. Failed reports are not retried. Repeated failures are grouped by version and code location in open private issues; simultaneous requests can race, so counts are approximate.
+
+Автоотчёты по умолчанию выключены. Включение и отключение — при первом запуске или в локальном чате через `/settings → Отчёты о сбоях`. Отправляются только тип необработанной ошибки, модуль, функция, номер строки, версии Entity и Python и тип ОС. Переписка, файлы, пути, логи и текст ошибки не отправляются. Обычные ошибки доступа, сети и конфигурации не считаются сбоями. После смены адреса нужно отдельно разрешить отправку на новый адрес.
+
+### Operator: serverless inbox (Cloudflare Workers → private GitHub Issues)
+
+[Deployment guide / Инструкция по запуску](deploy/bug-inbox/README.md). No VPS or custom domain required. The Worker returns the private issue number, not a public link. The GitHub token belongs only in Worker secrets, never in the client.
+
+### Alternative: run a local bug inbox
+
+```bash
+# Receiver host, from the checkout (Python 3.12+)
+python3 scripts/bug_inbox.py "$HOME/bug-inbox" --port 8765
+# Local trial, in a second terminal
+export AGENTOS_BUG_URL=http://127.0.0.1:8765/bugs
+entity bug "Test report"
+```
+
+The receiver listens only on loopback. For remote clients, put a TLS reverse proxy in front, forward only `POST /bugs`, limit request sizes to 64 KiB and rate-limit uploads. Configure `AGENTOS_BUG_URL=https://your-host.example/bugs` in the client environment **before** launching Entity. This endpoint accepts anonymous writes, not reads. Keep the inbox outside the web root, restrict access, monitor storage and delete old reports. Treat `<receipt>.txt` as untrusted text. No automatic GitHub publication.
+
 ## Pilot diagnostics
 
 The `[kernel: …]` footer shows the configured ROOT `provider`, `model` and `auth` (`api_key` or `chatgpt_plan`). `effort=provider_default` means AgentOS did not request a reasoning level. When available, `reasoning_tokens` is a count, not the reasoning itself. ROOT sees the previous model call's statistics on the next turn; `/status` shows the latest call in this epoch.

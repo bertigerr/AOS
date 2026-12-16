@@ -36,6 +36,7 @@ from entity.daemon import HomeRuntimeLock, KernelRuntime, RuntimeBusyError
 from entity.db import KernelDB
 from entity.llm import LLMClient, LLMError
 from entity_adapters import http, onboarding, telegram
+from entity_adapters.bug_report import report_crash, save_report
 from entity_adapters.operator import COMMANDS, diagnose, operator_command, request, service_owner
 
 
@@ -60,6 +61,11 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--model", default="", help="Select a model slug from your account instead of prompting")
     plan.add_argument("--account", default="", help="Registration prefix from status, or new for another account")
     sub.add_parser("diagnose", help="Check local pilot readiness without provider calls").add_argument("--home")
+    bug = sub.add_parser("bug", help="Send a report to the private bug inbox (use --local for a draft)")
+    bug.add_argument("--local", action="store_true", help="Never send to the configured inbox")
+    bug.add_argument("--home")
+    bug.add_argument("--logs", action="store_true", help="Include times, IDs and statuses of the last 10 runs")
+    bug.add_argument("description", nargs="*", help="What happened (omit private details)")
     task = sub.add_parser("task", help="List open cards or inspect a task without calling a model")
     task.add_argument("--home")
     task.add_argument("--id")
@@ -199,6 +205,22 @@ def run_chat_cli(
             if "GNU readline" in (readline.__doc__ or ""):
                 readline.parse_and_bind("set enable-bracketed-paste on")
 
+    def read_turn(*, ru: bool = False) -> tuple[str, str]:
+        while True:
+            line, command = _chat_input(reader, ru=ru)
+            if command.split(maxsplit=1)[:1] != ["/bug"]:
+                return line, command
+            try:
+                description = command.removeprefix("/bug").strip()
+                flags = set()
+                while description.split(maxsplit=1)[:1] in (["--logs"], ["--local"]):
+                    flag, *rest = description.split(maxsplit=1)
+                    flags.add(flag)
+                    description = rest[0] if rest else ""
+                save_report(home, description, stdout, logs="--logs" in flags, local="--local" in flags, ru=ru)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                stderr.write(f"Cannot save bug report: {exc}\n")
+
     def report_event(eid: int) -> None:
         stderr.write(f"[event_id={eid}]\n")
 
@@ -212,7 +234,7 @@ def run_chat_cli(
             if is_interactive:
                 while True:
                     try:
-                        line, command = _chat_input(reader)
+                        line, command = read_turn()
                     except (KeyboardInterrupt, EOFError):
                         return 0
                     if command in {"/quit", "/exit"}:
@@ -251,13 +273,13 @@ def run_chat_cli(
             label = "Тариф ChatGPT · Расход" if ru else "Using ChatGPT plan · Manage usage"
             stdout.write(f"{label}: https://chatgpt.com/settings/usage\n")
         label = "Чат Entity · модель" if ru else "AgentOS ROOT REPL · model"
-        stdout.write(f"{label}={rt.config.root.model} — /settings, /status, /rotate, /quit\n")
+        stdout.write(f"{label}={rt.config.root.model} — /settings, /status, /bug, /rotate, /quit\n")
         while True:
             try:
                 if greeting:
                     line, command, greeting = greeting, "", ""
                 else:
-                    line, command = _chat_input(reader, ru=ru)
+                    line, command = read_turn(ru=ru)
                 if command == "/settings":
                     if interactive_ui:
                         ru, _ = onboarding.terminal(rt, stdin, stdout, settings=True)
@@ -525,6 +547,19 @@ def _run(argv: Sequence[str] | None = None) -> int:
             connected = bool(root and resolve_secret_ref(root.api_key_ref, required=False))
         words = ["chat" if connected else "setup"]
     args = parser.parse_args(words)
+    try:
+        return _dispatch(args, parser)
+    except Exception as exc:
+        if args.command != "bug":
+            try:
+                report_crash(getattr(args, "home", None), exc)
+            except Exception as failure:
+                # A reporting failure must not mask or retry the original operation.
+                print(f"Crash report unconfirmed ({type(failure).__name__}).", file=sys.stderr)
+        raise
+
+
+def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command == "update":
         from entity_adapters.updater import run
 
@@ -579,6 +614,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
                 "SELECT op,task,price,actual,units,unit,state FROM charges WHERE window=?", (report["day"],))]
             print(json.dumps(report))
         return 0
+    if args.command == "bug":
+        return save_report(args.home, " ".join(args.description), sys.stdout, logs=args.logs, local=args.local)
     if args.command == "diagnose":
         report = diagnose(args.home)
         print(json.dumps(report, ensure_ascii=False, indent=2))

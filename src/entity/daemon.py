@@ -31,7 +31,7 @@ from entity.sandbox import (
     safe_read_target,
 )
 from entity.watch import check_watches
-from entity_adapters import memory, telegram, web_search
+from entity_adapters import memory, pilot_log, telegram, web_search
 
 
 def _spec(name: str, desc: str, props: dict[str, str], req: tuple[str, ...] = ()) -> ToolSpec:
@@ -65,6 +65,19 @@ PROC_CTL_TOOL = _spec("proc_ctl", "Worker status, result, steer, resume (questio
                       {"pid": "string", "action": "string", "payload": "string"}, ("pid", "action"))
 ESCALATE_TOOL = _spec("escalate", "Request explicit Pilot approval or decision before a sensitive action.",
                       {"kind": "string", "message": "string", "diff_path": "string"}, ("kind", "message"))
+PILOT_LOG_APPEND_TOOL = _spec(
+    "pilot_log_append",
+    "Append an entry to the Pilot's personal PILOT LOG journal. Call ONLY when the Pilot explicitly asks to log an "
+    "idea, problem, decision, note, or summary. Append-only; never include secrets.",
+    {"kind": "string", "title": "string", "body": "string", "scope": "string", "tags": "string", "task_id": "string"},
+    ("kind", "title", "body"),
+)
+PILOT_LOG_SEARCH_TOOL = _spec(
+    "pilot_log_search",
+    "Search or list entries from the Pilot's personal PILOT LOG (ideas, problems, decisions, notes, summaries) "
+    "as read-only data.",
+    {"query": "string", "kind": "string", "scope": "string", "from": "string", "to": "string", "limit": "integer"},
+)
 
 class ContextDenied(LLMError):
     """An operator decision is required, not a retry."""
@@ -329,7 +342,10 @@ class KernelRuntime:
             tools.append(HOST_BASH_TOOL)
         if self.owner != "cli:chat":
             tools.append(PROC_SPAWN_TOOL)
-        return (*tools, WATCH_TOOL, PROC_CTL_TOOL, STATE_UPDATE_TOOL, SESSION_ROTATE_TOOL, ESCALATE_TOOL)
+        return (
+            *tools, WATCH_TOOL, PROC_CTL_TOOL, STATE_UPDATE_TOOL, SESSION_ROTATE_TOOL, ESCALATE_TOOL,
+            PILOT_LOG_APPEND_TOOL, PILOT_LOG_SEARCH_TOOL,
+        )
 
     def _release_wal_before_io(self) -> None:
         self.db.conn.commit()
@@ -735,6 +751,14 @@ class KernelRuntime:
                 self._release_wal_before_io()
                 out = web_search.search(query)
                 return ToolResult(tc.call_id, tc.name, self.scrubber.scrub(out)), None
+            if tc.name == "pilot_log_append":
+                self._release_wal_before_io()
+                out = pilot_log.tool_append(self.config.home, a, event_id=self.mmu.input_event, scrubber=self.scrubber)
+                return ToolResult(tc.call_id, tc.name, out, False), None
+            if tc.name == "pilot_log_search":
+                self._release_wal_before_io()
+                out = pilot_log.tool_search(self.config.home, a)
+                return ToolResult(tc.call_id, tc.name, self.scrubber.scrub(out)[:16000], False), None
             if tc.name == "bash":
                 out, is_err = self._syscall_bash(a)
                 return ToolResult(tc.call_id, tc.name, out, is_err), None

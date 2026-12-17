@@ -1,25 +1,25 @@
 # AgentOS (`entity`) — 0.2.0rc1
 
-**[По-русски: старт за 2 минуты](#первый-запуск)** · [Quick start](#quick-start) · [Desktop Studio](desktop/README.md) · [Telegram](#telegram) · [Mission Control](toolbox/README.md)
+**[По-русски: старт за 2 минуты](#первый-запуск)** · [Quick start](#quick-start) · [Desktop Studio](desktop/README.md) · [Mission Control](toolbox/README.md) · [Telegram (optional)](#telegram)
 
-**Your personal AI assistant, running locally on your machine — one shared mind across Terminal, Telegram and Desktop Studio.**
+**Your personal AI assistant, running locally on your computer — Desktop Studio + Terminal, your local files, personal `PILOT LOG`, and Solo/Team tasks in one shared workspace.**
 
-Keep your history, notes, tasks and workbenches on your own computer (`~/.agentos`) while connecting to your **ChatGPT plan** (no API key required) or OpenAI, Anthropic and Gemini APIs.
+Keep your conversation, notes, tasks and workbenches on your own machine (`~/.agentos`) while connecting to your **ChatGPT plan** (no API key required) or OpenAI, Anthropic and Gemini APIs.
 
 ### Why AgentOS instead of a browser chat?
 
-- **One live assistant everywhere:** start a conversation in Terminal or **[Esquadra Desktop Studio](desktop/README.md)** (native Tauri 2 panoramic HUD), continue it from your phone in **[Telegram](#telegram)** — synced live through one local service (`entity up`).
-- **Built-in personal journal & task flow:** tell Entity to capture ideas, problems and decisions in your local Markdown + FTS5 **`PILOT LOG`** (`entity log`), and turn them into Solo or conflict-free Git team tasks (`entity tasks`).
-- **Works with your local files & in the background:** read-only workbench inspection, opt-in web search, **[file watchers](#return-to-a-decision)** that ping you when a decision file changes, and **isolated Linux `bwrap` workers** with verifiers.
+- **Terminal + native Desktop Studio:** chat right in the terminal (`entity`) or open **[Esquadra Desktop Studio](desktop/README.md)** — a native Tauri 2 panoramic HUD with live `CHAT`, `TASKS` and `PILOT LOG` panels synced through one local runtime (`entity up`). Optional [Telegram](#telegram) bridge included if you ever want mobile access.
+- **Built-in personal journal & task flow:** ask Entity to capture ideas, problems and decisions in your local Markdown + FTS5 **`PILOT LOG`** (`entity log`), and turn them into Solo or conflict-free Git team tasks (`entity tasks`).
+- **Works directly with your local folders & in the background:** read-only workbench inspection without copy-pasting files, opt-in web search, **[file watchers](#return-to-a-decision)** that alert you when a decision file changes, and **isolated Linux `bwrap` workers** with verifiers.
 - **Fast KV-cache epochs & zero lock-in:** Python 3.12 stdlib-only kernel (`dependencies = []`), prompt-cache-first epochs (`/rotate`), local SQLite WAL history and encrypted offline recovery capsules.
 
 ```text
   Terminal (entity)  ──┐
   Desktop HUD (Tauri) ─┼──▶  Local Entity Runtime (~/.agentos, SQLite WAL)  ──▶  ChatGPT / Claude / OpenAI / Gemini
-  Telegram Bot       ──┘        ├── PILOT LOG (personal Markdown + FTS5)
+  (optional Telegram) ─┘        ├── Local Workbenches (read-only fs + bwrap workers)
+                                ├── PILOT LOG (personal Markdown + FTS5)
                                 ├── aos/tasks (Solo + Git team co-working)
-                                ├── File Watchers & Cron Triggers
-                                └── Sandboxed Workers (Linux bwrap + verifiers)
+                                └── File Watchers & Cron Triggers
 ```
 
 > **Note:** Your data lives locally on your computer, while messages and assistant context are sent to your chosen AI provider (this is not an offline model). Experimental pre-MVP — start with non-sensitive data. Do not run `pip install agentos` or `pip install entity` (unrelated PyPI packages).
@@ -46,11 +46,11 @@ entity
 - **2–4 — OpenAI, Anthropic or Gemini API:** press Enter to pick the recommended default model (or choose a number / enter any custom model ID) and paste your API key at the hidden prompt. Keys are saved locally in a `0600` file. Prefer an environment variable? See [manual API setup](#api-key-setup).
 - **1-minute onboarding wizard:** choose EN/RU, gender, a name (e.g. `Eva-Lyn`, or leave blank for a suggestion), and an optional 5-question brief. Confirm **Save and greet me** — Entity immediately introduces itself tailored to your goals. Change anytime with `/settings`.
 
-**4. Try your first 3 “aha” prompts right away:**
+**4. Try your first 3 “aha” workflows right away:**
 
-1. **Personal memory in `PILOT LOG`:** *“Log an idea in my PILOT LOG: automate weekly project summaries and send changes to Telegram.”* — then inspect it locally with `entity log list` or ask Entity to search your log later.
-2. **Turn thoughts into tasks:** use `entity tasks create "..."` or `entity tasks from-log <id>` to manage Solo or shared Git (`aos/tasks`) tasks.
-3. **Go live across Desktop & Telegram:** run `entity up` for background watchers/workers and [Telegram](#telegram) live sync, or build **[Esquadra Desktop Studio](desktop/README.md)** for the floating HUD with `CHAT`, `TASKS` and `PILOT LOG` tabs.
+1. **Personal memory in `PILOT LOG`:** *“Log an idea in my PILOT LOG: automate weekly project summaries with a local file watcher.”* — then inspect it locally with `entity log list` or ask Entity to search your log later.
+2. **Turn thoughts into tasks:** run `entity tasks create "..."` or `entity tasks from-log <id>` to manage Solo or shared Git (`aos/tasks`) tasks.
+3. **Mount a local folder & open Desktop Studio:** connect a folder via `entity workbench mount <dir>` so Entity can inspect your files directly, run `entity up` for background watchers/workers, or launch **[Esquadra Desktop Studio](desktop/README.md)** for the floating HUD with `CHAT`, `TASKS` and `PILOT LOG` tabs.
 
 Type `/quit` to exit. Run `entity setup` to switch providers or `entity diagnose` to troubleshoot.
 
@@ -63,9 +63,9 @@ UV_TOOL_DIR="$HOME/.local/share/entity/tools" uv tool uninstall agentos
 ## Первый запуск
 
 <details>
-<summary><strong>Открыть инструкцию на русском: установка, первый вау-сценарий, Telegram и Desktop</strong></summary>
+<summary><strong>Открыть инструкцию на русском: установка, первый вау-сценарий и Desktop Studio</strong></summary>
 
-**AgentOS (`entity`)** — персональный ИИ-ассистент, который живёт на вашем компьютере: единый диалог и память в **терминале**, **[Desktop Studio (Esquadra)](desktop/README.md)** и **[Telegram](#telegram)**, плюс личный журнал **`PILOT LOG`**, задачи **`aos/tasks`**, отслеживание файлов и фоновые воркеры. Для первого разговора не нужны сервер, Telegram или аккаунт GitHub.
+**AgentOS (`entity`)** — персональный ИИ-ассистент, который живёт на вашем компьютере: единый диалог и память в **терминале** и **[Desktop Studio (Esquadra)](desktop/README.md)**, работа с **локальными папками**, личный журнал **`PILOT LOG`**, задачи **`aos/tasks`**, отслеживание файлов и фоновые воркеры (при желании можно дополнительно подключить [Telegram](#telegram)). Для старта не нужны сервер или аккаунт GitHub.
 
 **Где вводить команды:** в терминале Linux. На Windows сначала [установите WSL2 с Ubuntu](https://learn.microsoft.com/ru-ru/windows/wsl/install), затем откройте **Ubuntu** через меню «Пуск» (не PowerShell).
 
@@ -92,9 +92,9 @@ entity
 
 **5. Что попробовать сразу (то, чего нет в обычном браузерном чате):**
 
-- **Личный `PILOT LOG`:** напишите *«Запиши идею в PILOT LOG: раз в неделю собирать итоги по проекту и присылать изменения в Telegram»* — запись сразу ляжет в ваш локальный Markdown-журнал (`entity log list`), и Entity сможет искать по нему в следующих сессиях.
+- **Личный `PILOT LOG`:** напишите *«Запиши идею в PILOT LOG: раз в неделю собирать итоги по проекту и отслеживать изменения в файле решений»* — запись сразу ляжет в ваш локальный Markdown-журнал (`entity log list`), и Entity сможет искать по нему в следующих сессиях.
 - **Задачи и командная работа:** `entity tasks create "..."` или превращение записи из журнала в задачу через `entity tasks from-log <id>`.
-- **Живой Telegram и Desktop HUD:** подключите [Telegram](#telegram) и запустите `entity up` — ваш ассистент начнёт отвечать с телефона в ту же историю, а через [Desktop Studio](desktop/README.md) откроется панорамный интерфейс с вкладками `CHAT`, `TASKS` и `PILOT LOG`.
+- **Локальные папки и Desktop HUD:** подключите рабочую папку через `entity workbench mount <путь>`, чтобы Entity читал ваши файлы без копипасты, запустите `entity up` для фоновых вотчеров/воркеров или откройте **[Desktop Studio](desktop/README.md)** — панорамный интерфейс с вкладками `CHAT`, `TASKS` и `PILOT LOG`.
 
 Для выхода введите `/quit`. **Завтра просто введите `entity`** из любой папки. Повторная настройка — `entity setup`.
 

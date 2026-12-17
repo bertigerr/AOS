@@ -37,8 +37,9 @@ If the background `entity up` (or `entity telegram`) service is already running,
 
 ## Cockpit HUD & Controls
 
-- **Frameless CyberArch-Shell HUD**: translucent floating modules over an atmospheric void backdrop, custom SVG system/context gauges (`CPU`, `RAM`, `Disk`, `Epoch`, `Context`, `KV Hit`), minimalist top telemetry ribbon, and notched bottom launch dock.
-- **Unified Studio Tabs**: `CHAT`, `TASKS`, and `PILOT LOG` (`Alt+1/2/3`), plus hover quick-actions (`В лог`, `В задачу`) on messages.
-- **Edit HUD (`Ctrl+E`)**: all layout controls (drag grips, `S/M/L` sizing, wing swap, remove, `+ Панель` catalog) stay hidden in operational mode and appear only while `Edit HUD` is active.
-- **Continuous Spring Camera**: critically damped spring pan with a 56% center deadzone and smooth proportional glide toward outer edges; click a wing/reticle or press `Ctrl+1/2/3` / `Alt+←/→` to focus smoothly, or toggle `Lock` in the top reticle.
-- **Standard Builds**: Cyberpunk only (`iris-light` / `iris-dark` remain gated in private preview builds). `Ctrl+K` opens the command palette.
+- **Dark Liquid Glass Spatial HUD**: built with verbatim WebGL2 [Liquid Glass UI](https://liquidglass.onemorethink.dev/) (MIT, React 19 + Tailwind CSS v4) following the *"glass on controls, plain translucent panels"* layout model over a deep luminous aurora backdrop — real refractive lenses on `GlassTabs`, `GlassButton`, `GlassButtonGroup` (top bar + floating bottom dock), `GlassActionButton` (gooey droplet `Rotate Epoch`), `GlassCard`, `GlassDialog`, and `GlassToaster`, with clean spatial SVG gauges (`CPU`, `Memory`, `Storage`, `FPS`, `Epoch`, `Context`, `KV Hit`).
+- **English-First UI**: all navigation, labels, dialogs, and controls default to concise English while keeping user chat, tasks, and Pilot Log fully multilingual.
+- **Unified Workspace Tabs**: `Chat`, `Tasks`, and `Pilot Log` (`Alt+1/2/3`), plus hover quick-actions (`Log`, `Task`) on messages.
+- **Edit HUD (`Ctrl+E`)**: all layout controls (drag grips, `S/M/L` sizing, wing swap, remove, `+ Add` widget catalog) stay hidden in operational mode and appear only while `Edit HUD` is active.
+- **Continuous Spring Camera**: critically damped flat spring pan (`translate3d` + `scale`/`opacity`, no `rotateY` for crisp WebGL2 refraction) with a 56% center deadzone and smooth proportional glide toward outer edges; click a wing/reticle or press `Ctrl+1/2/3` / `Alt+←/→` to focus smoothly, or toggle `Lock` in the top reticle.
+- **Command Palette**: `Ctrl+K` opens the Liquid Glass command palette.

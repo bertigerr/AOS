@@ -1,544 +1,557 @@
-import {ReactNode, useEffect, useMemo, useState} from 'react';
+import {ReactNode, useEffect, useState} from 'react';
 import {
-  Activity, ArrowRight, BookOpen, CheckSquare, Clock, Cpu, Folder, Gauge, Globe, Plus, Radio,
-  RefreshCw, Rocket, RotateCcw, Search, Settings2, Terminal, Users, Wifi, WifiOff, X,
+  ArrowRight,
+  Check,
+  FolderOpen,
+  Globe,
+  Plus,
+  RefreshCw,
+  Search,
+  Terminal,
+  Wifi,
 } from 'lucide-react';
+import {GlassActionButton, GlassButton, GlassCard} from '@/components/liquid-glass';
 import {
-  CockpitSettings, Message, PanelSize, PilotLogEntry, PilotLogKind, PluginId, Telemetry,
-  WingSide, WorkspaceTask,
+  Message,
+  PanelSize,
+  PilotLogEntry,
+  PilotLogKind,
+  PluginId,
+  Telemetry,
+  WingSide,
+  WorkspaceTask,
 } from '../bridge';
 import {DesktopPerf} from '../telemetry';
-import {CyberContextGauge, CyberMiniBar, CyberSystemGauges} from './CyberSvg';
+import {CyberContextGauge, CyberSystemGauges} from './CyberSvg';
 
-export type CockpitContext = {
-  cockpit: CockpitSettings;
-  messages: Message[];
+export type PluginCtx = {
   telemetry?: Telemetry;
+  messages: Message[];
+  pilotLog: PilotLogEntry[];
+  workspaceTasks: WorkspaceTask[];
   perf: DesktopPerf;
-  tasks: WorkspaceTask[];
-  logEntries: PilotLogEntry[];
   busy: boolean;
-  probing: boolean;
-  launchStatus: string;
-  onQuickLog: (kind: PilotLogKind, text: string) => Promise<void>;
-  onOpenPilotLog: () => void;
-  onJumpToMessage: (index: number) => void;
-  onQuickAddTask: (title: string) => Promise<void>;
-  onToggleTaskDone: (task: WorkspaceTask) => Promise<void>;
-  onOpenTask: (taskId?: string) => void;
-  onRotate: () => void;
-  onProbeLlm: () => void;
-  onRefresh: () => void;
+  mirrorToTelegram: boolean;
   onToggleMirror: () => void;
+  onRotateEpoch: () => Promise<void> | void;
+  onProbeLlm: () => Promise<void> | void;
   onLaunchTool: (tool: 'browser' | 'terminal') => void;
-  onFocusMode: () => void;
-  onOpenAdmin: () => void;
+  onOpenTab: (tab: 'chat' | 'tasks' | 'log') => void;
+  onQuickLog: (kind: PilotLogKind, title: string) => Promise<void>;
+  onQuickTask: (title: string) => Promise<void>;
+  onToggleTaskDone: (task: WorkspaceTask) => Promise<void>;
 };
 
-export type PluginSpec = {
+export type PluginDef = {
   id: PluginId;
   code: string;
   title: string;
-  category: 'Навигация' | 'Ядро и LLM' | 'Система' | 'Действия';
   description: string;
   defaultSide: WingSide;
   defaultSize: PanelSize;
-  icon: ReactNode;
-  render: (ctx: CockpitContext, size: PanelSize) => ReactNode;
+  render: (ctx: PluginCtx, size: PanelSize) => ReactNode;
 };
 
-function shortTime(ts?: string): string {
-  if (!ts) return '';
-  const d = new Date(ts);
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'});
+function fmtTime(iso?: string): string {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleTimeString('en-US', {hour: '2-digit', minute: '2-digit', hour12: false});
+  } catch {
+    return '';
+  }
 }
 
-function ClockPlugin({ctx, size}: {ctx: CockpitContext; size: PanelSize}) {
+function ClockPlugin({ctx, size}: {ctx: PluginCtx; size: PanelSize}) {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
     const id = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(id);
   }, []);
-  const conn = ctx.telemetry?.connection;
+  const hhmm = now.toLocaleTimeString('en-US', {hour: '2-digit', minute: '2-digit', hour12: false});
+  const sec = now.toLocaleTimeString('en-US', {second: '2-digit'}).padStart(2, '0');
+  const day = now.toLocaleDateString('en-US', {weekday: 'short', month: 'short', day: 'numeric'});
+  const conn = ctx.telemetry?.connection === 'service' ? 'Service' : 'Local';
+
   return (
-    <div className={`plug-clock size-${size}`}>
-      <div className="clock-top">
-        <time>{now.toLocaleTimeString('en-GB', size === 's' ? {hour: '2-digit', minute: '2-digit'} : undefined)}</time>
-        <span className={`link-dot ${conn || 'offline'}`}>
-          <i/>{conn === 'service' ? 'SERVICE' : conn === 'local' ? 'LOCAL' : 'SYNC'}
-        </span>
+    <GlassCard material="clear" tint={0.44} blur={8} className="rounded-[20px] p-4">
+      <div className="lg-clock">
+        <div className="lg-clock-main">
+          <div className="lg-clock-digits">
+            <span>{hhmm}</span>
+            {size !== 's' && <span className="lg-clock-sec">:{sec}</span>}
+          </div>
+          <span className={`lg-conn-pill ${conn === 'Service' ? 'live' : ''}`}>
+            <i />
+            {conn}
+          </span>
+        </div>
+        <div className="lg-clock-meta">
+          <span>{day}</span>
+          {ctx.telemetry && (
+            <span>
+              EP #{ctx.telemetry.epoch_id} · {ctx.telemetry.ctx_pct}%
+            </span>
+          )}
+        </div>
       </div>
-      {size !== 's' && (
-        <small className="clock-date">
-          {now.toLocaleDateString('ru-RU', {weekday: 'short', day: '2-digit', month: 'short', year: 'numeric'})}
-        </small>
-      )}
-    </div>
+    </GlassCard>
   );
 }
 
-function SearchPlugin({ctx, size}: {ctx: CockpitContext; size: PanelSize}) {
+function SearchPlugin({ctx, size}: {ctx: PluginCtx; size: PanelSize}) {
   const [query, setQuery] = useState('');
-  const limit = size === 's' ? 4 : size === 'm' ? 8 : 20;
-  const matches = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const indexed = ctx.messages.map((m, index) => ({m, index}));
-    const list = q
-      ? indexed.filter(({m}) => m.text.toLowerCase().includes(q))
-      : indexed.filter(({m}) => m.role === 'user');
-    return list.slice(-limit).reverse();
-  }, [ctx.messages, query, limit]);
+  const q = query.trim().toLowerCase();
+  const limit = size === 's' ? 4 : size === 'm' ? 8 : 16;
+  const items = q
+    ? ctx.messages.filter(m => m.text.toLowerCase().includes(q)).slice(-limit).reverse()
+    : ctx.messages.slice(-limit).reverse();
 
   return (
-    <div className={`plug-search size-${size}`}>
-      <div className="hud-search-box">
-        <Search size={13}/>
+    <div className="plug-search">
+      <label className="lg-search-box">
+        <Search size={13} />
         <input
-          aria-label="Поиск по истории"
-          placeholder="Фильтр диалога…"
           value={query}
           onChange={e => setQuery(e.target.value)}
+          placeholder="Search conversation…"
+          aria-label="Search conversation"
         />
-        {query && (
-          <button type="button" className="mini-clear" aria-label="Очистить поиск" onClick={() => setQuery('')}>
-            <X size={13}/>
-          </button>
-        )}
-      </div>
-      <div className="jump-list">
-        {matches.length === 0 && <small>{query ? 'Совпадений нет.' : 'Здесь появятся сообщения диалога.'}</small>}
-        {matches.map(({m, index}) => (
-          <button type="button" className="jump-row" key={`${m.id ?? index}`} onClick={() => ctx.onJumpToMessage(index)}>
-            <span className="jump-meta">
-              <em>{m.role === 'user' ? 'ВЫ' : 'ENTITY'}</em>
-              {m.channel === 'telegram' && <b className="chan-tg">TG</b>}
-              {m.ts && <span>{shortTime(m.ts)}</span>}
-            </span>
-            <span className="jump-text">{m.text}</span>
-          </button>
-        ))}
+      </label>
+      <div className="lg-search-list">
+        {items.length ? items.map((m, i) => (
+          <div key={m.id ?? i} className="lg-search-row">
+            <div className="lg-search-meta">
+              <strong className={m.role === 'user' ? 'user' : 'entity'}>
+                {m.role === 'user' ? 'You' : 'Entity'}
+              </strong>
+              {m.channel === 'telegram' && <span className="lg-tg-tag">TG</span>}
+              <span>{fmtTime(m.ts)}</span>
+            </div>
+            <p>{m.text.slice(0, size === 's' ? 62 : 110)}{m.text.length > (size === 's' ? 62 : 110) ? '…' : ''}</p>
+          </div>
+        )) : <p className="lg-empty">{q ? 'No matches found' : 'No messages yet'}</p>}
       </div>
     </div>
   );
 }
 
-function PilotLogWidget({ctx, size}: {ctx: CockpitContext; size: PanelSize}) {
-  const [draftKind, setDraftKind] = useState<PilotLogKind>('idea');
-  const [draftLog, setDraftLog] = useState('');
+function PilotLogPlugin({ctx, size}: {ctx: PluginCtx; size: PanelSize}) {
+  const [kind, setKind] = useState<PilotLogKind>('idea');
+  const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
-  const limit = size === 's' ? 2 : size === 'm' ? 4 : 8;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = draft.trim();
+    if (!title || saving) return;
+    setSaving(true);
+    try {
+      await ctx.onQuickLog(kind, title);
+      setDraft('');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const limit = size === 's' ? 2 : size === 'm' ? 4 : 7;
+  const recent = ctx.pilotLog.slice(0, limit);
 
   return (
-    <div className={`plug-pilot-log size-${size}`}>
-      <div className="plug-subhead">
-        <span>USERLAND JOURNAL</span>
-        <button type="button" className="wing-open-btn" onClick={e => { e.stopPropagation(); ctx.onOpenPilotLog(); }}>
-          {ctx.logEntries.length} <ArrowRight size={11}/>
+    <div className="plug-log">
+      <div className="lg-subhead">
+        <span>Journal</span>
+        <button type="button" className="lg-link-btn" onClick={() => ctx.onOpenTab('log')}>
+          {ctx.pilotLog.length} entries <ArrowRight size={11} />
         </button>
       </div>
-      <form
-        className="quick-log-form"
-        onSubmit={async e => {
-          e.preventDefault();
-          const text = draftLog.trim();
-          if (!text || saving) return;
-          setSaving(true);
-          try {
-            await ctx.onQuickLog(draftKind, text);
-            setDraftLog('');
-          } finally {
-            setSaving(false);
-          }
-        }}
-      >
-        <select aria-label="Тип записи PILOT LOG" value={draftKind} onChange={e => setDraftKind(e.target.value as PilotLogKind)}>
-          <option value="idea">IDEA</option>
-          <option value="problem">PROB</option>
-          <option value="decision">DEC</option>
-          <option value="note">NOTE</option>
-          <option value="summary">SUM</option>
+      <form className="lg-quick-form" onSubmit={submit}>
+        <select
+          className="lg-mini-select"
+          value={kind}
+          onChange={e => setKind(e.target.value as PilotLogKind)}
+          aria-label="Entry type"
+        >
+          <option value="idea">Idea</option>
+          <option value="decision">Decision</option>
+          <option value="problem">Issue</option>
+          <option value="note">Note</option>
         </select>
         <input
-          aria-label="Быстрая запись в PILOT LOG"
-          placeholder="Идея, проблема или решение…"
-          value={draftLog}
-          onChange={e => setDraftLog(e.target.value)}
+          value={draft}
+          onChange={e => setDraft(e.target.value)}
+          placeholder="Quick capture…"
+          maxLength={160}
+          disabled={saving}
         />
-        <button type="submit" disabled={saving || !draftLog.trim()} aria-label="Записать в PILOT LOG">
-          <Plus size={13}/>
+        <button type="submit" className="lg-plus-btn" disabled={!draft.trim() || saving} aria-label="Save to Pilot Log">
+          <Plus size={13} />
         </button>
       </form>
-      <div className="mini-log-list">
-        {ctx.logEntries.slice(0, limit).map(item => (
+      <div className="lg-list">
+        {recent.length ? recent.map(item => (
           <button
-            type="button"
-            className="mini-log-row"
             key={item.id}
-            onClick={e => { e.stopPropagation(); ctx.onOpenPilotLog(); }}
+            type="button"
+            className="lg-list-item"
+            onClick={() => ctx.onOpenTab('log')}
           >
-            <span className={`kind-badge ${item.kind}`}>{item.kind.toUpperCase()}</span>
-            <span className="mini-log-title">{item.title}</span>
+            <span className={`lg-kind-dot kind-${item.kind}`}>{item.kind}</span>
+            <span className="lg-item-title">{item.title}</span>
           </button>
-        ))}
-        {!ctx.logEntries.length && (
-          <small>Скажите Entity «Запиши в pilot log…» или добавьте строку выше.</small>
-        )}
+        )) : <p className="lg-empty">Capture ideas, issues, and decisions here.</p>}
       </div>
     </div>
   );
 }
 
-function LlmLinkPlugin({ctx, size}: {ctx: CockpitContext; size: PanelSize}) {
-  const [confirmRotate, setConfirmRotate] = useState(false);
-  const t = ctx.telemetry;
-  if (!t) return <small>Ожидание данных ядра…</small>;
+function TasksPlugin({ctx, size}: {ctx: PluginCtx; size: PanelSize}) {
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
 
-  const link = t.llm_link;
-  const online = Boolean(link?.configured && link?.reachable !== false);
-  const ctxPct = Math.max(0, Math.min(100, t.ctx_pct));
-  const ctxWarn = Boolean(t.hard_oom || t.soft_rotate_due || ctxPct >= 75);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = draft.trim();
+    if (!title || saving) return;
+    setSaving(true);
+    try {
+      await ctx.onQuickTask(title);
+      setDraft('');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openTasks = ctx.workspaceTasks.filter(t => t.status !== 'done' && t.status !== 'cancelled');
+  const doneCount = ctx.workspaceTasks.filter(t => t.status === 'done').length;
+  const limit = size === 's' ? 3 : size === 'm' ? 5 : 9;
+  const visible = openTasks.slice(0, limit);
+  const cards = ctx.telemetry?.cards ?? [];
 
   return (
-    <div className={`plug-llm size-${size}`}>
-      <div className="llm-status-row">
-        <span className={`llm-state ${online ? 'ok' : 'down'}`}>
-          {online ? <Wifi size={12}/> : <WifiOff size={12}/>}
-          {link ? (
-            !link.configured ? 'NO AUTH'
-              : link.reachable === true ? `ONLINE${link.latency_ms ? ` · ${link.latency_ms}ms` : ''}`
-              : link.reachable === false ? 'UNREACHABLE'
-              : 'CONFIGURED'
-          ) : 'READY'}
-        </span>
-        <button
-          type="button"
-          className="hairline-btn"
-          disabled={ctx.busy || ctx.probing}
-          onClick={e => { e.stopPropagation(); ctx.onProbeLlm(); }}
-          title="Проверить доступность LLM-сервера (без траты токенов)"
-        >
-          <RefreshCw size={11} className={ctx.probing ? 'spin' : ''}/> Тест
+    <div className="plug-tasks">
+      <div className="lg-subhead">
+        <span>{doneCount}/{ctx.workspaceTasks.length} completed</span>
+        <button type="button" className="lg-link-btn" onClick={() => ctx.onOpenTab('tasks')}>
+          Open board <ArrowRight size={11} />
         </button>
       </div>
-
-      <CyberContextGauge
-        epochId={t.epoch_id}
-        ctxPct={ctxPct}
-        kvHitPct={t.kv_hit_pct}
-        warn={ctxWarn}
-      />
-
-      <div className="meta-pairs">
-        <span><em>MODEL</em> {t.provider} / {t.model}</span>
-        {size !== 's' && link && <span><em>HOST</em> {link.endpoint} ({link.auth})</span>}
-      </div>
-
-      {size !== 's' && (
-        <div className="vitals-actions">
-          {!confirmRotate ? (
-            <button
-              type="button"
-              className="hairline-btn"
-              disabled={ctx.busy}
-              onClick={e => { e.stopPropagation(); setConfirmRotate(true); }}
-            >
-              <RotateCcw size={11}/> Rotate Epoch
-            </button>
-          ) : (
-            <div className="confirm-row">
+      <form className="lg-quick-form" onSubmit={submit}>
+        <input
+          value={draft}
+          onChange={e => setDraft(e.target.value)}
+          placeholder="New solo task…"
+          maxLength={160}
+          disabled={saving}
+        />
+        <button type="submit" className="lg-plus-btn" disabled={!draft.trim() || saving} aria-label="Add task">
+          <Plus size={13} />
+        </button>
+      </form>
+      <div className="lg-list">
+        {visible.length ? visible.map(t => {
+          const subDone = t.subtasks.filter(s => s.status === 'done').length;
+          return (
+            <div key={t.id} className="lg-task-row">
               <button
                 type="button"
-                className="hairline-btn danger"
-                disabled={ctx.busy}
-                onClick={e => { e.stopPropagation(); setConfirmRotate(false); ctx.onRotate(); }}
+                className="lg-check-btn"
+                aria-label={`Mark "${t.title}" done`}
+                onClick={() => void ctx.onToggleTaskDone(t)}
               >
-                Подтвердить
+                <Check size={11} />
               </button>
-              <button type="button" className="hairline-btn" onClick={e => { e.stopPropagation(); setConfirmRotate(false); }}>
-                Отмена
+              <button type="button" className="lg-task-open" onClick={() => ctx.onOpenTab('tasks')}>
+                <span className="lg-item-title">{t.title}</span>
+                {t.subtasks.length > 0 && (
+                  <small className="lg-item-meta">{subDone}/{t.subtasks.length} slices</small>
+                )}
               </button>
             </div>
-          )}
+          );
+        }) : <p className="lg-empty">All caught up — no open tasks.</p>}
+      </div>
+      {cards.length > 0 && size === 'l' && (
+        <div className="lg-kernel-cards">
+          <span className="lg-micro-label">Kernel task cards</span>
+          {cards.slice(0, 3).map(c => (
+            <div key={c.task} className="lg-kernel-card">
+              <strong>{c.task}</strong>
+              <span className="lg-badge">{c.status}</span>
+            </div>
+          ))}
         </div>
       )}
     </div>
   );
 }
 
-function ResourcesPlugin({ctx, size}: {ctx: CockpitContext; size: PanelSize}) {
+function ResourcesPlugin({ctx}: {ctx: PluginCtx}) {
   return (
     <CyberSystemGauges
-      resources={ctx.telemetry?.resources}
+      res={ctx.telemetry?.resources}
       perf={ctx.perf}
-      size={size}
-      logPath={ctx.telemetry?.telemetry_log}
+      logActive={Boolean(ctx.telemetry?.telemetry_log)}
     />
   );
 }
 
-function LauncherPlugin({ctx, size}: {ctx: CockpitContext; size: PanelSize}) {
-  return (
-    <div className={`plug-launcher size-${size}`}>
-      <div className="launcher-grid">
-        <button type="button" className="hairline-btn launch-tile" onClick={() => ctx.onLaunchTool('browser')}>
-          <Globe size={14}/><span>Браузер</span>
-        </button>
-        <button type="button" className="hairline-btn launch-tile" onClick={() => ctx.onLaunchTool('terminal')}>
-          <Terminal size={14}/><span>Терминал</span>
-        </button>
-        {size !== 's' && <>
-          <button type="button" className="hairline-btn launch-tile" onClick={ctx.onRefresh} disabled={ctx.busy}>
-            <RefreshCw size={13}/><span>Синхр.</span>
-          </button>
-          <button type="button" className="hairline-btn launch-tile" onClick={ctx.onOpenAdmin}>
-            <Settings2 size={13}/><span>Admin</span>
-          </button>
-        </>}
-      </div>
-      {ctx.launchStatus && <small className="launch-note">{ctx.launchStatus}</small>}
-    </div>
-  );
-}
-
-function TasksPlugin({ctx, size}: {ctx: CockpitContext; size: PanelSize}) {
-  const [draftTask, setDraftTask] = useState('');
-  const [adding, setAdding] = useState(false);
-  const openTasks = useMemo(
-    () => ctx.tasks.filter(t => t.status !== 'done' && t.status !== 'cancelled'),
-    [ctx.tasks],
-  );
-  const doneCount = ctx.tasks.filter(t => t.status === 'done').length;
-  const pct = ctx.tasks.length ? (doneCount / ctx.tasks.length) * 100 : 0;
-  const limit = size === 's' ? 3 : size === 'm' ? 6 : 12;
-
-  return (
-    <div className={`plug-tasks size-${size}`}>
-      <div className="plug-subhead">
-        <span>ВЫПОЛНЕНО {doneCount}/{ctx.tasks.length}</span>
-        <button type="button" className="wing-open-btn" onClick={e => { e.stopPropagation(); ctx.onOpenTask(); }}>
-          TASKS <ArrowRight size={11}/>
-        </button>
-      </div>
-      <CyberMiniBar pct={pct} accent="cyan"/>
-
-      {ctx.telemetry?.cards.length ? (
-        <div className="kernel-cards">
-          <small>KERNEL CARDS</small>
-          {ctx.telemetry.cards.map(c => (
-            <div className="kcard" key={c.task}>
-              <b>{c.task} <em>{c.status}</em></b>
-              {size !== 's' && <small>{c.next_step || c.goal}</small>}
-            </div>
-          ))}
-        </div>
-      ) : null}
-
-      <form
-        className="task-form"
-        onSubmit={async e => {
-          e.preventDefault();
-          if (!draftTask.trim() || adding) return;
-          setAdding(true);
-          try {
-            await ctx.onQuickAddTask(draftTask.trim());
-            setDraftTask('');
-          } finally {
-            setAdding(false);
-          }
-        }}
-      >
-        <input
-          aria-label="Новая задача"
-          placeholder="Быстрая задача (Solo)…"
-          value={draftTask}
-          onChange={e => setDraftTask(e.target.value)}
-        />
-        <button type="submit" disabled={adding || !draftTask.trim()} aria-label="Добавить задачу">
-          <Plus size={14}/>
-        </button>
-      </form>
-
-      <div className="task-list">
-        {openTasks.slice(0, limit).map(t => {
-          const subDone = t.subtasks.filter(s => s.status === 'done').length;
-          return (
-            <div className="task-item ws-mini-task" key={t.id}>
-              <input
-                type="checkbox"
-                aria-label={`Отметить ${t.title}`}
-                checked={t.status === 'done'}
-                onChange={() => void ctx.onToggleTaskDone(t)}
-              />
-              <button
-                type="button"
-                className="ws-mini-task-btn"
-                onClick={e => { e.stopPropagation(); ctx.onOpenTask(t.id); }}
-              >
-                <span>{t.title}</span>
-                <small>
-                  {t.space.startsWith('team:') && <><Users size={10}/> {t.space.slice(5)} · </>}
-                  {t.subtasks.length ? `куски ${subDone}/${t.subtasks.length}` : t.priority}
-                  {t.unread_count > 0 ? ` · +${t.unread_count}` : ''}
-                </small>
-              </button>
-            </div>
-          );
-        })}
-        {!openTasks.length && <small>Нет открытых задач. Откройте TASKS для командного репо.</small>}
-      </div>
-    </div>
-  );
-}
-
-function ChannelsPlugin({ctx, size}: {ctx: CockpitContext; size: PanelSize}) {
+function LlmLinkPlugin({ctx, size}: {ctx: PluginCtx; size: PanelSize}) {
+  const link = ctx.telemetry?.llm_link;
   const t = ctx.telemetry;
-  const tgCount = ctx.messages.filter(m => m.channel === 'telegram').length;
-  const cliCount = ctx.messages.length - tgCount;
+  const statusLabel = !link?.configured
+    ? 'Not configured'
+    : link.reachable === true
+      ? `Online${link.latency_ms != null ? ` · ${link.latency_ms}ms` : ''}`
+      : link.reachable === false
+        ? 'Unreachable'
+        : 'Configured';
+  const statusClass = !link?.configured
+    ? 'off'
+    : link.reachable === true
+      ? 'ok'
+      : link.reachable === false
+        ? 'err'
+        : 'ready';
+
   return (
-    <div className={`plug-channels size-${size}`}>
-      <div className="meta-pairs">
-        <span><em>RUNTIME</em> {t ? (t.connection === 'service' ? 'BG SERVICE (LIVE)' : 'LOCAL OWNER') : 'OFFLINE'}</span>
-        <span><em>TELEGRAM</em> <Radio size={11}/> {t?.telegram ? 'ENABLED' : 'OFF'}</span>
-        {size !== 's' && <span><em>HISTORY</em> Desktop {cliCount} · TG {tgCount}</span>}
+    <div className="plug-llm">
+      <div className="lg-llm-head">
+        <span className={`lg-llm-status ${statusClass}`}>
+          <Wifi size={12} /> {statusLabel}
+        </span>
+        <GlassButton
+          size="sm"
+          material="clear"
+          icon={<RefreshCw size={12} />}
+          iconPosition="start"
+          onClick={() => void ctx.onProbeLlm()}
+          disabled={ctx.busy}
+          aria-label="Probe LLM endpoint"
+        >
+          Probe
+        </GlassButton>
       </div>
-      {t?.telegram && (
-        <button
-          type="button"
-          className={`hairline-btn ${ctx.cockpit.mirrorToTelegram ? 'active' : ''}`}
+
+      {t && (
+        <CyberContextGauge
+          epochId={t.epoch_id}
+          ctxPct={t.ctx_pct}
+          kvHitPct={t.kv_hit_pct}
+          warn={t.soft_rotate_due}
+          danger={t.hard_oom}
+        />
+      )}
+
+      {size !== 's' && (
+        <div className="lg-kv-rows">
+          <div>
+            <span>Model</span>
+            <strong>{t ? `${t.provider} / ${t.model}` : '—'}</strong>
+          </div>
+          {link?.endpoint && (
+            <div>
+              <span>Endpoint</span>
+              <strong>{link.endpoint}</strong>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="pt-1">
+        <GlassActionButton
+          size="sm"
+          material="tinted"
+          className="bg-indigo-500/80 text-white"
+          pendingLabel="Rotating…"
+          successLabel="Epoch rotated"
+          resetAfter={1800}
+          disabled={ctx.busy}
+          onAction={async () => {
+            await ctx.onRotateEpoch();
+          }}
+        >
+          Rotate Epoch
+        </GlassActionButton>
+      </div>
+    </div>
+  );
+}
+
+function MountsPlugin({ctx, size}: {ctx: PluginCtx; size: PanelSize}) {
+  const mounts = ctx.telemetry?.mounts ?? [];
+  const visible = mounts.slice(0, size === 's' ? 3 : size === 'm' ? 6 : 12);
+  return visible.length ? (
+    <div className="lg-chips">
+      {visible.map(m => (
+        <span key={m} className="lg-chip">
+          <FolderOpen size={11} /> {m}
+        </span>
+      ))}
+    </div>
+  ) : <p className="lg-empty">No mounted contexts.</p>;
+}
+
+function LauncherPlugin({ctx}: {ctx: PluginCtx}) {
+  return (
+    <div className="flex flex-wrap gap-2">
+      <GlassButton
+        size="sm"
+        material="clear"
+        icon={<Globe size={13} />}
+        iconPosition="start"
+        onClick={() => ctx.onLaunchTool('browser')}
+      >
+        Browser
+      </GlassButton>
+      <GlassButton
+        size="sm"
+        material="clear"
+        icon={<Terminal size={13} />}
+        iconPosition="start"
+        onClick={() => ctx.onLaunchTool('terminal')}
+      >
+        Terminal
+      </GlassButton>
+    </div>
+  );
+}
+
+function WorkersPlugin({ctx}: {ctx: PluginCtx}) {
+  const workers = ctx.telemetry?.workers ?? [];
+  return workers.length ? (
+    <div className="lg-list">
+      {workers.map(w => (
+        <div key={w.pid} className="lg-worker-row">
+          <strong>{w.harness}</strong>
+          <span>{w.state}</span>
+          <small>{w.workbench || w.pid}</small>
+        </div>
+      ))}
+    </div>
+  ) : <p className="lg-empty">No active background workers.</p>;
+}
+
+function ChannelsPlugin({ctx}: {ctx: PluginCtx}) {
+  const tg = Boolean(ctx.telemetry?.telegram);
+  return (
+    <div className="plug-channels">
+      <div className="lg-kv-rows">
+        <div>
+          <span>Desktop</span>
+          <strong className="text-emerald-400">Active</strong>
+        </div>
+        <div>
+          <span>Telegram</span>
+          <strong className={tg ? 'text-sky-300' : 'text-slate-400'}>
+            {tg ? 'Synced' : 'Offline'}
+          </strong>
+        </div>
+      </div>
+      <div className="pt-1">
+        <GlassButton
+          size="sm"
+          material={ctx.mirrorToTelegram ? 'tinted' : 'clear'}
+          className={ctx.mirrorToTelegram ? 'bg-sky-500/80 text-white' : ''}
           onClick={ctx.onToggleMirror}
         >
-          <Radio size={12}/> Mirror to TG: {ctx.cockpit.mirrorToTelegram ? 'ON' : 'OFF'}
-        </button>
-      )}
+          {ctx.mirrorToTelegram ? 'Telegram Mirror: On' : 'Telegram Mirror: Off'}
+        </GlassButton>
+      </div>
     </div>
   );
 }
 
-export const PLUGINS: PluginSpec[] = [
+export const PLUGINS: PluginDef[] = [
   {
     id: 'clock',
     code: '01',
-    title: 'Часы и связь',
-    category: 'Навигация',
-    description: 'Локальное время, дата и статус подключения к сервису Entity.',
+    title: 'Clock & Link',
+    description: 'Live local time, service connection status, and epoch summary inside Liquid Glass.',
     defaultSide: 'left',
     defaultSize: 's',
-    icon: <Clock size={13}/>,
-    render: (ctx, size) => <ClockPlugin ctx={ctx} size={size}/>,
+    render: (ctx, size) => <ClockPlugin ctx={ctx} size={size} />,
   },
   {
     id: 'note',
     code: '02',
-    title: 'PILOT LOG',
-    category: 'Навигация',
-    description: 'Быстрая запись и последние заметки из Userland PILOT LOG (общего с Entity).',
+    title: 'Pilot Log',
+    description: 'Quick capture and recent ideas, issues, and decisions synced to Userland Pilot Log.',
     defaultSide: 'left',
     defaultSize: 'm',
-    icon: <BookOpen size={13}/>,
-    render: (ctx, size) => <PilotLogWidget ctx={ctx} size={size}/>,
+    render: (ctx, size) => <PilotLogPlugin ctx={ctx} size={size} />,
   },
   {
     id: 'search',
     code: '03',
-    title: 'Память и поиск',
-    category: 'Навигация',
-    description: 'Живой поиск по истории диалога (Desktop + Telegram) с прыжком к сообщению.',
+    title: 'Memory & Search',
+    description: 'Instant local search across Desktop and Telegram conversation history.',
     defaultSide: 'left',
     defaultSize: 'm',
-    icon: <Search size={13}/>,
-    render: (ctx, size) => <SearchPlugin ctx={ctx} size={size}/>,
+    render: (ctx, size) => <SearchPlugin ctx={ctx} size={size} />,
   },
   {
     id: 'mounts',
     code: '04',
-    title: 'Workbenches',
-    category: 'Навигация',
-    description: 'Реальные смонтированные рабочие папки из kernel.toml.',
+    title: 'Context Mounts',
+    description: 'Directories and projects mounted into the current Entity workspace.',
     defaultSide: 'left',
     defaultSize: 's',
-    icon: <Folder size={13}/>,
-    render: (ctx) => ctx.telemetry?.mounts.length ? (
-      <div className="chip-grid">
-        {ctx.telemetry.mounts.map(m => <span className="hud-chip" key={m}>{m}</span>)}
-      </div>
-    ) : <small>Нет смонтированных workbenches.</small>,
+    render: (ctx, size) => <MountsPlugin ctx={ctx} size={size} />,
   },
   {
     id: 'resources',
     code: '05',
-    title: 'Системные шкалы',
-    category: 'Система',
-    description: 'Кастомные SVG-шкалы CPU, RAM, Disk хоста и живая телеметрия Desktop (FPS, IPC ms, Boot).',
+    title: 'System Telemetry',
+    description: 'Live FPS ring, host CPU, RAM, storage, IPC latency, and renderer diagnostics.',
     defaultSide: 'right',
     defaultSize: 'm',
-    icon: <Gauge size={13}/>,
-    render: (ctx, size) => <ResourcesPlugin ctx={ctx} size={size}/>,
+    render: ctx => <ResourcesPlugin ctx={ctx} />,
   },
   {
     id: 'llm_link',
     code: '06',
-    title: 'LLM и Ядро',
-    category: 'Ядро и LLM',
-    description: 'SVG-шкала Epoch/Context/KV Hit, TCP-тест LLM без траты токенов и ротация эпохи.',
+    title: 'LLM & Core',
+    description: 'Context window, KV cache hit rate, non-billable TCP endpoint probe, and epoch rotation.',
     defaultSide: 'right',
     defaultSize: 'm',
-    icon: <Cpu size={13}/>,
-    render: (ctx, size) => <LlmLinkPlugin ctx={ctx} size={size}/>,
+    render: (ctx, size) => <LlmLinkPlugin ctx={ctx} size={size} />,
   },
   {
     id: 'tasks',
     code: '07',
-    title: 'Задачи пилота',
-    category: 'Действия',
-    description: 'Userland Solo и командные задачи (aos/tasks) + task_cards из ядра.',
+    title: 'Tasks',
+    description: 'Live Solo & Team tasks with quick creation and one-click completion.',
     defaultSide: 'right',
     defaultSize: 'm',
-    icon: <CheckSquare size={13}/>,
-    render: (ctx, size) => <TasksPlugin ctx={ctx} size={size}/>,
-  },
-  {
-    id: 'workers',
-    code: '08',
-    title: 'Воркеры ядра',
-    category: 'Ядро и LLM',
-    description: 'Живой список фоновых процессов из proc_table.',
-    defaultSide: 'right',
-    defaultSize: 's',
-    icon: <Activity size={13}/>,
-    render: (ctx) => ctx.telemetry?.workers.length ? (
-      <div className="worker-list">
-        {ctx.telemetry.workers.map(w => (
-          <div className={`worker-row state-${w.state.toLowerCase()}`} key={w.pid}>
-            <b>{w.pid}</b>
-            <span>{w.harness} · {w.workbench}</span>
-            <em>{w.state}</em>
-          </div>
-        ))}
-      </div>
-    ) : <small>STANDBY // Нет активных воркеров.</small>,
+    render: (ctx, size) => <TasksPlugin ctx={ctx} size={size} />,
   },
   {
     id: 'launcher',
-    code: '09',
-    title: 'Пульт запуска',
-    category: 'Действия',
-    description: 'Безопасный allowlist-запуск браузера, терминала, синхронизации и Admin.',
-    defaultSide: 'left',
+    code: '08',
+    title: 'Quick Launch',
+    description: 'Safe allowlisted launch shortcuts for host Browser and Terminal.',
+    defaultSide: 'right',
     defaultSize: 's',
-    icon: <Rocket size={13}/>,
-    render: (ctx, size) => <LauncherPlugin ctx={ctx} size={size}/>,
+    render: ctx => <LauncherPlugin ctx={ctx} />,
+  },
+  {
+    id: 'workers',
+    code: '09',
+    title: 'Workers',
+    description: 'Active background coding and automation workers attached to Entity.',
+    defaultSide: 'right',
+    defaultSize: 's',
+    render: ctx => <WorkersPlugin ctx={ctx} />,
   },
   {
     id: 'channels',
     code: '10',
-    title: 'Каналы и Telegram',
-    category: 'Система',
-    description: 'Состояние сервиса, счётчик сообщений CLI/TG и переключатель Mirror to TG.',
+    title: 'Channels',
+    description: 'Desktop and Telegram channel status plus opt-in Telegram Mirror control.',
     defaultSide: 'right',
     defaultSize: 's',
-    icon: <Radio size={13}/>,
-    render: (ctx, size) => <ChannelsPlugin ctx={ctx} size={size}/>,
+    render: ctx => <ChannelsPlugin ctx={ctx} />,
   },
 ];
 
-export const PLUGIN_MAP = Object.fromEntries(PLUGINS.map(p => [p.id, p])) as Record<PluginId, PluginSpec>;
+export const PLUGIN_MAP = new Map<PluginId, PluginDef>(PLUGINS.map(p => [p.id, p]));

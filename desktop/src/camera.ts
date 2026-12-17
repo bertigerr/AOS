@@ -83,17 +83,18 @@ export function useHudCamera({
     const stage = stageRef.current;
     if (stage) {
       stage.style.setProperty('--cam-x', x.toFixed(4));
-      const tiltScale = tiltRef.current && !quietRef.current ? 1 : 0;
+      const depthScale = tiltRef.current && !quietRef.current ? 1 : 0;
       const leftDist = clamp((x + 1) * 0.5, 0, 1); // 0 when focused left, 1 when far right
       const rightDist = clamp((1 - x) * 0.5, 0, 1); // 0 when focused right, 1 when far left
       const centerDist = Math.abs(x);
 
-      stage.style.setProperty('--left-rot', `${(leftDist * 9.5 * tiltScale).toFixed(2)}deg`);
-      stage.style.setProperty('--right-rot', `${(-rightDist * 9.5 * tiltScale).toFixed(2)}deg`);
-      stage.style.setProperty('--left-op', (1 - leftDist * 0.36).toFixed(3));
-      stage.style.setProperty('--right-op', (1 - rightDist * 0.36).toFixed(3));
-      stage.style.setProperty('--center-op', (1 - centerDist * 0.24).toFixed(3));
-      stage.style.setProperty('--center-scale', (1 - centerDist * 0.025).toFixed(4));
+      // Flat optical-friendly depth (scale + opacity, no rotateY so WebGL2 Liquid Glass refracts cleanly)
+      stage.style.setProperty('--left-scale', (1 - leftDist * 0.03 * depthScale).toFixed(4));
+      stage.style.setProperty('--right-scale', (1 - rightDist * 0.03 * depthScale).toFixed(4));
+      stage.style.setProperty('--left-op', (1 - leftDist * 0.30).toFixed(3));
+      stage.style.setProperty('--right-op', (1 - rightDist * 0.30).toFixed(3));
+      stage.style.setProperty('--center-op', (1 - centerDist * 0.22).toFixed(3));
+      stage.style.setProperty('--center-scale', (1 - centerDist * 0.025 * depthScale).toFixed(4));
     }
     const reticle = reticleRef?.current;
     if (reticle) {
@@ -219,9 +220,9 @@ export function useHudCamera({
 
     const onMove = (e: PointerEvent) => {
       if (e.pointerType !== 'mouse' || e.buttons !== 0) return;
-      // Ignore top ribbon and bottom dock bands so clicking controls never pulls the camera away
+      // Ignore top bar and bottom glass dock bands so clicking controls never pulls the camera away
       const h = window.innerHeight || 1;
-      if (e.clientY < 44 || e.clientY > h - 68) return;
+      if (e.clientY < 60 || e.clientY > h - 84) return;
 
       // Never pull away while user is actively typing in a wing input
       const activeWing = focusedWing();

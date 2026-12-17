@@ -287,12 +287,12 @@ export function saveCockpitSettings(next: CockpitSettings): void {
 }
 
 export const ERRORS: Record<string, string> = {
-  busy: 'Entity занята другим терминалом. Запустите фоновый сервис (entity up) или закройте другой сеанс, затем обновите.',
-  setup: 'Не удалось открыть профиль. Завершите настройку Entity и обновите историю.',
-  context: 'Контекст заблокирован. Закройте приложение и проверьте настройки доступа через entity context.',
-  runtime: 'Нет связи с Entity. Проверьте установку и обновите историю.',
-  stopped: 'Выполнение остановлено. Обновите историю перед повторной отправкой.',
-  request: 'Не удалось получить ответ. Обновите историю перед повторной отправкой.',
+  busy: 'Entity is in use by another terminal. Start the background service (entity up) or close the other session, then refresh.',
+  setup: 'Could not open profile. Complete Entity setup and refresh history.',
+  context: 'Context is locked. Close the app and inspect access rules with entity context.',
+  runtime: 'Cannot connect to Entity. Verify the installation and refresh history.',
+  stopped: 'Run stopped. Refresh history before sending again.',
+  request: 'Could not receive a reply. Refresh history before retrying.',
 };
 
 async function call<T>(op: string, args?: Record<string, unknown>): Promise<T> {
@@ -514,7 +514,7 @@ export async function migrateLegacyLocalStorage(): Promise<boolean> {
     if (rawNote) {
       await appendPilotLog({
         kind: 'note',
-        title: 'Перенесённая локальная заметка',
+        title: 'Migrated local note',
         body: rawNote.slice(0, 4000),
         scope: 'personal',
       });

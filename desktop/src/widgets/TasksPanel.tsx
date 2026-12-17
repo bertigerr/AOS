@@ -1,123 +1,139 @@
 import {FormEvent, useEffect, useMemo, useState} from 'react';
 import {
-  AlertTriangle, Check, CheckSquare, FolderGit2, GitBranch, MessageSquare, Plus, RefreshCw,
-  Send, Share2, Sparkles, Users,
+  AlertTriangle,
+  Check,
+  CheckSquare,
+  FolderGit2,
+  GitBranch,
+  Hand,
+  Link2,
+  MessageSquare,
+  Plus,
+  RefreshCw,
+  Send,
+  Share2,
+  Sparkles,
+  Square,
+  Users,
+  X,
 } from 'lucide-react';
+import {GlassButton, GlassTabs} from '@/components/liquid-glass';
 import {
-  RepoLink, SubtaskStatus, TaskPriority, TaskStatus, WorkspaceTask,
-  addSubtask, addTaskComment, addTaskDecision, attachTaskRef, claimSubtask, connectTeamRepo,
-  createWorkspaceTask, draftHandoff, markTaskSeen, postHandoff, setSubtaskStatus,
-  setWorkspaceTaskStatus, shareTaskToRepo, syncTeamRepo,
+  HandoffDraft,
+  RepoLink,
+  SubtaskStatus,
+  SyncReport,
+  TaskPriority,
+  TaskStatus,
+  WorkspaceTask,
+  addSubtask,
+  addTaskComment,
+  addTaskDecision,
+  attachTaskRef,
+  claimSubtask,
+  connectTeamRepo,
+  createWorkspaceTask,
+  draftHandoff,
+  markTaskSeen,
+  postHandoff,
+  setSubtaskStatus,
+  setWorkspaceTaskStatus,
+  shareTaskToRepo,
+  syncTeamRepo,
 } from '../bridge';
-
-const STATUS_LABELS: Record<TaskStatus, string> = {
-  inbox: 'Inbox',
-  todo: 'К работе',
-  in_progress: 'В работе',
-  blocked: 'Блок',
-  review: 'Ревью',
-  done: 'Готово',
-  cancelled: 'Отмена',
-};
-
-const SUB_NEXT: Record<SubtaskStatus, SubtaskStatus> = {
-  todo: 'in_progress',
-  in_progress: 'done',
-  blocked: 'in_progress',
-  review: 'done',
-  done: 'todo',
-  cancelled: 'todo',
-};
-
-function shortTime(ts: string): string {
-  const d = new Date(ts);
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('ru-RU', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'});
-}
 
 type Props = {
   tasks: WorkspaceTask[];
   repos: RepoLink[];
-  selectedTaskId: string | null;
-  onSelectTask: (id: string | null) => void;
+  focusTaskId?: string | null;
   onRefresh: () => Promise<void>;
-  onSendToChat: (prompt: string) => void;
+  onDiscussInChat?: (prompt: string) => void;
+  onNotify?: (msg: string) => void;
 };
 
-export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefresh, onSendToChat}: Props) {
-  const [spaceFilter, setSpaceFilter] = useState<string>('all');
-  const [sliceFilter, setSliceFilter] = useState<'all' | 'unassigned'>('all');
-  const [showClosed, setShowClosed] = useState(false);
-  const [showNewTask, setShowNewTask] = useState(false);
-  const [showConnectRepo, setShowConnectRepo] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
-  const [err, setErr] = useState('');
+const STATUS_LABELS: Record<TaskStatus, string> = {
+  inbox: 'Inbox',
+  todo: 'To Do',
+  in_progress: 'In Progress',
+  blocked: 'Blocked',
+  review: 'Review',
+  done: 'Done',
+  cancelled: 'Cancelled',
+};
 
-  // New task draft
+const PRIORITIES: TaskPriority[] = ['P0', 'P1', 'P2', 'P3'];
+
+function shortTs(ts: string): string {
+  return ts ? ts.replace('T', ' ').slice(0, 16) : '';
+}
+
+export function TasksPanel({tasks, repos, focusTaskId, onRefresh, onDiscussInChat, onNotify}: Props) {
+  const [spaceFilter, setSpaceFilter] = useState<string>('all');
+  const [viewMode, setViewMode] = useState<'all' | 'free'>('all');
+  const [showClosed, setShowClosed] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [syncNote, setSyncNote] = useState<SyncReport | null>(null);
+
+  const [showNew, setShowNew] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newSpace, setNewSpace] = useState('solo');
   const [newPrio, setNewPrio] = useState<TaskPriority>('P2');
-  const [newSlices, setNewSlices] = useState('');
+  const [newDue, setNewDue] = useState('');
 
-  // Connect repo draft
+  const [showConnect, setShowConnect] = useState(false);
   const [repoPath, setRepoPath] = useState('');
   const [repoIdInput, setRepoIdInput] = useState('');
 
-  // Active task controls
-  const [sliceTitle, setSliceTitle] = useState('');
-  const [sliceOwner, setSliceOwner] = useState('');
-  const [reassignFor, setReassignFor] = useState<string | null>(null);
-  const [reassignOwner, setReassignOwner] = useState('');
+  const [subTitle, setSubTitle] = useState('');
+  const [subOwner, setSubOwner] = useState('');
   const [decisionText, setDecisionText] = useState('');
-  const [refBranch, setRefBranch] = useState('');
-  const [refPath, setRefPath] = useState('');
-  const [refNote, setRefNote] = useState('');
-  const [showRefForm, setShowRefForm] = useState(false);
+  const [commentText, setCommentText] = useState('');
 
-  // Handoff composer
-  const [showHandoff, setShowHandoff] = useState(false);
+  const [showRefForm, setShowRefForm] = useState(false);
+  const [refPath, setRefPath] = useState('');
+  const [refLines, setRefLines] = useState('');
+  const [refNote, setRefNote] = useState('');
+
+  const [handoffDraft, setHandoffDraft] = useState<HandoffDraft | null>(null);
   const [hoSummary, setHoSummary] = useState('');
   const [hoChanged, setHoChanged] = useState('');
   const [hoUnblocked, setHoUnblocked] = useState('');
   const [hoQuestion, setHoQuestion] = useState('');
-  const [commentBody, setCommentBody] = useState('');
 
-  // Share solo task to repo
-  const [shareTarget, setShareTarget] = useState('');
+  useEffect(() => {
+    if (focusTaskId) setSelectedId(focusTaskId);
+  }, [focusTaskId]);
 
-  const visibleTasks = useMemo(() => {
+  const filtered = useMemo(() => {
     return tasks.filter(t => {
       if (!showClosed && (t.status === 'done' || t.status === 'cancelled')) return false;
       if (spaceFilter !== 'all' && t.space !== spaceFilter) return false;
-      if (sliceFilter === 'unassigned' && !t.subtasks.some(s => !s.owner)) return false;
+      if (viewMode === 'free') return t.subtasks.some(s => !s.owner && s.status !== 'done' && s.status !== 'cancelled');
       return true;
     });
-  }, [tasks, spaceFilter, sliceFilter, showClosed]);
+  }, [tasks, spaceFilter, viewMode, showClosed]);
 
-  const activeTask = useMemo(() => {
-    if (selectedTaskId) {
-      const exact = tasks.find(t => t.id === selectedTaskId);
-      if (exact) return exact;
-    }
-    return visibleTasks[0] ?? null;
-  }, [tasks, visibleTasks, selectedTaskId]);
+  const selected = useMemo(
+    () => tasks.find(t => t.id === selectedId) ?? filtered[0] ?? null,
+    [tasks, filtered, selectedId],
+  );
 
   useEffect(() => {
-    if (activeTask && activeTask.unread_count > 0) {
-      void markTaskSeen(activeTask.id).then(() => onRefresh()).catch(() => {});
+    if (selected && selected.unread_count > 0) {
+      void markTaskSeen(selected.id).then(() => onRefresh()).catch(() => {});
     }
-  }, [activeTask?.id, activeTask?.unread_count]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selected?.id]);
 
-  const activeRepoId = spaceFilter.startsWith('team:') ? spaceFilter.slice(5) : (repos[0]?.repo_id ?? '');
-
-  async function runAction(fn: () => Promise<void>, okMsg?: string) {
+  async function run(fn: () => Promise<void>, okMsg?: string) {
     setBusy(true);
-    setErr('');
+    setErr(null);
     try {
       await fn();
-      if (okMsg) setNotice(okMsg);
       await onRefresh();
+      if (okMsg) onNotify?.(okMsg);
     } catch (ex) {
       setErr(String(ex));
     } finally {
@@ -125,82 +141,55 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
     }
   }
 
-  async function handleCreateTask(e: FormEvent) {
+  async function submitNew(e: FormEvent) {
     e.preventDefault();
     if (!newTitle.trim()) return;
-    const subtasks = newSlices
-      .split('\n')
-      .map(line => line.trim())
-      .filter(Boolean)
-      .map(line => {
-        const parts = line.split('@');
-        if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
-          return {title: parts[0].trim(), owner: parts[1].trim()};
-        }
-        return {title: line, owner: ''};
-      });
-    await runAction(async () => {
-      const created = await createWorkspaceTask({
+    await run(async () => {
+      const t = await createWorkspaceTask({
         title: newTitle.trim(),
         description: newDesc.trim(),
         space: newSpace,
         priority: newPrio,
-        subtasks,
+        due: newDue.trim(),
       });
+      setSelectedId(t.id);
       setNewTitle('');
       setNewDesc('');
-      setNewSlices('');
-      setShowNewTask(false);
-      onSelectTask(created.id);
-    }, 'Задача создана.');
+      setNewDue('');
+      setShowNew(false);
+    }, 'Task created');
   }
 
-  async function handleConnectRepo(e: FormEvent) {
+  async function submitConnect(e: FormEvent) {
     e.preventDefault();
     if (!repoPath.trim()) return;
-    await runAction(async () => {
+    await run(async () => {
       const link = await connectTeamRepo(repoPath.trim(), repoIdInput.trim());
       setRepoPath('');
       setRepoIdInput('');
-      setShowConnectRepo(false);
-      setSpaceFilter(`team:${link.repo_id}`);
-      setNewSpace(`team:${link.repo_id}`);
-    }, 'Общее репо подключено (ветка aos/tasks, кодовые ветки не затронуты).');
+      setShowConnect(false);
+      setSpaceFilter(`repo:${link.repo_id}`);
+    }, 'Team repository connected');
   }
 
-  async function handleSync(repoId: string) {
-    await runAction(async () => {
-      const rep = await syncTeamRepo(repoId, true);
-      const conflictNote = rep.claim_conflicts ? ` · ⚠ конфликтов захвата: ${rep.claim_conflicts}` : '';
-      setNotice(`Синк ${rep.repo_id} (${rep.branch}): ${rep.message} · задач: ${rep.task_count}${conflictNote}`);
-    });
+  async function doSync(repoId: string) {
+    await run(async () => {
+      const report = await syncTeamRepo(repoId, true);
+      setSyncNote(report);
+    }, 'Repository synced');
   }
 
-  async function handleDraftHandoff(task: WorkspaceTask, sendToEntity: boolean) {
+  async function openHandoff(task: WorkspaceTask) {
     setBusy(true);
-    setErr('');
+    setErr(null);
     try {
       const d = await draftHandoff(task.id);
-      const doneMine = d.my_subtasks.filter(s => s.status === 'done').map(s => `- ${s.title}`).join('\n');
-      const openMine = d.my_subtasks.filter(s => s.status !== 'done').map(s => `- [${s.status}] ${s.title}`).join('\n');
-      const commits = (d.repo.recent_commits ?? []).slice(0, 3).join('; ');
-      const logs = d.linked_pilot_log.map(l => `- [${l.kind}] ${l.title}: ${l.body}`).join('\n');
-      if (sendToEntity) {
-        onSendToChat(
-          `Помоги собрать короткий, чистый Handoff для коллеги по задаче "${task.title}" (${task.id}).\n` +
-          `Мои закрытые куски:\n${doneMine || '(нет)'}\n` +
-          `Мои куски в работе:\n${openMine || '(нет)'}\n` +
-          `Ветка/коммиты: ${d.repo.code_branch || '—'} ${commits ? `(${commits})` : ''}\n` +
-          `Связанные записи PILOT LOG:\n${logs || '(нет)'}\n\n` +
-          `Сделай структуру: 1) Что готово, 2) Что изменилось на стыке, 3) Что разблокировано, 4) Открытые вопросы (без секретов и личных путей).`
-        );
-      } else {
-        setHoSummary(doneMine ? `Закрыты куски:\n${doneMine}` : `Обновление по задаче ${task.title}`);
-        setHoChanged(commits ? `Ветка ${d.repo.code_branch || ''}: ${commits}` : '');
-        setHoUnblocked('');
-        setHoQuestion('');
-        setShowHandoff(true);
-      }
+      setHandoffDraft(d);
+      const commits = d.repo.recent_commits?.slice(0, 3).join('; ') ?? '';
+      setHoSummary(d.my_subtasks.map(s => `${s.title} (${s.status})`).join(', ') || `Update on ${task.title}`);
+      setHoChanged(commits);
+      setHoUnblocked('');
+      setHoQuestion('');
     } catch (ex) {
       setErr(String(ex));
     } finally {
@@ -208,504 +197,459 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
     }
   }
 
-  async function handlePostHandoff(e: FormEvent) {
+  async function submitHandoff(e: FormEvent) {
     e.preventDefault();
-    if (!activeTask || !hoSummary.trim()) return;
-    await runAction(async () => {
-      await postHandoff(activeTask.id, {
+    if (!selected || !hoSummary.trim()) return;
+    await run(async () => {
+      await postHandoff(selected.id, {
         summary: hoSummary.trim(),
         changed: hoChanged.trim(),
         unblocked: hoUnblocked.trim(),
         question: hoQuestion.trim(),
       });
-      setHoSummary('');
-      setHoChanged('');
-      setHoUnblocked('');
-      setHoQuestion('');
-      setShowHandoff(false);
-    }, 'Эстафета (Handoff) опубликована в задачу.');
+      setHandoffDraft(null);
+    }, 'Handoff posted');
   }
+
+  const activeRepoId = spaceFilter.startsWith('repo:') ? spaceFilter.slice(5) : null;
+  const spaceOptions = useMemo(() => [
+    {value: 'all', label: 'All'},
+    {value: 'solo', label: 'Solo'},
+    ...repos.map(r => ({value: `repo:${r.repo_id}`, label: r.repo_id})),
+  ], [repos]);
 
   return (
     <div className="ws-panel tasks-panel">
       <div className="ws-toolbar">
-        <div className="ws-chips" role="tablist" aria-label="Пространства задач">
-          <button type="button" className={spaceFilter === 'all' ? 'active' : ''} onClick={() => setSpaceFilter('all')}>
-            Все
-          </button>
-          <button type="button" className={spaceFilter === 'solo' ? 'active' : ''} onClick={() => { setSpaceFilter('solo'); setNewSpace('solo'); }}>
-            Solo
-          </button>
-          {repos.map(r => {
-            const sp = `team:${r.repo_id}`;
-            const unread = tasks.filter(t => t.space === sp).reduce((acc, t) => acc + t.unread_count, 0);
-            return (
-              <button
-                type="button"
-                key={r.repo_id}
-                className={spaceFilter === sp ? 'active' : ''}
-                onClick={() => { setSpaceFilter(sp); setNewSpace(sp); }}
-              >
-                <Users size={12}/> {r.repo_id}
-                {unread > 0 && <em className="unread-dot">{unread}</em>}
-              </button>
-            );
-          })}
-        </div>
+        <GlassTabs
+          aria-label="Task space"
+          size="sm"
+          options={spaceOptions}
+          value={spaceFilter}
+          onValueChange={setSpaceFilter}
+          highlightClassName="bg-slate-700/90"
+        />
         <div className="ws-toolbar-right">
           {activeRepoId && (
-            <button type="button" className="ws-btn" disabled={busy} onClick={() => void handleSync(activeRepoId)}>
-              <RefreshCw size={13}/> Синк {activeRepoId}
-            </button>
+            <GlassButton
+              size="sm"
+              material="clear"
+              icon={<RefreshCw size={13} />}
+              iconPosition="start"
+              onClick={() => void doSync(activeRepoId)}
+              disabled={busy}
+            >
+              Sync
+            </GlassButton>
           )}
-          <button type="button" className="ws-btn" onClick={() => setShowConnectRepo(v => !v)}>
-            <FolderGit2 size={13}/> Репо
-          </button>
-          <button type="button" className="ws-btn primary" onClick={() => setShowNewTask(v => !v)}>
-            <Plus size={14}/> Задача
-          </button>
+          <GlassButton
+            size="sm"
+            material="clear"
+            icon={<FolderGit2 size={13} />}
+            iconPosition="start"
+            onClick={() => setShowConnect(v => !v)}
+          >
+            Repo
+          </GlassButton>
+          <GlassButton
+            size="sm"
+            material="tinted"
+            className="bg-sky-500/85 text-white"
+            icon={showNew ? <X size={13} /> : <Plus size={13} />}
+            iconPosition="start"
+            onClick={() => {
+              setNewSpace(activeRepoId ? `repo:${activeRepoId}` : 'solo');
+              setShowNew(v => !v);
+            }}
+          >
+            {showNew ? 'Cancel' : 'New Task'}
+          </GlassButton>
         </div>
       </div>
 
-      {err && <div className="ws-banner error" role="alert">{err}</div>}
-      {notice && !err && <div className="ws-banner ok" role="status">{notice}</div>}
+      <div className="ws-subbar">
+        <div className="ws-pills">
+          <button type="button" className={`ws-pill${viewMode === 'all' ? ' active' : ''}`} onClick={() => setViewMode('all')}>
+            All ({filtered.length})
+          </button>
+          <button type="button" className={`ws-pill${viewMode === 'free' ? ' active' : ''}`} onClick={() => setViewMode('free')}>
+            Open Slices
+          </button>
+        </div>
+        <label className="ws-check">
+          <input type="checkbox" checked={showClosed} onChange={e => setShowClosed(e.target.checked)} />
+          Show closed
+        </label>
+      </div>
 
-      {showConnectRepo && (
-        <form className="ws-form-card" onSubmit={e => void handleConnectRepo(e)}>
-          <div className="ws-form-title"><GitBranch size={13}/> Подключить общее Git-репо команды (ветка <code>aos/tasks</code>)</div>
+      {syncNote && (
+        <div className="ws-banner">
+          <span>
+            <GitBranch size={13} /> <strong>{syncNote.repo_id}</strong> ({syncNote.branch}): {syncNote.message} · tasks: {syncNote.task_count}
+            {syncNote.claim_conflicts > 0 ? ` · conflicts: ${syncNote.claim_conflicts}` : ''}
+          </span>
+          <button type="button" className="icon-mini" onClick={() => setSyncNote(null)} aria-label="Dismiss"><X size={12} /></button>
+        </div>
+      )}
+
+      {err && <div className="ws-error">{err}</div>}
+
+      {showConnect && (
+        <form className="ws-form-card" onSubmit={submitConnect}>
+          <div className="ws-form-title">Connect a shared Git repository (isolated <code>aos/tasks</code> branch)</div>
           <div className="ws-form-row">
             <input
-              aria-label="Путь к локальному Git-репозиторию"
-              placeholder="/путь/к/общему-репо"
+              className="ws-input"
               value={repoPath}
               onChange={e => setRepoPath(e.target.value)}
-              required
+              placeholder="/path/to/git/repo"
+              autoFocus
             />
             <input
-              aria-label="Короткий ID проекта (опционально)"
-              placeholder="ID проекта (например, evi)"
+              className="ws-input"
               value={repoIdInput}
               onChange={e => setRepoIdInput(e.target.value)}
+              placeholder="Alias (optional)"
             />
+            <GlassButton size="sm" material="tinted" className="bg-sky-500/85 text-white" type="submit" disabled={busy || !repoPath.trim()}>
+              Connect
+            </GlassButton>
           </div>
-          <small>Создаётся изолированный worktree на служебной ветке <code>aos/tasks</code>; ваши ветки кода не затрагиваются.</small>
-          <div className="ws-form-actions">
-            <button type="button" className="ws-btn" onClick={() => setShowConnectRepo(false)}>Отмена</button>
-            <button type="submit" className="ws-btn primary" disabled={busy || !repoPath.trim()}>Подключить</button>
-          </div>
+          <p className="ws-hint">Task events are stored on an orphan Git branch and never touch your code branches.</p>
         </form>
       )}
 
-      {showNewTask && (
-        <form className="ws-form-card" onSubmit={e => void handleCreateTask(e)}>
+      {showNew && (
+        <form className="ws-form-card" onSubmit={submitNew}>
           <div className="ws-form-row">
-            <select aria-label="Пространство задачи" value={newSpace} onChange={e => setNewSpace(e.target.value)}>
-              <option value="solo">Solo (личная)</option>
-              {repos.map(r => <option key={r.repo_id} value={`team:${r.repo_id}`}>Team: {r.repo_id}</option>)}
+            <select className="ws-select" value={newSpace} onChange={e => setNewSpace(e.target.value)} aria-label="Space">
+              <option value="solo">Solo (local)</option>
+              {repos.map(r => <option key={r.repo_id} value={`repo:${r.repo_id}`}>Team: {r.repo_id}</option>)}
             </select>
-            <select aria-label="Приоритет" value={newPrio} onChange={e => setNewPrio(e.target.value as TaskPriority)}>
-              {(['P0', 'P1', 'P2', 'P3'] as TaskPriority[]).map(p => <option key={p} value={p}>{p}</option>)}
+            <select className="ws-select" value={newPrio} onChange={e => setNewPrio(e.target.value as TaskPriority)} aria-label="Priority">
+              {PRIORITIES.map(p => <option key={p} value={p}>{p}</option>)}
             </select>
-            <input
-              aria-label="Название задачи"
-              placeholder="Общая цель / название задачи…"
-              value={newTitle}
-              onChange={e => setNewTitle(e.target.value)}
-              required
-            />
+            <input className="ws-input" value={newDue} onChange={e => setNewDue(e.target.value)} placeholder="Due YYYY-MM-DD" />
           </div>
+          <input
+            className="ws-input"
+            value={newTitle}
+            onChange={e => setNewTitle(e.target.value)}
+            placeholder="Task title…"
+            autoFocus
+          />
           <textarea
-            aria-label="Описание задачи"
-            placeholder="Контекст, критерий готовности (опционально)…"
+            className="ws-textarea"
+            rows={2}
             value={newDesc}
             onChange={e => setNewDesc(e.target.value)}
-            rows={2}
-          />
-          <textarea
-            aria-label="Куски работы (подзадачи)"
-            placeholder={"Сразу поделить на куски (по строке на кусок, можно указать @владелец):\nБэкенд API @alice\nВерстка экрана @bob\nПроверка сборки"}
-            value={newSlices}
-            onChange={e => setNewSlices(e.target.value)}
-            rows={3}
+            placeholder="Goal, context, and acceptance criteria…"
           />
           <div className="ws-form-actions">
-            <button type="button" className="ws-btn" onClick={() => setShowNewTask(false)}>Отмена</button>
-            <button type="submit" className="ws-btn primary" disabled={busy || !newTitle.trim()}>Создать задачу</button>
+            <GlassButton size="sm" material="tinted" className="bg-sky-500/90 text-white" type="submit" disabled={busy || !newTitle.trim()}>
+              Create Task
+            </GlassButton>
           </div>
         </form>
       )}
 
       <div className="tasks-split">
-        <div className="tasks-rail">
-          <div className="tasks-rail-filters">
-            <button type="button" className={sliceFilter === 'all' ? 'active' : ''} onClick={() => setSliceFilter('all')}>
-              Все ({visibleTasks.length})
-            </button>
-            <button type="button" className={sliceFilter === 'unassigned' ? 'active' : ''} onClick={() => setSliceFilter('unassigned')}>
-              Есть свободные куски
-            </button>
-            <label className="closed-toggle">
-              <input type="checkbox" checked={showClosed} onChange={e => setShowClosed(e.target.checked)}/>
-              <span>Закрытые</span>
-            </label>
-          </div>
-
-          <div className="tasks-rail-list">
-            {!visibleTasks.length && (
-              <div className="ws-empty compact">
-                <CheckSquare size={22}/>
-                <strong>Нет задач</strong>
-                <small>Создайте личную (Solo) или общую командную задачу в вашем репо.</small>
-              </div>
-            )}
-            {visibleTasks.map(t => {
-              const doneSub = t.subtasks.filter(s => s.status === 'done').length;
-              const hasConflict = t.subtasks.some(s => s.claim_conflict.length > 0);
-              return (
-                <button
-                  type="button"
-                  key={t.id}
-                  className={`task-row-card ${activeTask?.id === t.id ? 'selected' : ''} status-${t.status}`}
-                  onClick={() => onSelectTask(t.id)}
-                >
-                  <div className="task-row-top">
-                    <span className={`prio-tag ${t.priority.toLowerCase()}`}>{t.priority}</span>
-                    <span className={`space-tag ${t.space.startsWith('team:') ? 'team' : 'solo'}`}>
-                      {t.space === 'solo' ? 'SOLO' : t.space.replace('team:', 'TEAM:')}
-                    </span>
-                    {hasConflict && <span className="conflict-tag"><AlertTriangle size={11}/> СПОР</span>}
-                    {t.unread_count > 0 && <span className="unread-dot">+{t.unread_count}</span>}
-                  </div>
-                  <strong>{t.title}</strong>
-                  <div className="task-row-meta">
-                    <span>{STATUS_LABELS[t.status]}</span>
-                    {t.subtasks.length > 0 && <span>Куски {doneSub}/{t.subtasks.length}</span>}
-                    {t.participants.length > 1 && <span><Users size={11}/> {t.participants.join(', ')}</span>}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+        <div className="tasks-list">
+          {filtered.length === 0 && (
+            <div className="ws-empty">
+              <CheckSquare size={20} />
+              <p>No tasks here</p>
+              <span>Create a Solo task or connect a Team repository to coordinate slices.</span>
+            </div>
+          )}
+          {filtered.map(t => {
+            const isSel = selected?.id === t.id;
+            const doneSub = t.subtasks.filter(s => s.status === 'done').length;
+            const hasConflict = t.subtasks.some(s => s.claim_conflict.length > 1);
+            return (
+              <button
+                key={t.id}
+                type="button"
+                className={`task-row${isSel ? ' selected' : ''}`}
+                onClick={() => setSelectedId(t.id)}
+              >
+                <div className="task-row-top">
+                  <span className={`prio-tag ${t.priority.toLowerCase()}`}>{t.priority}</span>
+                  <span className="task-space-tag">{t.space === 'solo' ? 'Solo' : t.space.replace(/^repo:/, '')}</span>
+                  {t.unread_count > 0 && <span className="unread-dot">+{t.unread_count}</span>}
+                  {hasConflict && <AlertTriangle size={12} className="warn-icon" />}
+                </div>
+                <div className="task-row-title">{t.title}</div>
+                <div className="task-row-meta">
+                  <span>{STATUS_LABELS[t.status]}</span>
+                  {t.subtasks.length > 0 && <span>Slices {doneSub}/{t.subtasks.length}</span>}
+                  {t.due && <span>Due {t.due}</span>}
+                </div>
+              </button>
+            );
+          })}
         </div>
 
-        <div className="task-workbench">
-          {!activeTask ? (
+        <div className="task-detail">
+          {!selected ? (
             <div className="ws-empty">
-              <Users size={26}/>
-              <strong>Выберите задачу или создайте новую</strong>
-              <small>В командном режиме общую задачу можно поделить на куски с коллегой и синхронизировать через ветку <code>aos/tasks</code>.</small>
+              <Users size={22} />
+              <p>Select a task</p>
+              <span>Split work into slices, claim ownership, record decisions, and post clean handoffs.</span>
             </div>
           ) : (
-            <>
-              <div className="workbench-head">
-                <div>
-                  <div className="workbench-kicker">
-                    <span className={`prio-tag ${activeTask.priority.toLowerCase()}`}>{activeTask.priority}</span>
-                    <span className={`space-tag ${activeTask.space.startsWith('team:') ? 'team' : 'solo'}`}>
-                      {activeTask.space === 'solo' ? 'SOLO' : activeTask.space.toUpperCase()}
-                    </span>
-                    <code>{activeTask.id}</code>
-                    {activeTask.participants.length > 0 && (
-                      <span className="part-list"><Users size={11}/> {activeTask.participants.join(' · ')}</span>
-                    )}
-                  </div>
-                  <h3>{activeTask.title}</h3>
-                  {activeTask.description && <p className="workbench-desc">{activeTask.description}</p>}
+            <div className="task-detail-inner">
+              <div className="task-detail-head">
+                <div className="task-detail-badges">
+                  <span className={`prio-tag ${selected.priority.toLowerCase()}`}>{selected.priority}</span>
+                  <span className="task-space-tag">{selected.space === 'solo' ? 'Solo' : selected.space.replace(/^repo:/, 'Repo: ')}</span>
+                  <code className="task-id">{selected.id}</code>
+                  {selected.participants.length > 0 && (
+                    <span className="task-people"><Users size={12} /> {selected.participants.join(', ')}</span>
+                  )}
                 </div>
-                <div className="workbench-controls">
+                <h3>{selected.title}</h3>
+                {selected.description && <p className="task-desc">{selected.description}</p>}
+
+                <div className="task-head-actions">
                   <select
-                    aria-label="Статус задачи"
-                    value={activeTask.status}
-                    onChange={e => void runAction(() => setWorkspaceTaskStatus(activeTask.id, e.target.value as TaskStatus).then(() => {}))}
+                    className="ws-select"
+                    value={selected.status}
+                    onChange={e => void run(() => setWorkspaceTaskStatus(selected.id, e.target.value as TaskStatus).then(() => {}), 'Status updated')}
+                    disabled={busy}
+                    aria-label="Task status"
                   >
-                    {(Object.keys(STATUS_LABELS) as TaskStatus[]).map(st => (
-                      <option key={st} value={st}>{STATUS_LABELS[st]}</option>
+                    {(Object.keys(STATUS_LABELS) as TaskStatus[]).map(s => (
+                      <option key={s} value={s}>{STATUS_LABELS[s]}</option>
                     ))}
                   </select>
-                  <button
-                    type="button"
-                    className="ws-btn"
-                    title="Попросить Entity разбить или обсудить задачу"
-                    onClick={() => onSendToChat(
-                      `Давай поработаем над задачей "${activeTask.title}" (${activeTask.id}, ${activeTask.space}).\n` +
-                      (activeTask.description ? `Описание: ${activeTask.description}\n` : '') +
-                      (activeTask.subtasks.length
-                        ? `Текущие куски:\n${activeTask.subtasks.map(s => `- [${s.status}] ${s.title} (${s.owner || 'свободно'})`).join('\n')}\n`
-                        : 'Пока без разбиения на куски.\n') +
-                      `\nПомоги определить следующие шаги или разделить работу на независимые куски.`
-                    )}
-                  >
-                    <Sparkles size={13}/> С Entity
-                  </button>
+                  {selected.space === 'solo' && repos.length > 0 && (
+                    <select
+                      className="ws-select"
+                      defaultValue=""
+                      onChange={e => {
+                        const rid = e.target.value;
+                        if (rid) void run(() => shareTaskToRepo(selected.id, rid).then(() => {}), `Shared to ${rid}`);
+                      }}
+                      disabled={busy}
+                      aria-label="Share to team repository"
+                    >
+                      <option value="">Share to repo…</option>
+                      {repos.map(r => <option key={r.repo_id} value={r.repo_id}>{r.repo_id}</option>)}
+                    </select>
+                  )}
+                  {selected.space.startsWith('repo:') && (
+                    <GlassButton size="sm" material="clear" icon={<Share2 size={13} />} iconPosition="start" onClick={() => void openHandoff(selected)} disabled={busy}>
+                      Handoff
+                    </GlassButton>
+                  )}
+                  {onDiscussInChat && (
+                    <GlassButton
+                      size="sm"
+                      material="clear"
+                      icon={<Sparkles size={13} />}
+                      iconPosition="start"
+                      onClick={() => onDiscussInChat(`Let's review task "${selected.title}" (${selected.id}): propose the next concrete step and how to split open slices.`)}
+                    >
+                      Ask Entity
+                    </GlassButton>
+                  )}
                 </div>
               </div>
 
-              {activeTask.space === 'solo' && repos.length > 0 && (
-                <div className="share-strip">
-                  <Share2 size={13}/>
-                  <span>Поделиться с коллегой в репо:</span>
-                  <select value={shareTarget || repos[0].repo_id} onChange={e => setShareTarget(e.target.value)}>
-                    {repos.map(r => <option key={r.repo_id} value={r.repo_id}>{r.repo_id} ({r.branch})</option>)}
-                  </select>
-                  <button
-                    type="button"
-                    className="ws-btn primary"
-                    disabled={busy}
-                    onClick={() => void runAction(async () => {
-                      const target = shareTarget || repos[0].repo_id;
-                      await shareTaskToRepo(activeTask.id, target);
-                    }, 'Задача перенесена в общее репо (секреты проверены).')}
-                  >
-                    В общее репо
-                  </button>
-                </div>
+              {handoffDraft && (
+                <form className="ws-form-card handoff-box" onSubmit={submitHandoff}>
+                  <div className="ws-form-title">
+                    <span>Handoff update · {handoffDraft.repo.code_branch || selected.space}</span>
+                    <button type="button" className="icon-mini" onClick={() => setHandoffDraft(null)} aria-label="Close"><X size={13} /></button>
+                  </div>
+                  <input className="ws-input" value={hoSummary} onChange={e => setHoSummary(e.target.value)} placeholder="What was completed" />
+                  <input className="ws-input" value={hoChanged} onChange={e => setHoChanged(e.target.value)} placeholder="Commits / files changed" />
+                  <input className="ws-input" value={hoUnblocked} onChange={e => setHoUnblocked(e.target.value)} placeholder="What is now unblocked" />
+                  <input className="ws-input" value={hoQuestion} onChange={e => setHoQuestion(e.target.value)} placeholder="Open question for teammates" />
+                  <div className="ws-form-actions">
+                    <GlassButton size="sm" material="tinted" className="bg-sky-500/85 text-white" type="submit" icon={<Send size={13} />} iconPosition="start" disabled={busy || !hoSummary.trim()}>
+                      Post Handoff
+                    </GlassButton>
+                  </div>
+                </form>
               )}
 
-              {/* Subtask slices */}
-              <section className="wb-section">
-                <div className="wb-sec-head">
-                  <h4>КУСКИ РАБОТЫ / ДЕЛЕНИЕ ({activeTask.subtasks.filter(s => s.status === 'done').length}/{activeTask.subtasks.length})</h4>
-                </div>
-                <div className="slice-list">
-                  {activeTask.subtasks.map(st => (
-                    <div className={`slice-row status-${st.status} ${st.claim_conflict.length ? 'conflict' : ''}`} key={st.id}>
-                      <button
-                        type="button"
-                        className={`slice-check ${st.status}`}
-                        title={`Статус: ${st.status} (нажмите для смены)`}
-                        onClick={() => void runAction(() => setSubtaskStatus(activeTask.id, st.id, SUB_NEXT[st.status]).then(() => {}))}
-                      >
-                        {st.status === 'done' ? <Check size={12}/> : st.status === 'in_progress' ? '▶' : ''}
-                      </button>
-                      <div className="slice-body">
-                        <div className="slice-title">
-                          <span>{st.title}</span>
-                          {st.blocked_by.length > 0 && <small className="dep-tag">ждёт: {st.blocked_by.join(', ')}</small>}
+              <section className="task-section">
+                <header>
+                  <span>Work Slices ({selected.subtasks.filter(s => s.status === 'done').length}/{selected.subtasks.length})</span>
+                </header>
+                <div className="subtasks-list">
+                  {selected.subtasks.map(sub => {
+                    const isDone = sub.status === 'done';
+                    return (
+                      <div key={sub.id} className={`subtask-row${isDone ? ' done' : ''}${sub.claim_conflict.length > 1 ? ' conflict' : ''}`}>
+                        <button
+                          type="button"
+                          className="sub-check"
+                          onClick={() => void run(() => setSubtaskStatus(selected.id, sub.id, (isDone ? 'todo' : 'done') as SubtaskStatus).then(() => {}))}
+                          aria-label={isDone ? 'Reopen slice' : 'Complete slice'}
+                        >
+                          {isDone ? <CheckSquare size={15} /> : <Square size={15} />}
+                        </button>
+                        <div className="sub-main">
+                          <span className="sub-title">{sub.title}</span>
+                          {sub.claim_conflict.length > 1 && (
+                            <span className="conflict-pill">
+                              <AlertTriangle size={11} /> Claim conflict: {sub.claim_conflict.join(' vs ')}
+                            </span>
+                          )}
                         </div>
-                        {st.claim_conflict.length > 0 && (
-                          <div className="slice-conflict">
-                            <AlertTriangle size={12}/> Одновременный захват: {st.claim_conflict.join(' и ')} — выберите одного владельца.
-                          </div>
-                        )}
-                      </div>
-                      <div className="slice-owner-box">
-                        <span className={`owner-pill ${st.owner ? 'owned' : 'free'}`}>
-                          {st.owner || 'СВОБОДНО'}
+                        <span className={`owner-chip${sub.owner ? '' : ' free'}`}>
+                          {sub.owner || 'Unclaimed'}
                         </span>
                         <button
                           type="button"
-                          className="mini-action"
-                          onClick={() => void runAction(() => claimSubtask(activeTask.id, st.id).then(() => {}))}
+                          className="ws-chip-btn"
+                          onClick={() => void run(() => claimSubtask(selected.id, sub.id).then(() => {}), 'Slice claimed')}
+                          title="Claim this slice"
                         >
-                          Взять
+                          <Hand size={11} /> Claim
                         </button>
                         <button
                           type="button"
-                          className="mini-action"
-                          onClick={() => { setReassignFor(reassignFor === st.id ? null : st.id); setReassignOwner(st.owner); }}
-                        >
-                          Передать
-                        </button>
-                      </div>
-                      {reassignFor === st.id && (
-                        <form
-                          className="reassign-inline"
-                          onSubmit={e => {
-                            e.preventDefault();
-                            void runAction(async () => {
-                              await claimSubtask(activeTask.id, st.id, reassignOwner.trim());
-                              setReassignFor(null);
-                            });
+                          className="ws-chip-btn"
+                          onClick={() => {
+                            const who = window.prompt('Assign slice to (handle or name):', sub.owner || '');
+                            if (who !== null && who.trim()) {
+                              void run(() => claimSubtask(selected.id, sub.id, who.trim()).then(() => {}), `Assigned to ${who.trim()}`);
+                            }
                           }}
                         >
-                          <input
-                            placeholder="имя коллеги (или пусто = освободить)"
-                            value={reassignOwner}
-                            onChange={e => setReassignOwner(e.target.value)}
-                          />
-                          <button type="submit" className="ws-btn primary">ОК</button>
-                        </form>
-                      )}
-                    </div>
-                  ))}
-                  {!activeTask.subtasks.length && <small className="wb-muted">Пока нет кусков — добавьте ниже или попросите Entity разбить задачу.</small>}
+                          Assign
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
-
                 <form
-                  className="inline-add-row"
+                  className="inline-add"
                   onSubmit={e => {
                     e.preventDefault();
-                    if (!sliceTitle.trim()) return;
-                    void runAction(async () => {
-                      await addSubtask(activeTask.id, sliceTitle.trim(), sliceOwner.trim());
-                      setSliceTitle('');
-                      setSliceOwner('');
-                    });
+                    if (!subTitle.trim()) return;
+                    void run(async () => {
+                      await addSubtask(selected.id, subTitle.trim(), subOwner.trim());
+                      setSubTitle('');
+                      setSubOwner('');
+                    }, 'Slice added');
                   }}
                 >
-                  <input
-                    aria-label="Новый кусок работы"
-                    placeholder="Добавить кусок работы…"
-                    value={sliceTitle}
-                    onChange={e => setSliceTitle(e.target.value)}
-                  />
-                  <input
-                    className="owner-input"
-                    aria-label="Владелец куска"
-                    placeholder="кто (пусто=свободно)"
-                    value={sliceOwner}
-                    onChange={e => setSliceOwner(e.target.value)}
-                  />
-                  <button type="submit" className="ws-btn primary" disabled={busy || !sliceTitle.trim()}><Plus size={13}/></button>
+                  <input className="ws-input" value={subTitle} onChange={e => setSubTitle(e.target.value)} placeholder="Add a work slice…" />
+                  <input className="ws-input narrow" value={subOwner} onChange={e => setSubOwner(e.target.value)} placeholder="Owner (optional)" />
+                  <GlassButton size="sm" material="clear" type="submit" icon={<Plus size={13} />} disabled={busy || !subTitle.trim()} aria-label="Add slice" />
                 </form>
               </section>
 
-              {/* Decisions & Code Refs */}
-              <section className="wb-section">
-                <div className="wb-sec-head">
-                  <h4>РЕШЕНИЯ И ССЫЛКИ НА КОД</h4>
-                  <button type="button" className="mini-action" onClick={() => setShowRefForm(v => !v)}>
-                    <GitBranch size={12}/> + Ссылка на код
+              <section className="task-section">
+                <header>
+                  <span>Decisions & Code Refs</span>
+                  <button type="button" className="ws-chip-btn" onClick={() => setShowRefForm(v => !v)}>
+                    <Link2 size={11} /> Add Code Ref
                   </button>
-                </div>
-                {activeTask.decisions.map(d => (
-                  <div className="wb-note-line decision" key={d.id}>
-                    <b>{d.actor}</b><span>{d.text}</span><time>{shortTime(d.ts)}</time>
-                  </div>
-                ))}
-                {activeTask.refs.map(r => (
-                  <div className="wb-note-line coderef" key={r.id}>
-                    <GitBranch size={12}/>
-                    <code>{[r.branch, r.path ? `${r.path}${r.lines ? `:${r.lines}` : ''}` : '', r.commit].filter(Boolean).join(' · ')}</code>
-                    {r.note && <span>{r.note}</span>}
-                  </div>
-                ))}
+                </header>
                 {showRefForm && (
                   <form
-                    className="ws-form-card inline"
+                    className="ws-form-card"
                     onSubmit={e => {
                       e.preventDefault();
-                      void runAction(async () => {
-                        await attachTaskRef(activeTask.id, {branch: refBranch, path: refPath, note: refNote});
-                        setRefBranch(''); setRefPath(''); setRefNote(''); setShowRefForm(false);
-                      });
+                      if (!refPath.trim()) return;
+                      void run(async () => {
+                        await attachTaskRef(selected.id, {path: refPath.trim(), lines: refLines.trim(), note: refNote.trim()});
+                        setRefPath('');
+                        setRefLines('');
+                        setRefNote('');
+                        setShowRefForm(false);
+                      }, 'Code reference attached');
                     }}
                   >
                     <div className="ws-form-row">
-                      <input placeholder="ветка (feature/...)" value={refBranch} onChange={e => setRefBranch(e.target.value)}/>
-                      <input placeholder="относительный путь к файлу" value={refPath} onChange={e => setRefPath(e.target.value)}/>
-                      <input placeholder="пояснение" value={refNote} onChange={e => setRefNote(e.target.value)}/>
+                      <input className="ws-input" value={refPath} onChange={e => setRefPath(e.target.value)} placeholder="src/module/file.py" />
+                      <input className="ws-input narrow" value={refLines} onChange={e => setRefLines(e.target.value)} placeholder="42-88" />
                     </div>
+                    <input className="ws-input" value={refNote} onChange={e => setRefNote(e.target.value)} placeholder="Why this code matters…" />
                     <div className="ws-form-actions">
-                      <button type="button" className="ws-btn" onClick={() => setShowRefForm(false)}>Отмена</button>
-                      <button type="submit" className="ws-btn primary" disabled={busy}>Прикрепить</button>
+                      <GlassButton size="sm" material="tinted" className="bg-sky-500/85 text-white" type="submit" disabled={busy || !refPath.trim()}>
+                        Attach
+                      </GlassButton>
                     </div>
                   </form>
                 )}
+                {selected.refs.map(r => (
+                  <div key={r.id} className="mini-item ref">
+                    <Link2 size={12} /> <code>{r.path}{r.lines ? `:${r.lines}` : ''}</code>
+                    {r.commit && <span className="log-meta">@{r.commit.slice(0, 7)}</span>}
+                    {r.note && <span>— {r.note}</span>}
+                  </div>
+                ))}
+                {selected.decisions.map(d => (
+                  <div key={d.id} className="mini-item decision">
+                    <Check size={12} /> <strong>{d.actor}:</strong> {d.text}
+                    <span className="log-time">{shortTs(d.ts)}</span>
+                  </div>
+                ))}
                 <form
-                  className="inline-add-row"
+                  className="inline-add"
                   onSubmit={e => {
                     e.preventDefault();
                     if (!decisionText.trim()) return;
-                    void runAction(async () => {
-                      await addTaskDecision(activeTask.id, decisionText.trim());
+                    void run(async () => {
+                      await addTaskDecision(selected.id, decisionText.trim());
                       setDecisionText('');
-                    });
+                    }, 'Decision recorded');
                   }}
                 >
-                  <input
-                    aria-label="Зафиксировать решение"
-                    placeholder="Зафиксировать общее решение по задаче…"
-                    value={decisionText}
-                    onChange={e => setDecisionText(e.target.value)}
-                  />
-                  <button type="submit" className="ws-btn" disabled={busy || !decisionText.trim()}>Зафиксировать</button>
+                  <input className="ws-input" value={decisionText} onChange={e => setDecisionText(e.target.value)} placeholder="Record a decision…" />
+                  <GlassButton size="sm" material="clear" type="submit" icon={<Check size={13} />} disabled={busy || !decisionText.trim()} aria-label="Save decision" />
                 </form>
               </section>
 
-              {/* Handoffs & Team Comments */}
-              <section className="wb-section">
-                <div className="wb-sec-head">
-                  <h4>ЭСТАФЕТА (HANDOFF) И КОММЕНТАРИИ</h4>
-                  <div className="wb-sec-actions">
-                    <button type="button" className="mini-action accent" disabled={busy} onClick={() => void handleDraftHandoff(activeTask, true)}>
-                      <Sparkles size={12}/> Черновик через Entity
-                    </button>
-                    <button type="button" className="mini-action" disabled={busy} onClick={() => void handleDraftHandoff(activeTask, false)}>
-                      <Send size={12}/> Опубликовать Handoff
-                    </button>
-                  </div>
-                </div>
+              {selected.handoffs.length > 0 && (
+                <section className="task-section">
+                  <header><span>Handoffs ({selected.handoffs.length})</span></header>
+                  {selected.handoffs.slice().reverse().map(h => (
+                    <div key={h.id} className="handoff-card">
+                      <div className="log-card-top">
+                        <strong>{h.actor}</strong>
+                        <span className="log-time">{shortTs(h.ts)}</span>
+                      </div>
+                      <p>{h.summary}</p>
+                      {h.changed && <div className="ho-line"><span>Changed:</span> {h.changed}</div>}
+                      {h.unblocked && <div className="ho-line"><span>Unblocked:</span> {h.unblocked}</div>}
+                      {h.question && <div className="ho-line"><span>Question:</span> {h.question}</div>}
+                    </div>
+                  ))}
+                </section>
+              )}
 
-                {showHandoff && (
-                  <form className="ws-form-card inline" onSubmit={e => void handlePostHandoff(e)}>
-                    <textarea placeholder="Что сделано (итог для коллеги)…" value={hoSummary} onChange={e => setHoSummary(e.target.value)} rows={2} required/>
-                    <div className="ws-form-row">
-                      <input placeholder="Что изменилось на стыке" value={hoChanged} onChange={e => setHoChanged(e.target.value)}/>
-                      <input placeholder="Что разблокировано" value={hoUnblocked} onChange={e => setHoUnblocked(e.target.value)}/>
-                    </div>
-                    <input placeholder="Открытый вопрос коллеге (опционально)" value={hoQuestion} onChange={e => setHoQuestion(e.target.value)}/>
-                    <div className="ws-form-actions">
-                      <button type="button" className="ws-btn" onClick={() => setShowHandoff(false)}>Отмена</button>
-                      <button type="submit" className="ws-btn primary" disabled={busy || !hoSummary.trim()}>Опубликовать</button>
-                    </div>
-                  </form>
-                )}
-
-                {activeTask.handoffs.slice().reverse().map(h => (
-                  <div className="handoff-card" key={h.id}>
-                    <div className="handoff-head">
-                      <b>HANDOFF · {h.actor}</b>
-                      <time>{shortTime(h.ts)}</time>
-                      <button
-                        type="button"
-                        className="mini-action"
-                        onClick={() => onSendToChat(
-                          `Подхвати Handoff от ${h.actor} по задаче "${activeTask.title}" (${activeTask.id}):\n` +
-                          `Итог: ${h.summary}\n` +
-                          (h.changed ? `Изменения: ${h.changed}\n` : '') +
-                          (h.unblocked ? `Разблокировано: ${h.unblocked}\n` : '') +
-                          (h.question ? `Вопрос: ${h.question}\n` : '') +
-                          `\nЧто мне проверить или сделать дальше по моему куску?`
-                        )}
-                      >
-                        <MessageSquare size={11}/> В чат Entity
-                      </button>
-                    </div>
-                    <p>{h.summary}</p>
-                    {h.changed && <small><b>Стык:</b> {h.changed}</small>}
-                    {h.unblocked && <small><b>Разблокировано:</b> {h.unblocked}</small>}
-                    {h.question && <small><b>Вопрос:</b> {h.question}</small>}
+              <section className="task-section">
+                <header><span>Comments ({selected.comments.length})</span></header>
+                {selected.comments.map(c => (
+                  <div key={c.id} className="mini-item">
+                    <MessageSquare size={12} /> <strong>{c.actor}:</strong> {c.body}
+                    <span className="log-time">{shortTs(c.ts)}</span>
                   </div>
                 ))}
-
-                {activeTask.comments.map(c => (
-                  <div className="wb-note-line" key={c.id}>
-                    <b>{c.actor}</b><span>{c.body}</span><time>{shortTime(c.ts)}</time>
-                  </div>
-                ))}
-
                 <form
-                  className="inline-add-row"
+                  className="inline-add"
                   onSubmit={e => {
                     e.preventDefault();
-                    if (!commentBody.trim()) return;
-                    void runAction(async () => {
-                      await addTaskComment(activeTask.id, commentBody.trim());
-                      setCommentBody('');
+                    if (!commentText.trim()) return;
+                    void run(async () => {
+                      await addTaskComment(selected.id, commentText.trim());
+                      setCommentText('');
                     });
                   }}
                 >
-                  <input
-                    aria-label="Комментарий к задаче"
-                    placeholder="Короткий комментарий коллеге…"
-                    value={commentBody}
-                    onChange={e => setCommentBody(e.target.value)}
-                  />
-                  <button type="submit" className="ws-btn" disabled={busy || !commentBody.trim()}><Send size={13}/></button>
+                  <input className="ws-input" value={commentText} onChange={e => setCommentText(e.target.value)} placeholder="Add a comment…" />
+                  <GlassButton size="sm" material="clear" type="submit" icon={<Send size={13} />} disabled={busy || !commentText.trim()} aria-label="Post comment" />
                 </form>
               </section>
-            </>
+            </div>
           )}
         </div>
       </div>

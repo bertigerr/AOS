@@ -1,392 +1,352 @@
-import {ReactNode} from 'react';
 import {
-  BookOpen, CheckSquare, Command, Globe, MessageSquare, Sliders, Terminal,
+  BookOpen,
+  CheckSquare,
+  Command,
+  Globe,
+  MessageSquare,
+  SlidersHorizontal,
+  Terminal,
 } from 'lucide-react';
-import {HostResources, PanelSize} from '../bridge';
-import {DesktopPerf} from '../telemetry';
+import {
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassButtonGroupSeparator,
+} from '@/components/liquid-glass';
+import type {HostResources} from '../bridge';
+import type {DesktopPerf} from '../telemetry';
 
 function clampPct(v: number | null | undefined): number {
-  if (typeof v !== 'number' || Number.isNaN(v)) return 0;
-  return Math.max(0, Math.min(100, v));
+  if (v === null || v === undefined || Number.isNaN(v)) return 0;
+  return Math.max(0, Math.min(100, Math.round(v)));
 }
 
 /**
- * CyberArch-Shell signature SVG system gauges:
- * - Chamfered hex core/FPS badge (#55deff)
- * - Diagonal-cut CPU bar with subtle scanlines (#ff2a3a / #fc7173)
- * - Stepped notched RAM cells (CyberArch RAMP polygons in #55deff)
- * - Skewed parallelogram Disk headroom rail (#50f096 / amber / red)
+ * Spatial telemetry instrument SVG: radial FPS/core ring + smooth luminous bars
+ * for CPU, RAM, and Disk, plus a compact renderer/IPC status line.
  */
 export function CyberSystemGauges({
-  resources,
+  res,
   perf,
-  size,
-  logPath,
+  logActive,
 }: {
-  resources?: HostResources;
+  res?: HostResources;
   perf: DesktopPerf;
-  size: PanelSize;
-  logPath?: string;
+  logActive: boolean;
 }) {
-  const cpu = clampPct(resources?.cpu_pct);
-  const mem = clampPct(resources?.mem_pct);
-  const disk = clampPct(resources?.disk_pct);
+  const cpu = clampPct(res?.cpu_pct);
+  const ram = clampPct(res?.mem_pct);
+  const disk = clampPct(res?.disk_pct);
+  const fpsVal = perf.fps !== null ? `${perf.fps}` : String(res?.cores ?? '—');
+  const fpsSub = perf.fps !== null ? 'FPS' : 'CPU';
 
-  const barX = 64;
-  const barW = 248;
-  const cpuFillW = Math.max(0, (barW * cpu) / 100);
-  const cpuEnd = barX + cpuFillW;
-  const ch = 12;
-  const cpuY = 18;
-  const cpuH = 16;
-
-  // Clip CPU fill polygon cleanly to the chamfered bottom-right corner
-  const cpuFillPoints =
-    cpuEnd <= barX + barW - ch
-      ? `${barX},${cpuY} ${cpuEnd},${cpuY} ${cpuEnd},${cpuY + cpuH} ${barX},${cpuY + cpuH}`
-      : `${barX},${cpuY} ${cpuEnd},${cpuY} ${cpuEnd},${cpuY + cpuH * 0.5 + (cpuH * 0.5 * (barX + barW - cpuEnd)) / ch} ${barX + barW - ch},${cpuY + cpuH} ${barX},${cpuY + cpuH}`;
-
-  // CyberArch RAMP notched RAM teeth
-  const ramSlots = 18;
-  const litRam = Math.round((mem / 100) * ramSlots);
-  const slotW = 8.4;
-  const slotGap = 2.2;
-  const ramY = 44;
-  const ramH = 14;
-
-  // Slanted Disk bar
-  const diskX = 10;
-  const diskW = 286;
-  const diskY = 74;
-  const diskH = 7;
-  const diskSkew = 5;
-  const diskEnd = diskX + (diskW * disk) / 100;
-  const diskColor = disk >= 90 ? '#ff2a3a' : disk >= 75 ? '#ffb224' : '#50f096';
-
-  const badgeVal = perf.fps !== null ? String(perf.fps) : String(resources?.cores ?? '--');
-  const badgeSub = perf.fps !== null ? 'FPS' : 'CPU';
+  const ringR = 23;
+  const ringC = 2 * Math.PI * ringR;
+  const fpsNorm = perf.fps !== null ? Math.min(1, perf.fps / 165) : 0.7;
+  const ringOffset = ringC * (1 - fpsNorm);
+  const ramSegs = 16;
+  const ramLit = Math.round((ram / 100) * ramSegs);
 
   return (
-    <div className={`cyber-svg-gauges size-${size}`}>
-      <svg
-        viewBox="0 0 380 96"
-        className="cyber-monitors-svg"
-        role="img"
-        aria-label={`CPU ${Math.round(cpu)}%, RAM ${Math.round(mem)}%, Disk ${Math.round(disk)}%`}
-      >
+    <div className="lg-gauges" aria-label="Host telemetry">
+      <svg className="lg-gauge-svg" viewBox="0 0 320 96" role="img" aria-label="CPU, RAM, and Disk usage">
         <defs>
-          <pattern id="cyber-scan" width="4" height="3" patternUnits="userSpaceOnUse">
-            <rect x="0" y="0" width="4" height="1" fill="rgba(255,255,255,0.09)"/>
-          </pattern>
+          <linearGradient id="lg-cpu-fill" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="#38bdf8" />
+            <stop offset="100%" stopColor="#818cf8" />
+          </linearGradient>
+          <linearGradient id="lg-ram-fill" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="#22d3ee" />
+            <stop offset="100%" stopColor="#38bdf8" />
+          </linearGradient>
+          <linearGradient id="lg-disk-fill" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="#34d399" />
+            <stop offset="100%" stopColor="#2dd4bf" />
+          </linearGradient>
         </defs>
 
-        {/* Chamfered Hex Badge (FPS / Cores) */}
-        <polygon
-          points="8,10 54,10 54,58 22,58 8,40"
-          fill="rgba(4,14,20,0.68)"
-          stroke="#55deff"
-          strokeWidth="1.4"
-        />
-        <text x="31" y="36" textAnchor="middle" className="svg-badge-num">{badgeVal}</text>
-        <text x="31" y="50" textAnchor="middle" className="svg-badge-sub">{badgeSub}</text>
-
-        {/* Top hairline micro-bar: CPU Load */}
-        <text x={barX} y="12" className="svg-kicker">CPU · {resources?.cores ?? '…'}C</text>
-        <text x="372" y="12" textAnchor="end" className="svg-kicker-dim">
-          {resources?.load_1m !== null && resources ? `LOAD ${resources.load_1m}` : 'HOST'}
-        </text>
-
-        {/* Chamfered CPU Track + Neon Fill */}
-        <polygon
-          points={`${barX},${cpuY} ${barX + barW},${cpuY} ${barX + barW},${cpuY + cpuH * 0.5} ${barX + barW - ch},${cpuY + cpuH} ${barX},${cpuY + cpuH}`}
-          fill="rgba(120, 36, 40, 0.36)"
-          stroke="rgba(255, 42, 58, 0.32)"
-          strokeWidth="0.8"
-        />
-        {cpuFillW > 0.5 && (
-          <>
-            <polygon points={cpuFillPoints} fill={cpu >= 85 ? '#ff2a3a' : '#fc616c'}/>
-            <polygon points={cpuFillPoints} fill="url(#cyber-scan)"/>
-          </>
-        )}
-        <text x="372" y="34" textAnchor="end" className="svg-val-hot">
-          {resources?.cpu_pct !== null && resources?.cpu_pct !== undefined ? `${Math.round(cpu)}%` : 'N/A'}
-        </text>
-
-        {/* Notched CyberArch RAM Cells */}
-        {Array.from({length: ramSlots}, (_, i) => {
-          const sx = barX + i * (slotW + slotGap);
-          const pts = [
-            [sx + slotW * 0.62, ramY],
-            [sx + slotW, ramY],
-            [sx + slotW, ramY + ramH * 0.86],
-            [sx + slotW * 0.62, ramY + ramH],
-            [sx + slotW * 0.25, ramY + ramH],
-            [sx + slotW * 0.25, ramY + ramH * 0.5],
-            [sx, ramY + ramH * 0.5],
-            [sx, ramY],
-          ]
-            .map(([px, py]) => `${px.toFixed(1)},${py.toFixed(1)}`)
-            .join(' ');
-          return (
-            <polygon
-              key={i}
-              points={pts}
-              fill={i < litRam ? '#55deff' : 'rgba(85, 222, 255, 0.14)'}
-            />
-          );
-        })}
-        <text x="372" y="56" textAnchor="end" className="svg-val-cyan">
-          {resources?.mem_used_gb !== null && resources?.mem_total_gb !== null && resources
-            ? `${resources.mem_used_gb}/${resources.mem_total_gb}G`
-            : 'RAM N/A'}
-        </text>
-
-        {/* Slanted Parallelogram Disk Rail */}
-        <polygon
-          points={`${diskX},${diskY} ${diskX + diskW},${diskY} ${diskX + diskW + diskSkew},${diskY + diskH} ${diskX + diskSkew},${diskY + diskH}`}
-          fill="rgba(80, 240, 150, 0.12)"
-          stroke="rgba(80, 240, 150, 0.36)"
-          strokeWidth="0.9"
-        />
-        {disk > 0.5 && (
-          <polygon
-            points={`${diskX},${diskY} ${diskEnd},${diskY} ${diskEnd + diskSkew},${diskY + diskH} ${diskX + diskSkew},${diskY + diskH}`}
-            fill={diskColor}
+        {/* Luminous circular FPS / core ring */}
+        <g transform="translate(36, 46)">
+          <circle r={ringR} fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.10)" strokeWidth="3.5" />
+          <circle
+            r={ringR}
+            fill="none"
+            stroke="url(#lg-cpu-fill)"
+            strokeWidth="3.5"
+            strokeLinecap="round"
+            strokeDasharray={ringC.toFixed(1)}
+            strokeDashoffset={ringOffset.toFixed(1)}
+            transform="rotate(-90)"
           />
-        )}
-        <text x="372" y="81" textAnchor="end" className="svg-val-muted">
-          {resources?.disk_free_gb !== null && resources ? `${resources.disk_free_gb}G FREE` : 'DISK'}
-        </text>
+          <text y="-1" textAnchor="middle" fill="#f8fafc" fontSize="14" fontWeight="600" fontFamily="Inter, system-ui, sans-serif">
+            {fpsVal}
+          </text>
+          <text y="12" textAnchor="middle" fill="#94a3b8" fontSize="8" fontWeight="500" letterSpacing="1" fontFamily="Inter, system-ui, sans-serif">
+            {fpsSub}
+          </text>
+        </g>
+
+        {/* CPU pill bar */}
+        <g transform="translate(76, 8)">
+          <text x="0" y="9" fill="#94a3b8" fontSize="9.5" fontWeight="500" fontFamily="Inter, system-ui, sans-serif">
+            CPU{res?.cores ? ` · ${res.cores} cores` : ''}
+          </text>
+          <text x="236" y="9" textAnchor="end" fill="#e2e8f0" fontSize="10.5" fontWeight="600" fontFamily="ui-monospace, monospace">
+            {res?.cpu_pct != null ? `${cpu}%` : '—'}
+          </text>
+          <rect x="0" y="15" width="236" height="7" rx="3.5" fill="rgba(255,255,255,0.08)" />
+          <rect
+            x="0"
+            y="15"
+            width={Math.max(4, (236 * cpu) / 100)}
+            height="7"
+            rx="3.5"
+            fill="url(#lg-cpu-fill)"
+          />
+        </g>
+
+        {/* RAM segmented pills */}
+        <g transform="translate(76, 40)">
+          <text x="0" y="9" fill="#94a3b8" fontSize="9.5" fontWeight="500" fontFamily="Inter, system-ui, sans-serif">
+            Memory
+          </text>
+          <text x="236" y="9" textAnchor="end" fill="#cbd5e1" fontSize="9.5" fontFamily="ui-monospace, monospace">
+            {res?.mem_used_gb != null && res?.mem_total_gb != null
+              ? `${res.mem_used_gb}/${res.mem_total_gb} GB`
+              : `${ram}%`}
+          </text>
+          {Array.from({length: ramSegs}).map((_, i) => (
+            <rect
+              key={i}
+              x={i * 15}
+              y="15"
+              width="11"
+              height="7"
+              rx="3"
+              fill={i < ramLit ? 'url(#lg-ram-fill)' : 'rgba(255,255,255,0.08)'}
+              opacity={i < ramLit ? 0.95 : 1}
+            />
+          ))}
+        </g>
+
+        {/* Disk bar */}
+        <g transform="translate(76, 72)">
+          <text x="0" y="9" fill="#94a3b8" fontSize="9.5" fontWeight="500" fontFamily="Inter, system-ui, sans-serif">
+            Storage
+          </text>
+          <text x="236" y="9" textAnchor="end" fill="#94a3b8" fontSize="9.5" fontFamily="ui-monospace, monospace">
+            {res?.disk_free_gb != null ? `${res.disk_free_gb} GB free` : `${disk}%`}
+          </text>
+          <rect x="0" y="14" width="236" height="5" rx="2.5" fill="rgba(255,255,255,0.08)" />
+          <rect
+            x="0"
+            y="14"
+            width={Math.max(4, (236 * disk) / 100)}
+            height="5"
+            rx="2.5"
+            fill="url(#lg-disk-fill)"
+          />
+        </g>
       </svg>
 
-      {/* Whisper-thin hairline telemetry readout (no boxes) */}
-      <div className="cyber-telem-line" aria-label="Телеметрия Desktop">
-        <span><em>UI</em> {perf.renderer.toUpperCase()}</span>
-        <span><em>IPC</em> {perf.lastIpcMs !== null ? `${perf.lastIpcMs}ms` : '…'}</span>
-        {size !== 's' && <span><em>BOOT</em> {perf.bootMs !== null ? `${perf.bootMs}ms` : '…'}</span>}
-        <span className="telem-ok" title={logPath || 'logs/desktop-telemetry.jsonl'}>● LOG</span>
+      <div className="lg-tele-strip">
+        <span>{perf.renderer.toUpperCase()}</span>
+        <span>IPC {perf.lastIpcMs !== null ? `${perf.lastIpcMs}ms` : '—'}</span>
+        <span>Boot {perf.bootMs !== null ? `${perf.bootMs}ms` : '—'}</span>
+        {res?.load_1m != null && <span>Load {res.load_1m}</span>}
+        <span className={logActive ? 'on' : ''}>{logActive ? '● Log' : '○ Log'}</span>
       </div>
     </div>
   );
 }
 
-/**
- * CyberArch-Shell SVG Context Window & Epoch Gauge for the LLM & Core plugin.
- */
+/** Spatial Epoch / Context Window / KV Cache gauge SVG */
 export function CyberContextGauge({
   epochId,
   ctxPct,
   kvHitPct,
   warn,
+  danger,
 }: {
   epochId: number;
   ctxPct: number;
   kvHitPct: number | null;
-  warn: boolean;
+  warn?: boolean;
+  danger?: boolean;
 }) {
-  const pct = clampPct(ctxPct);
-  const kv = kvHitPct === null ? null : clampPct(kvHitPct);
-  const barX = 56;
-  const barW = 248;
-  const ch = 10;
-  const y = 14;
-  const h = 14;
-  const end = barX + (barW * pct) / 100;
-  const fillPts =
-    end <= barX + barW - ch
-      ? `${barX},${y} ${end},${y} ${end},${y + h} ${barX},${y + h}`
-      : `${barX},${y} ${end},${y} ${end},${y + h * 0.5 + (h * 0.5 * (barX + barW - end)) / ch} ${barX + barW - ch},${y + h} ${barX},${y + h}`;
-
-  const kvSlots = 16;
-  const kvLit = kv === null ? 0 : Math.round((kv / 100) * kvSlots);
+  const ctx = clampPct(ctxPct);
+  const kv = kvHitPct !== null ? clampPct(kvHitPct) : null;
+  const ctxColor = danger ? '#fb7185' : warn ? '#fbbf24' : '#38bdf8';
+  const kvSegs = 16;
+  const kvLit = kv !== null ? Math.round((kv / 100) * kvSegs) : 0;
 
   return (
-    <svg
-      viewBox="0 0 380 62"
-      className="cyber-ctx-svg"
-      role="img"
-      aria-label={`Epoch ${epochId}, Context ${Math.round(pct)}%`}
-    >
-      {/* Chamfered Epoch Badge */}
-      <polygon
-        points="4,8 46,8 46,52 16,52 4,38"
-        fill="rgba(4,14,20,0.65)"
-        stroke={warn ? '#ff2a3a' : '#55deff'}
-        strokeWidth="1.3"
-      />
-      <text x="25" y="31" textAnchor="middle" className="svg-badge-num">#{epochId}</text>
-      <text x="25" y="45" textAnchor="middle" className="svg-badge-sub">EP</text>
-
-      {/* Context label & chamfered bar */}
-      <text x={barX} y="10" className="svg-kicker">CONTEXT WINDOW</text>
-      <polygon
-        points={`${barX},${y} ${barX + barW},${y} ${barX + barW},${y + h * 0.5} ${barX + barW - ch},${y + h} ${barX},${y + h}`}
-        fill="rgba(255, 42, 58, 0.14)"
-        stroke="rgba(255, 42, 58, 0.28)"
-        strokeWidth="0.8"
-      />
-      {pct > 0.5 && (
-        <polygon points={fillPts} fill={warn ? '#ff2a3a' : '#55deff'}/>
-      )}
-      <text x="374" y="27" textAnchor="end" className={warn ? 'svg-val-hot' : 'svg-val-cyan'}>
-        {Math.round(pct)}%
-      </text>
-
-      {/* KV Hit notched rail */}
-      <text x={barX} y="41" className="svg-kicker-dim">KV CACHE HIT</text>
-      {Array.from({length: kvSlots}, (_, i) => {
-        const sx = barX + i * 11;
-        return (
-          <polygon
-            key={i}
-            points={`${sx},46 ${sx + 8},46 ${sx + 6.5},52 ${sx - 1.5},52`}
-            fill={kv !== null && i < kvLit ? '#50f096' : 'rgba(85, 222, 255, 0.14)'}
-          />
-        );
-      })}
-      <text x="374" y="53" textAnchor="end" className="svg-val-muted">
-        {kv === null ? 'N/A' : `${Math.round(kv)}%`}
-      </text>
-    </svg>
-  );
-}
-
-/**
- * Minimalist custom SVG thin progress hairline (replaces bulky segmented HTML divs).
- */
-export function CyberMiniBar({pct, accent = 'cyan'}: {pct: number; accent?: 'cyan' | 'red' | 'green'}) {
-  const clamped = clampPct(pct);
-  const color = accent === 'red' ? '#ff2a3a' : accent === 'green' ? '#50f096' : '#55deff';
-  const fillW = (240 * clamped) / 100;
-  return (
-    <svg viewBox="0 0 244 8" className="cyber-minibar-svg" aria-hidden="true">
-      <polygon points="2,1 244,1 241,7 0,7" fill="rgba(255,255,255,0.08)"/>
-      {fillW > 0.5 && (
-        <polygon points={`2,1 ${fillW + 2},1 ${fillW},7 0,7`} fill={color}/>
-      )}
-    </svg>
-  );
-}
-
-type DockTileProps = {
-  icon: ReactNode;
-  label: string;
-  hotkey?: string;
-  active?: boolean;
-  badge?: string;
-  accent?: 'cyan' | 'red';
-  title: string;
-  onClick: () => void;
-};
-
-/**
- * CyberArch-Shell notched bottom dock tile (derived from dock.ts horizSlotFrame).
- */
-function CyberDockTile({icon, label, hotkey, active, badge, accent = 'cyan', title, onClick}: DockTileProps) {
-  return (
-    <button
-      type="button"
-      className={`cyber-dock-tile ${active ? 'active' : ''} accent-${accent}`}
-      title={title}
-      aria-label={title}
-      aria-pressed={active}
-      onClick={onClick}
-    >
-      <svg className="dock-frame-svg" viewBox="0 0 64 52" preserveAspectRatio="none" aria-hidden="true">
-        {/* CyberArch horizSlotFrame geometry: top notch + right chamfer + bottom-left bevel */}
-        <polygon
-          className="dock-poly"
-          points="1,1 20,1 23,3.5 41,3.5 44,1 63,1 63,38 59,42 59,51 6,51 1,46"
+    <svg className="lg-ctx-svg" viewBox="0 0 320 62" role="img" aria-label={`Epoch ${epochId}, context ${ctx}%`}>
+      {/* Epoch pill badge */}
+      <g transform="translate(2, 6)">
+        <rect
+          width="54"
+          height="48"
+          rx="14"
+          fill="rgba(255,255,255,0.05)"
+          stroke="rgba(255,255,255,0.12)"
+          strokeWidth="1"
         />
-      </svg>
-      {hotkey && <span className="dock-key">{hotkey}</span>}
-      {badge && <span className="dock-badge">{badge}</span>}
-      <span className="dock-ico">{icon}</span>
-      <span className="dock-lbl">{label}</span>
-    </button>
+        <text x="27" y="25" textAnchor="middle" fill="#f8fafc" fontSize="14" fontWeight="600" fontFamily="Inter, system-ui, sans-serif">
+          #{epochId}
+        </text>
+        <text x="27" y="39" textAnchor="middle" fill="#94a3b8" fontSize="8" fontWeight="500" letterSpacing="0.8" fontFamily="Inter, system-ui, sans-serif">
+          EPOCH
+        </text>
+      </g>
+
+      {/* Context bar */}
+      <g transform="translate(68, 8)">
+        <text x="0" y="9" fill="#94a3b8" fontSize="9.5" fontWeight="500" fontFamily="Inter, system-ui, sans-serif">
+          Context window
+        </text>
+        <text x="246" y="9" textAnchor="end" fill={ctxColor} fontSize="10.5" fontWeight="600" fontFamily="ui-monospace, monospace">
+          {ctx}%
+        </text>
+        <rect x="0" y="15" width="246" height="6" rx="3" fill="rgba(255,255,255,0.08)" />
+        <rect x="0" y="15" width={Math.max(4, (246 * ctx) / 100)} height="6" rx="3" fill={ctxColor} />
+      </g>
+
+      {/* KV Cache bar */}
+      <g transform="translate(68, 37)">
+        <text x="0" y="9" fill="#94a3b8" fontSize="9.5" fontWeight="500" fontFamily="Inter, system-ui, sans-serif">
+          KV cache hit
+        </text>
+        <text x="246" y="9" textAnchor="end" fill="#cbd5e1" fontSize="9.5" fontFamily="ui-monospace, monospace">
+          {kv !== null ? `${kv}%` : 'N/A'}
+        </text>
+        {Array.from({length: kvSegs}).map((_, i) => (
+          <rect
+            key={i}
+            x={i * 15.6}
+            y="14"
+            width="11.5"
+            height="5"
+            rx="2.5"
+            fill={i < kvLit ? '#a78bfa' : 'rgba(255,255,255,0.08)'}
+          />
+        ))}
+      </g>
+    </svg>
   );
 }
 
+/** Compact luminous progress bar */
+export function CyberMiniBar({pct, tone = 'cyan'}: {pct: number; tone?: 'cyan' | 'red' | 'ok'}) {
+  const w = clampPct(pct);
+  const fill = tone === 'red' ? '#fb7185' : tone === 'ok' ? '#34d399' : '#38bdf8';
+  return (
+    <svg className="lg-mini-bar" viewBox="0 0 120 6" preserveAspectRatio="none" aria-hidden="true">
+      <rect width="120" height="6" rx="3" fill="rgba(255,255,255,0.08)" />
+      <rect width={Math.max(3, (120 * w) / 100)} height="6" rx="3" fill={fill} />
+    </svg>
+  );
+}
+
+/**
+ * Floating bottom Spatial Liquid Glass dock built with real WebGL2 GlassButtonGroup.
+ * Icons reveal their English label on hover/focus as the shared glass lens swells.
+ */
 export function CyberDock({
-  activeTab,
-  openTasksCount,
-  teamUnread,
-  logCount,
+  tab,
+  onTab,
   editHud,
-  onSelectTab,
-  onLaunchTool,
-  onToggleEditHud,
-  onOpenCommands,
+  onEditHud,
+  onPalette,
+  onLaunch,
+  tasksCount,
+  logCount,
 }: {
-  activeTab: 'chat' | 'tasks' | 'log';
-  openTasksCount: number;
-  teamUnread: number;
-  logCount: number;
+  tab: 'chat' | 'tasks' | 'log';
+  onTab: (next: 'chat' | 'tasks' | 'log') => void;
   editHud: boolean;
-  onSelectTab: (tab: 'chat' | 'tasks' | 'log') => void;
-  onLaunchTool: (tool: 'browser' | 'terminal') => void;
-  onToggleEditHud: () => void;
-  onOpenCommands: () => void;
+  onEditHud: () => void;
+  onPalette: () => void;
+  onLaunch: (tool: 'browser' | 'terminal') => void;
+  tasksCount: number;
+  logCount: number;
 }) {
   return (
-    <nav className="cyber-dock" aria-label="Панель быстрого доступа">
-      <CyberDockTile
-        icon={<MessageSquare size={16}/>}
-        label="CHAT"
-        hotkey="1"
-        active={activeTab === 'chat'}
-        title="Диалог с Entity (Alt+1)"
-        onClick={() => onSelectTab('chat')}
-      />
-      <CyberDockTile
-        icon={<CheckSquare size={16}/>}
-        label="TASKS"
-        hotkey="2"
-        active={activeTab === 'tasks'}
-        badge={teamUnread > 0 ? `+${teamUnread}` : openTasksCount > 0 ? String(openTasksCount) : undefined}
-        title="Задачи Solo и командного репо (Alt+2)"
-        onClick={() => onSelectTab('tasks')}
-      />
-      <CyberDockTile
-        icon={<BookOpen size={16}/>}
-        label="LOG"
-        hotkey="3"
-        active={activeTab === 'log'}
-        badge={logCount > 0 ? String(logCount) : undefined}
-        title="PILOT LOG — журнал идей и проблем (Alt+3)"
-        onClick={() => onSelectTab('log')}
-      />
-      <span className="dock-sep" aria-hidden="true"/>
-      <CyberDockTile
-        icon={<Globe size={16}/>}
-        label="WEB"
-        title="Открыть браузер"
-        onClick={() => onLaunchTool('browser')}
-      />
-      <CyberDockTile
-        icon={<Terminal size={16}/>}
-        label="TERM"
-        title="Открыть терминал"
-        onClick={() => onLaunchTool('terminal')}
-      />
-      <span className="dock-sep" aria-hidden="true"/>
-      <CyberDockTile
-        icon={<Sliders size={16}/>}
-        label="HUD"
-        hotkey="E"
-        active={editHud}
-        accent="red"
-        title="Режим редактирования HUD (Ctrl+E)"
-        onClick={onToggleEditHud}
-      />
-      <CyberDockTile
-        icon={<Command size={16}/>}
-        label="CMD"
-        hotkey="K"
-        title="Палитра команд (Ctrl+K)"
-        onClick={onOpenCommands}
-      />
+    <nav className="lg-dock-wrap" aria-label="Quick dock">
+      <GlassButtonGroup
+        size="md"
+        material="clear"
+        tint={0.34}
+        tempo="quick"
+        aria-label="Workspace dock"
+      >
+        <GlassButtonGroupItem
+          reveal="Chat"
+          aria-label="Chat (Alt+1)"
+          aria-pressed={tab === 'chat'}
+          className={tab === 'chat' ? 'text-sky-300' : ''}
+          onClick={() => onTab('chat')}
+        >
+          <MessageSquare size={16} strokeWidth={1.9} />
+        </GlassButtonGroupItem>
+
+        <GlassButtonGroupItem
+          reveal={tasksCount > 0 ? `Tasks (${tasksCount})` : 'Tasks'}
+          aria-label="Tasks (Alt+2)"
+          aria-pressed={tab === 'tasks'}
+          className={tab === 'tasks' ? 'text-sky-300' : ''}
+          onClick={() => onTab('tasks')}
+        >
+          <CheckSquare size={16} strokeWidth={1.9} />
+        </GlassButtonGroupItem>
+
+        <GlassButtonGroupItem
+          reveal={logCount > 0 ? `Pilot Log (${logCount})` : 'Pilot Log'}
+          aria-label="Pilot Log (Alt+3)"
+          aria-pressed={tab === 'log'}
+          className={tab === 'log' ? 'text-sky-300' : ''}
+          onClick={() => onTab('log')}
+        >
+          <BookOpen size={16} strokeWidth={1.9} />
+        </GlassButtonGroupItem>
+
+        <GlassButtonGroupSeparator />
+
+        <GlassButtonGroupItem
+          reveal="Browser"
+          aria-label="Open browser"
+          onClick={() => onLaunch('browser')}
+        >
+          <Globe size={16} strokeWidth={1.9} />
+        </GlassButtonGroupItem>
+
+        <GlassButtonGroupItem
+          reveal="Terminal"
+          aria-label="Open terminal"
+          onClick={() => onLaunch('terminal')}
+        >
+          <Terminal size={16} strokeWidth={1.9} />
+        </GlassButtonGroupItem>
+
+        <GlassButtonGroupSeparator />
+
+        <GlassButtonGroupItem
+          reveal={editHud ? 'Done' : 'Edit HUD'}
+          aria-label="Edit HUD layout (Ctrl+E)"
+          aria-pressed={editHud}
+          className={editHud ? 'text-amber-300' : ''}
+          onClick={onEditHud}
+        >
+          <SlidersHorizontal size={16} strokeWidth={1.9} />
+        </GlassButtonGroupItem>
+
+        <GlassButtonGroupItem
+          reveal="Commands"
+          aria-label="Command palette (Ctrl+K)"
+          onClick={onPalette}
+        >
+          <Command size={16} strokeWidth={1.9} />
+        </GlassButtonGroupItem>
+      </GlassButtonGroup>
     </nav>
   );
 }

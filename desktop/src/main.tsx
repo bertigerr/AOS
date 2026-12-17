@@ -50,7 +50,7 @@ function snapshotSig(snap: {name: string; messages: Message[]; telemetry?: Telem
 }
 
 function firstLineTitle(text: string): string {
-  const first = text.trim().split(/\r?\n/)[0]?.trim() || 'Запись из чата';
+  const first = text.trim().split(/\r?\n/)[0]?.trim() || 'Chat note';
   return first.length > 100 ? `${first.slice(0, 97)}…` : first;
 }
 
@@ -287,7 +287,7 @@ function App() {
       scope: mode === 'Personal' ? 'personal' : (telemetry?.mounts[0] || 'personal'),
     });
     await refreshWorkspace();
-    flashToast('Записано в PILOT LOG');
+    flashToast('Saved to PILOT LOG');
   }
 
   async function handleQuickAddTask(title: string) {
@@ -310,7 +310,7 @@ function App() {
         event_id: m.id ?? null,
       });
       await refreshWorkspace();
-      flashToast('Сохранено в PILOT LOG');
+      flashToast('Saved to PILOT LOG');
     } catch (e) {
       flashToast(String(e));
     }
@@ -353,7 +353,7 @@ function App() {
           ESQUADRA <span>// STUDIO</span>
         </strong>
 
-        <nav className="mode-switch" aria-label="Режим отображения">
+        <nav className="mode-switch" aria-label="View mode">
           {Object.entries(MODES).map(([m, Icon]) => (
             <button key={m} className={mode === m ? 'active' : ''} aria-pressed={mode === m} onClick={() => setMode(m)}>
               <Icon size={14}/>{m}
@@ -362,8 +362,8 @@ function App() {
         </nav>
 
         {!focusMode && (
-          <div className="camera-compass" role="group" aria-label="Камера HUD">
-            <button type="button" className="compass-arrow" aria-label="Камера влево" disabled={zone === -1} onClick={() => step(-1)}>
+          <div className="camera-compass" role="group" aria-label="HUD camera">
+            <button type="button" className="compass-arrow" aria-label="Pan camera left" disabled={zone === -1} onClick={() => step(-1)}>
               <ChevronLeft size={14}/>
             </button>
             {ZONES.map(([z, label]) => (
@@ -377,14 +377,14 @@ function App() {
                 {label}
               </button>
             ))}
-            <button type="button" className="compass-arrow" aria-label="Камера вправо" disabled={zone === 1} onClick={() => step(1)}>
+            <button type="button" className="compass-arrow" aria-label="Pan camera right" disabled={zone === 1} onClick={() => step(1)}>
               <ChevronRight size={14}/>
             </button>
             <button
               type="button"
               className={`compass-lock ${hud.edgePan ? 'auto' : 'locked'}`}
-              title={hud.edgePan ? 'Авто-сдвиг камеры от краёв включён' : 'Камера зафиксирована (ручное управление)'}
-              aria-label={hud.edgePan ? 'Зафиксировать камеру' : 'Включить авто-сдвиг камеры'}
+              title={hud.edgePan ? 'Edge camera panning enabled' : 'Camera locked (manual control)'}
+              aria-label={hud.edgePan ? 'Lock camera' : 'Enable edge camera panning'}
               aria-pressed={!hud.edgePan}
               onClick={() => updateHud({...hud, edgePan: !hud.edgePan})}
             >
@@ -396,7 +396,7 @@ function App() {
 
         <div className="header-actions">
           <ThemePicker/>
-          <button type="button" onClick={() => setHudModalOpen(true)} title="Настроить HUD и виджеты">
+          <button type="button" onClick={() => setHudModalOpen(true)} title="Customize HUD and widgets">
             <Sliders size={13}/> HUD
           </button>
           <button type="button" onClick={openCommands}>Ctrl K</button>
@@ -406,32 +406,32 @@ function App() {
 
       <dialog
         ref={commands}
-        aria-label="Быстрые команды"
+        aria-label="Quick commands"
         onClose={() => setPaletteOpen(false)}
       >
         <h2><Compass size={16}/> // COMMANDS</h2>
         <form method="dialog">
-          <button onClick={() => { setCenterTab('chat'); panTo(0); }}>Открыть CHAT (диалог с Entity) · Alt+1</button>
-          <button onClick={() => openTaskTab()}>Открыть TASKS (Solo и командное репо) · Alt+2</button>
-          <button onClick={() => openPilotLogTab()}>Открыть PILOT LOG (журнал идей и проблем) · Alt+3</button>
+          <button onClick={() => { setCenterTab('chat'); panTo(0); }}>Open CHAT (Entity dialogue) · Alt+1</button>
+          <button onClick={() => openTaskTab()}>Open TASKS (Solo &amp; shared repo) · Alt+2</button>
+          <button onClick={() => openPilotLogTab()}>Open PILOT LOG (ideas &amp; decisions) · Alt+3</button>
           {!focusMode && <>
-            <button onClick={() => panTo(-1)}>Камера: 01 Левая панель (Поиск и PILOT LOG) · Ctrl+1</button>
-            <button onClick={() => panTo(0)}>Камера: 02 Центр (Studio) · Ctrl+2</button>
-            <button onClick={() => panTo(1)}>Камера: 03 Правая панель (Ядро и Задачи) · Ctrl+3</button>
+            <button onClick={() => panTo(-1)}>Camera: 01 Left panel (Search &amp; PILOT LOG) · Ctrl+1</button>
+            <button onClick={() => panTo(0)}>Camera: 02 Center (Studio) · Ctrl+2</button>
+            <button onClick={() => panTo(1)}>Camera: 03 Right panel (Kernel &amp; Tasks) · Ctrl+3</button>
             <button onClick={() => updateHud({...hud, edgePan: !hud.edgePan})}>
-              {hud.edgePan ? 'Зафиксировать камеру (отключить авто-сдвиг)' : 'Включить авто-сдвиг камеры от краёв'}
+              {hud.edgePan ? 'Lock camera (disable edge panning)' : 'Enable edge camera panning'}
             </button>
           </>}
-          {Object.keys(MODES).map(m => <button key={m} onClick={() => setMode(m)}>Режим: {m}</button>)}
+          {Object.keys(MODES).map(m => <button key={m} onClick={() => setMode(m)}>Mode: {m}</button>)}
           {telemetry?.telegram && (
             <button onClick={() => updateHud({...hud, mirrorToTelegram: !hud.mirrorToTelegram})}>
-              {hud.mirrorToTelegram ? 'Telegram: выключить Mirror to TG' : 'Telegram: включить Mirror to TG'}
+              {hud.mirrorToTelegram ? 'Telegram: turn off Mirror to TG' : 'Telegram: turn on Mirror to TG'}
             </button>
           )}
-          <button onClick={() => setHudModalOpen(true)}>Настроить HUD и виджеты</button>
-          <button onClick={() => { void load(); void refreshWorkspace(); }}>Обновить историю, задачи и PILOT LOG</button>
+          <button onClick={() => setHudModalOpen(true)}>Customize HUD &amp; widgets</button>
+          <button onClick={() => { void load(); void refreshWorkspace(); }}>Refresh history, tasks &amp; PILOT LOG</button>
           <button onClick={() => { location.hash = 'admin'; }}>Administration</button>
-          <button>Закрыть · Esc</button>
+          <button>Close · Esc</button>
         </form>
       </dialog>
 
@@ -447,7 +447,7 @@ function App() {
           <button
             type="button"
             className={`edge-sensor edge-left ${edgeCue === 'left' ? 'charging' : ''}`}
-            aria-label="Сдвинуть камеру влево"
+            aria-label="Pan camera left"
             onClick={() => step(-1)}
           >
             <span className="edge-bar"/>
@@ -459,7 +459,7 @@ function App() {
           <button
             type="button"
             className={`edge-sensor edge-right ${edgeCue === 'right' ? 'charging' : ''}`}
-            aria-label="Сдвинуть камеру вправо"
+            aria-label="Pan camera right"
             onClick={() => step(1)}
           >
             <span className="edge-bar"/>
@@ -501,8 +501,8 @@ function App() {
                       className={`pill-mirror ${hud.mirrorToTelegram ? 'on' : ''}`}
                       aria-pressed={hud.mirrorToTelegram}
                       title={hud.mirrorToTelegram
-                        ? 'Mirror to TG включён: ответы из Desktop дублируются в Telegram'
-                        : 'Включить Mirror to TG: дублировать диалог Desktop в Telegram'}
+                        ? 'Mirror to TG is ON: Desktop turns are forwarded to Telegram'
+                        : 'Turn on Mirror to TG: forward Desktop dialogue to Telegram'}
                       onClick={e => {
                         e.stopPropagation();
                         setMirrorWarn(false);
@@ -519,8 +519,8 @@ function App() {
                 </>}
                 <button
                   type="button"
-                  aria-label="Обновить всё"
-                  title="Обновить историю, задачи и PILOT LOG"
+                  aria-label="Refresh all"
+                  title="Refresh history, tasks & PILOT LOG"
                   onClick={e => { e.stopPropagation(); void load(); void refreshWorkspace(); }}
                   disabled={phase === 'loading' || phase === 'sending'}
                 >
@@ -529,7 +529,7 @@ function App() {
               </div>
             </div>
 
-            <nav className="center-tabs" role="tablist" aria-label="Разделы студии">
+            <nav className="center-tabs" role="tablist" aria-label="Studio sections">
               <button
                 type="button"
                 role="tab"
@@ -573,15 +573,15 @@ function App() {
                       className={`${m.role}-message ${highlightIdx === i ? 'flash' : ''}`}
                     >
                       <div className="msg-head">
-                        <b>{m.role === 'user' ? 'Вы' : name}</b>
+                        <b>{m.role === 'user' ? 'You' : name}</b>
                         {m.channel === 'telegram' && <span className="chan-tg">TG</span>}
                         {m.ts && <span className="msg-time">{shortTime(m.ts)}</span>}
                         <span className="msg-actions">
-                          <button type="button" title="Сохранить в PILOT LOG" onClick={() => void handleMessageToLog(m)}>
-                            <BookOpen size={11}/> В лог
+                          <button type="button" title="Save to PILOT LOG" onClick={() => void handleMessageToLog(m)}>
+                            <BookOpen size={11}/> To log
                           </button>
-                          <button type="button" title="Создать задачу из сообщения" onClick={() => void handleMessageToTask(m)}>
-                            <Plus size={11}/> В задачу
+                          <button type="button" title="Create task from message" onClick={() => void handleMessageToTask(m)}>
+                            <Plus size={11}/> To task
                           </button>
                         </span>
                       </div>
@@ -591,31 +591,31 @@ function App() {
                   {phase === 'ready' && !messages.length && (
                     <div className="empty">
                       <span>✳</span>
-                      <strong>С чего начнём?</strong>
-                      <small>Скажите Entity «Запиши в pilot log…» или переключитесь на TASKS и PILOT LOG сверху.</small>
+                      <strong>Where shall we start?</strong>
+                      <small>Tell Entity “Log to pilot log…” or switch to TASKS and PILOT LOG above.</small>
                     </div>
                   )}
-                  {phase === 'loading' && <p className="status-line">Открываю историю и телеметрию…</p>}
-                  {phase === 'sending' && <p className="status-line pulse">Entity думает… (TASKS и PILOT LOG доступны без задержек)</p>}
+                  {phase === 'loading' && <p className="status-line">Loading history and telemetry…</p>}
+                  {phase === 'sending' && <p className="status-line pulse">Entity is thinking… (TASKS and PILOT LOG remain responsive)</p>}
                 </div>
 
                 {phase === 'error' && (
                   <div role="alert">
                     {error}{' '}
-                    <button type="button" onClick={() => void load()}>Обновить историю</button>
+                    <button type="button" onClick={() => void load()}>Refresh history</button>
                   </div>
                 )}
                 {mirrorWarn && phase === 'ready' && (
                   <div className="mirror-warn" role="status">
-                    Ответ получен, но не удалось продублировать в Telegram (проверьте сеть/токен).
+                    Reply received, but Mirror to Telegram failed (check network/token).
                   </div>
                 )}
 
                 <div className="composer">
                   <textarea
                     ref={input}
-                    aria-label="Сообщение"
-                    placeholder="Напишите сообщение… (например: «Запиши в pilot log идею: …»)"
+                    aria-label="Message"
+                    placeholder="Write a message… (e.g. “Log an idea in my pilot log: …”)"
                     value={draft}
                     readOnly={phase === 'sending'}
                     onChange={e => setDraft(e.target.value)}
@@ -626,13 +626,13 @@ function App() {
                       }
                     }}
                   />
-                  <button type="button" aria-label="Отправить" disabled={!canSend} onClick={() => void send()}>
+                  <button type="button" aria-label="Send" disabled={!canSend} onClick={() => void send()}>
                     <ArrowUp/>
                   </button>
                 </div>
                 <small className="composer-foot">
-                  <span>{size > 65536 ? 'Сообщение больше 64 КБ' : 'Enter — отправить · Shift + Enter — новая строка'}</span>
-                  {!focusMode && <span className="hint-cam">Alt+1/2/3 — вкладки · Alt+←→ — камера HUD</span>}
+                  <span>{size > 65536 ? 'Message exceeds 64 KiB' : 'Enter to send · Shift + Enter for newline'}</span>
+                  {!focusMode && <span className="hint-cam">Alt+1/2/3 tabs · Alt+←→ HUD camera</span>}
                 </small>
               </>
             )}

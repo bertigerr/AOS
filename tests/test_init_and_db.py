@@ -131,11 +131,10 @@ def test_interactive_setup_and_resume(tmp_path: Path, monkeypatch: pytest.Monkey
     assert f"entity chat --home {shlex.quote(str(home))}" in capsys.readouterr().out
 
 
-def test_setup_model_presets_and_ru_locale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                           capsys: pytest.CaptureFixture[str]) -> None:
-    home = tmp_path / "ru-node"
+def test_setup_model_presets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                             capsys: pytest.CaptureFixture[str]) -> None:
+    home = tmp_path / "preset-node"
     monkeypatch.setenv("AGENTOS_HOME", str(home))
-    monkeypatch.setenv("LC_ALL", "ru_RU.UTF-8")
     monkeypatch.delenv("AGENTOS_ROOT_API_KEY", raising=False)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     # Pick 3 (Anthropic), press Enter for default preset, then /quit in chat.
@@ -144,7 +143,7 @@ def test_setup_model_presets_and_ru_locale(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr("getpass.getpass", lambda prompt: "sk-ant-test-local")
     assert cli_main([]) == 0
     out = capsys.readouterr().out
-    assert "Добро пожаловать в Entity" in out
+    assert "Welcome to Entity" in out
     assert "https://platform.claude.com/settings/keys" in out
     assert "sk-ant-test-local" not in out
     root = KernelConfig.load(home).root

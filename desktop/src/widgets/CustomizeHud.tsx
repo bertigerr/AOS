@@ -2,13 +2,13 @@ import {RotateCcw, Sliders, X} from 'lucide-react';
 import {DEFAULT_HUD, HudSettings, HudWidgetKey} from '../bridge';
 
 const WIDGET_LABELS: [HudWidgetKey, string, string][] = [
-  ['clock', 'Локальные часы и статус связи', 'Левый сектор'],
-  ['search', 'Поиск и навигация по истории', 'Левый сектор'],
-  ['note', 'PILOT LOG (быстрый журнал)', 'Левый сектор'],
-  ['mounts', 'Смонтированные Workbenches', 'Левый сектор'],
-  ['vitals', 'Телеметрия ядра (Epoch, Context, KV Hit)', 'Правый сектор'],
-  ['workers', 'Активные воркеры (proc_table)', 'Правый сектор'],
-  ['tasks', 'Задачи (Solo / Team) и Task Cards ядра', 'Правый сектор'],
+  ['clock', 'Local clock & link status', 'Left sector'],
+  ['search', 'History search & navigation', 'Left sector'],
+  ['note', 'PILOT LOG (quick journal)', 'Left sector'],
+  ['mounts', 'Mounted Workbenches', 'Left sector'],
+  ['vitals', 'Kernel telemetry (Epoch, Context, KV Hit)', 'Right sector'],
+  ['workers', 'Active workers (proc_table)', 'Right sector'],
+  ['tasks', 'Tasks (Solo / Team) & kernel Task Cards', 'Right sector'],
 ];
 
 type Props = {
@@ -29,20 +29,20 @@ export function CustomizeHud({open, settings, onChange, onClose}: Props) {
         className="hud-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Настройка HUD и камеры"
+        aria-label="HUD and camera settings"
         onClick={e => e.stopPropagation()}
       >
         <div className="hud-modal-head">
-          <h2><Sliders size={16}/> HUD // КАМЕРА И ВИДЖЕТЫ</h2>
-          <button type="button" className="hud-btn icon" aria-label="Закрыть" onClick={onClose}><X size={16}/></button>
+          <h2><Sliders size={16}/> HUD // CAMERA &amp; WIDGETS</h2>
+          <button type="button" className="hud-btn icon" aria-label="Close" onClick={onClose}><X size={16}/></button>
         </div>
 
         <div className="hud-modal-group">
-          <small>КАМЕРА И КАНАЛЫ</small>
+          <small>CAMERA &amp; CHANNELS</small>
           <label className="hud-switch-row">
             <span>
-              <b>Mirror to TG (дублировать диалог в Telegram)</b>
-              <small>После каждого ответа на мониторе отправляет ваш вопрос и ответ Entity в ваш Telegram-чат (если Telegram включён в kernel.toml).</small>
+              <b>Mirror to TG (forward turns to Telegram)</b>
+              <small>After each Desktop reply, sends your prompt and Entity reply to your authorized Telegram chat (if Telegram is enabled in kernel.toml).</small>
             </span>
             <input
               type="checkbox"
@@ -52,8 +52,8 @@ export function CustomizeHud({open, settings, onChange, onClose}: Props) {
           </label>
           <label className="hud-switch-row">
             <span>
-              <b>Сдвиг камеры от краёв экрана</b>
-              <small>При приближении курсора к левому или правому краю камера плавно сдвигается к крылу.</small>
+              <b>Edge camera panning</b>
+              <small>Smoothly pans the HUD camera toward a side sector when the pointer nears the left or right edge.</small>
             </span>
             <input
               type="checkbox"
@@ -63,8 +63,8 @@ export function CustomizeHud({open, settings, onChange, onClose}: Props) {
           </label>
           <label className="hud-switch-row">
             <span>
-              <b>Парящий 3D-параллакс HUD</b>
-              <small>Лёгкий наклон панелей вслед за курсором для ощущения парящего визора.</small>
+              <b>Floating 3D HUD parallax</b>
+              <small>Subtle visor-style panel tilt following the pointer.</small>
             </span>
             <input
               type="checkbox"
@@ -75,7 +75,7 @@ export function CustomizeHud({open, settings, onChange, onClose}: Props) {
         </div>
 
         <div className="hud-modal-group">
-          <small>ВИДЖЕТЫ НА ПАНЕЛЯХ</small>
+          <small>PANEL WIDGETS</small>
           {WIDGET_LABELS.map(([key, title, sector]) => (
             <label className="hud-switch-row compact" key={key}>
               <span><b>{title}</b><small>{sector}</small></span>
@@ -90,9 +90,9 @@ export function CustomizeHud({open, settings, onChange, onClose}: Props) {
 
         <div className="hud-modal-foot">
           <button type="button" className="hud-btn" onClick={() => onChange(structuredClone(DEFAULT_HUD))}>
-            <RotateCcw size={13}/> Сбросить
+            <RotateCcw size={13}/> Reset
           </button>
-          <button type="button" className="hud-btn primary" onClick={onClose}>Готово</button>
+          <button type="button" className="hud-btn primary" onClick={onClose}>Done</button>
         </div>
       </section>
     </div>

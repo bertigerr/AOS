@@ -8,11 +8,11 @@ import {
 } from '../bridge';
 
 const KIND_META: Record<PilotLogKind, {label: string; short: string}> = {
-  idea: {label: 'Идеи', short: 'IDEA'},
-  problem: {label: 'Проблемы', short: 'PROBLEM'},
-  decision: {label: 'Решения', short: 'DECISION'},
-  note: {label: 'Заметки', short: 'NOTE'},
-  summary: {label: 'Итоги', short: 'SUMMARY'},
+  idea: {label: 'Ideas', short: 'IDEA'},
+  problem: {label: 'Problems', short: 'PROBLEM'},
+  decision: {label: 'Decisions', short: 'DECISION'},
+  note: {label: 'Notes', short: 'NOTE'},
+  summary: {label: 'Summaries', short: 'SUMMARY'},
 };
 
 const ALL_KINDS: PilotLogKind[] = ['idea', 'problem', 'decision', 'note', 'summary'];
@@ -25,7 +25,7 @@ function shortTime(ts: string): string {
 function formatDay(day: string): string {
   const d = new Date(`${day}T00:00:00`);
   if (Number.isNaN(d.getTime())) return day;
-  return d.toLocaleDateString('ru-RU', {weekday: 'short', day: '2-digit', month: 'long', year: 'numeric'});
+  return d.toLocaleDateString('en-US', {weekday: 'short', day: '2-digit', month: 'long', year: 'numeric'});
 }
 
 type Props = {
@@ -107,7 +107,7 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
       setBody('');
       setTags('');
       setShowAdd(false);
-      setNotice('Записано в PILOT LOG.');
+      setNotice('Saved to PILOT LOG.');
       await onRefresh();
       if (query.trim()) await runSearch(query);
     } catch (ex) {
@@ -142,7 +142,7 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
         tags: editTags,
       });
       setEditingId(null);
-      setNotice('Запись обновлена.');
+      setNotice('Entry updated.');
       await onRefresh();
       if (query.trim()) await runSearch(query);
     } catch (ex) {
@@ -157,7 +157,7 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
     setErr('');
     try {
       await deletePilotLog(id);
-      setNotice('Запись удалена.');
+      setNotice('Entry deleted.');
       await onRefresh();
       if (query.trim()) await runSearch(query);
     } catch (ex) {
@@ -190,32 +190,32 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
         <div className="ws-search">
           <Search size={14}/>
           <input
-            aria-label="Поиск по PILOT LOG"
-            placeholder="Поиск идей, проблем, решений…"
+            aria-label="Search PILOT LOG"
+            placeholder="Search ideas, problems, decisions…"
             value={query}
             onChange={e => void runSearch(e.target.value)}
           />
           {query && (
-            <button type="button" className="mini-clear" aria-label="Сбросить поиск" onClick={() => void runSearch('')}>
+            <button type="button" className="mini-clear" aria-label="Clear search" onClick={() => void runSearch('')}>
               <X size={13}/>
             </button>
           )}
         </div>
         <button type="button" className="ws-btn primary" onClick={() => setShowAdd(v => !v)}>
-          <Plus size={14}/> Записать
+          <Plus size={14}/> New entry
         </button>
-        <button type="button" className="ws-btn icon" title="Обновить PILOT LOG" aria-label="Обновить PILOT LOG" onClick={() => void onRefresh()}>
+        <button type="button" className="ws-btn icon" title="Refresh PILOT LOG" aria-label="Refresh PILOT LOG" onClick={() => void onRefresh()}>
           <RefreshCw size={14}/>
         </button>
       </div>
 
-      <div className="ws-chips" role="tablist" aria-label="Фильтр типа записи">
+      <div className="ws-chips" role="tablist" aria-label="Filter entry kind">
         <button
           type="button"
           className={kindFilter === '' ? 'active' : ''}
           onClick={() => { setKindFilter(''); if (query.trim()) void runSearch(query, ''); }}
         >
-          Все ({entries.length})
+          All ({entries.length})
         </button>
         {ALL_KINDS.map(k => (
           <button
@@ -232,8 +232,8 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
       <div className="ws-hint-strip">
         <Lightbulb size={13}/>
         <span>
-          Личный бортовой журнал (<code>~/.agentos/pilot-log/</code>). Можно просто сказать Entity в чате:
-          <em> «Запиши в pilot log идею: …»</em> или <em>«Разобрали проблему … — зафиксируй»</em>.
+          Personal daily journal (<code>~/.agentos/pilot-log/</code>). Just tell Entity in chat:
+          <em> “Log an idea in my pilot log: …”</em> or <em>“Capture this decision in pilot log.”</em>
         </span>
       </div>
 
@@ -243,13 +243,13 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
       {showAdd && (
         <form className="ws-form-card" onSubmit={e => void handleCreate(e)}>
           <div className="ws-form-row">
-            <select aria-label="Тип записи" value={kind} onChange={e => setKind(e.target.value as PilotLogKind)}>
+            <select aria-label="Entry kind" value={kind} onChange={e => setKind(e.target.value as PilotLogKind)}>
               {ALL_KINDS.map(k => <option key={k} value={k}>{KIND_META[k].short} · {KIND_META[k].label}</option>)}
             </select>
             <input
-              aria-label="Контекст или проект"
+              aria-label="Scope or project"
               list="pilot-log-scopes"
-              placeholder="personal / проект"
+              placeholder="personal / project"
               value={scope}
               onChange={e => setScope(e.target.value)}
             />
@@ -257,31 +257,31 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
               {scopeSuggestions.map(s => <option key={s} value={s}/>)}
             </datalist>
             <input
-              aria-label="Теги через запятую"
-              placeholder="теги (через запятую)"
+              aria-label="Comma-separated tags"
+              placeholder="tags (comma-separated)"
               value={tags}
               onChange={e => setTags(e.target.value)}
             />
           </div>
           <input
-            aria-label="Заголовок записи"
-            placeholder="Короткий заголовок (идея, проблема, решение)…"
+            aria-label="Entry title"
+            placeholder="Short title (idea, problem, decision)…"
             value={title}
             onChange={e => setTitle(e.target.value)}
             required
           />
           <textarea
-            aria-label="Текст записи"
-            placeholder="Что рассмотрели, какая идея пришла или к какому решению пришли…"
+            aria-label="Entry body"
+            placeholder="What came up, what you learned, or what you decided…"
             value={body}
             onChange={e => setBody(e.target.value)}
             rows={3}
             required
           />
           <div className="ws-form-actions">
-            <button type="button" className="ws-btn" onClick={() => setShowAdd(false)}>Отмена</button>
+            <button type="button" className="ws-btn" onClick={() => setShowAdd(false)}>Cancel</button>
             <button type="submit" className="ws-btn primary" disabled={busy || !title.trim() || !body.trim()}>
-              <Check size={14}/> Сохранить запись
+              <Check size={14}/> Save entry
             </button>
           </div>
         </form>
@@ -291,9 +291,9 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
         {!grouped.length && (
           <div className="ws-empty">
             <BookOpen size={26}/>
-            <strong>{query ? 'По запросу ничего не найдено' : 'PILOT LOG пока пуст'}</strong>
+            <strong>{query ? 'No matching entries' : 'PILOT LOG is empty'}</strong>
             <small>
-              Попросите Entity в чате: «Запиши в pilot log: сегодня разобрали…» или нажмите «Записать» выше.
+              Ask Entity in chat: “Log to pilot log: today we decided…” or click “New entry” above.
             </small>
           </div>
         )}
@@ -313,13 +313,13 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
                         {ALL_KINDS.map(k => <option key={k} value={k}>{KIND_META[k].short}</option>)}
                       </select>
                       <input value={editScope} onChange={e => setEditScope(e.target.value)} placeholder="scope"/>
-                      <input value={editTags} onChange={e => setEditTags(e.target.value)} placeholder="теги"/>
+                      <input value={editTags} onChange={e => setEditTags(e.target.value)} placeholder="tags"/>
                     </div>
                     <input value={editTitle} onChange={e => setEditTitle(e.target.value)} required/>
                     <textarea value={editBody} onChange={e => setEditBody(e.target.value)} rows={3} required/>
                     <div className="ws-form-actions">
-                      <button type="button" className="ws-btn" onClick={() => setEditingId(null)}>Отмена</button>
-                      <button type="submit" className="ws-btn primary" disabled={busy}>Сохранить</button>
+                      <button type="button" className="ws-btn" onClick={() => setEditingId(null)}>Cancel</button>
+                      <button type="submit" className="ws-btn primary" disabled={busy}>Save</button>
                     </div>
                   </form>
                 ) : (
@@ -342,21 +342,21 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
                             className="mini-action"
                             onClick={() => { setConvertId(convertId === entry.id ? null : entry.id); setConvertSpace('solo'); }}
                           >
-                            <Plus size={12}/> В задачу
+                            <Plus size={12}/> To task
                           </button>
                         )}
                         <button
                           type="button"
                           className="mini-action"
-                          title="Продолжить обсуждение в чате"
-                          onClick={() => onSendToChat(`Вернёмся к записи из PILOT LOG (${entry.day}, ${entry.title}):\n${entry.body}\n\n`)}
+                          title="Continue discussion in chat"
+                          onClick={() => onSendToChat(`Let’s revisit this PILOT LOG entry (${entry.day}, ${entry.title}):\n${entry.body}\n\n`)}
                         >
-                          <MessageSquare size={12}/> В чат
+                          <MessageSquare size={12}/> To chat
                         </button>
-                        <button type="button" className="mini-action" aria-label="Редактировать" onClick={() => startEdit(entry)}>
+                        <button type="button" className="mini-action" aria-label="Edit" onClick={() => startEdit(entry)}>
                           <Edit3 size={12}/>
                         </button>
-                        <button type="button" className="mini-action danger" aria-label="Удалить" onClick={() => void handleDelete(entry.id)}>
+                        <button type="button" className="mini-action danger" aria-label="Delete" onClick={() => void handleDelete(entry.id)}>
                           <Trash2 size={12}/>
                         </button>
                       </div>
@@ -370,17 +370,17 @@ export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, on
                     )}
                     {convertId === entry.id && (
                       <div className="convert-bar">
-                        <span>Создать задачу в:</span>
+                        <span>Create task in:</span>
                         <select value={convertSpace} onChange={e => setConvertSpace(e.target.value)}>
-                          <option value="solo">Solo (личная)</option>
+                          <option value="solo">Solo (personal)</option>
                           {repos.map(r => (
                             <option key={r.repo_id} value={`team:${r.repo_id}`}>Team: {r.repo_id} (aos/tasks)</option>
                           ))}
                         </select>
                         <button type="button" className="ws-btn primary" disabled={busy} onClick={() => void handleConvert(entry.id, convertSpace)}>
-                          Создать
+                          Create
                         </button>
-                        <button type="button" className="ws-btn" onClick={() => setConvertId(null)}>Отмена</button>
+                        <button type="button" className="ws-btn" onClick={() => setConvertId(null)}>Cancel</button>
                       </div>
                     )}
                   </>

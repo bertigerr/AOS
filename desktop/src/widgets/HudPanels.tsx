@@ -27,7 +27,7 @@ function ClockCard({connection}: {connection?: 'local' | 'service'}) {
       </span>
     </div>
     <time>{now.toLocaleTimeString('en-GB')}</time>
-    <small>{now.toLocaleDateString('ru-RU', {weekday: 'short', day: '2-digit', month: 'short', year: 'numeric'})}</small>
+    <small>{now.toLocaleDateString('en-US', {weekday: 'short', day: '2-digit', month: 'short', year: 'numeric'})}</small>
   </section>;
 }
 
@@ -66,25 +66,25 @@ export function LeftWing({
   const searchBlock = hud.widgets.search && (
     <section className="hud-card search-card" key="search">
       <div className="card-head">
-        <h2><i>01</i> История и поиск</h2>
+        <h2><i>01</i> History &amp; Search</h2>
         <span className="count-tag">{matches.length}</span>
       </div>
       <div className="hud-search-box">
         <Search size={14}/>
         <input
-          aria-label="Поиск по истории"
-          placeholder="Фильтр сообщений…"
+          aria-label="Search history"
+          placeholder="Filter messages…"
           value={query}
           onChange={e => setQuery(e.target.value)}
         />
-        {query && <button type="button" className="mini-clear" aria-label="Очистить поиск" onClick={() => setQuery('')}><X size={13}/></button>}
+        {query && <button type="button" className="mini-clear" aria-label="Clear search" onClick={() => setQuery('')}><X size={13}/></button>}
       </div>
       <div className="jump-list">
-        {matches.length === 0 && <small>{query ? 'Совпадений не найдено.' : 'Здесь появятся ваши сообщения и поиск по диалогу.'}</small>}
+        {matches.length === 0 && <small>{query ? 'No matches found.' : 'Your recent messages and history search will appear here.'}</small>}
         {matches.map(({m, index}) => (
           <button type="button" className="jump" key={`${m.id ?? index}`} onClick={() => onJumpToMessage(index)}>
             <span className="jump-meta">
-              <em>{m.role === 'user' ? 'ВЫ' : 'ENTITY'}</em>
+              <em>{m.role === 'user' ? 'YOU' : 'ENTITY'}</em>
               {m.channel === 'telegram' && <b className="chan-tg">TG</b>}
               {m.ts && <span>{formatShortTime(m.ts)}</span>}
             </span>
@@ -118,7 +118,7 @@ export function LeftWing({
           }
         }}
       >
-        <select aria-label="Тип записи PILOT LOG" value={draftKind} onChange={e => setDraftKind(e.target.value as PilotLogKind)}>
+        <select aria-label="PILOT LOG entry kind" value={draftKind} onChange={e => setDraftKind(e.target.value as PilotLogKind)}>
           <option value="idea">IDEA</option>
           <option value="problem">PROBLEM</option>
           <option value="decision">DECISION</option>
@@ -126,12 +126,12 @@ export function LeftWing({
           <option value="summary">SUMMARY</option>
         </select>
         <input
-          aria-label="Быстрая запись в PILOT LOG"
-          placeholder="Идея, проблема или решение…"
+          aria-label="Quick PILOT LOG entry"
+          placeholder="Idea, problem, or decision…"
           value={draftLog}
           onChange={e => setDraftLog(e.target.value)}
         />
-        <button type="submit" disabled={savingLog || !draftLog.trim()} aria-label="Записать в PILOT LOG">
+        <button type="submit" disabled={savingLog || !draftLog.trim()} aria-label="Add to PILOT LOG">
           <Plus size={14}/>
         </button>
       </form>
@@ -148,7 +148,7 @@ export function LeftWing({
           </button>
         ))}
         {!logEntries.length && (
-          <small>Попросите Entity: «Запиши в pilot log…» или добавьте строку выше.</small>
+          <small>Ask Entity: “Log to pilot log…” or add an entry above.</small>
         )}
       </div>
     </section>
@@ -165,7 +165,7 @@ export function LeftWing({
           {telemetry.mounts.map(m => <span className="hud-chip" key={m}>{m}</span>)}
         </div>
       ) : (
-        <small>Нет смонтированных рабочих папок в kernel.toml.</small>
+        <small>No workbenches mounted in kernel.toml.</small>
       )}
     </section>
   );
@@ -173,16 +173,16 @@ export function LeftWing({
   return (
     <aside
       className={`hud-wing wing-left ${active ? 'wing-active' : 'wing-peek'}`}
-      aria-label="Левая панель: память и PILOT LOG"
+      aria-label="Left panel: memory and PILOT LOG"
       onClick={() => { if (!active) onFocusWing(); }}
     >
       <div className="wing-banner">
         <span>SECTOR 01 // MEMORY &amp; LOG</span>
-        {!active && <small>НАЖМИТЕ ИЛИ КРАЙ ◀</small>}
+        {!active && <small>CLICK OR EDGE ◀</small>}
       </div>
       {hud.widgets.clock && <ClockCard connection={telemetry?.connection}/>}
       {showLogFirst ? [pilotLogBlock, searchBlock, mountsBlock] : [searchBlock, pilotLogBlock, mountsBlock]}
-      <small className="shared">Общая история для Work, Personal, Focus и Telegram</small>
+      <small className="shared">Shared history across Work, Personal, Focus and Telegram</small>
     </aside>
   );
 }
@@ -214,12 +214,12 @@ export function RightWing({
   return (
     <aside
       className={`hud-wing wing-right ${active ? 'wing-active' : 'wing-peek'}`}
-      aria-label="Правая панель: ядро и задачи"
+      aria-label="Right panel: kernel and tasks"
       onClick={() => { if (!active) onFocusWing(); }}
     >
       <div className="wing-banner">
         <span>SECTOR 03 // KERNEL &amp; OPS</span>
-        {!active && <small>НАЖМИТЕ ИЛИ КРАЙ ▶</small>}
+        {!active && <small>CLICK OR EDGE ▶</small>}
       </div>
 
       {hud.widgets.vitals && (
@@ -236,7 +236,7 @@ export function RightWing({
               <div><small>CONTEXT</small><b>{ctxPct.toFixed(0)}%</b></div>
               <div><small>KV HIT</small><b>{telemetry.kv_hit_pct === null ? 'N/A' : `${telemetry.kv_hit_pct}%`}</b></div>
             </div>
-            <div className="seg-bar" aria-label={`Контекст ${ctxPct}%`}>
+            <div className="seg-bar" aria-label={`Context ${ctxPct}%`}>
               {Array.from({length: 18}, (_, i) => (
                 <i key={i} className={i * 100 < 18 * ctxPct ? (ctxWarn ? 'filled hot' : 'filled') : ''}/>
               ))}
@@ -263,26 +263,26 @@ export function RightWing({
                     disabled={busy}
                     onClick={e => { e.stopPropagation(); setConfirmRotate(false); onRotate(); }}
                   >
-                    Подтвердить ротацию
+                    Confirm rotation
                   </button>
                   <button
                     type="button"
                     className="hud-btn"
                     onClick={e => { e.stopPropagation(); setConfirmRotate(false); }}
                   >
-                    Отмена
+                    Cancel
                   </button>
                 </div>
               )}
             </div>
-          </> : <small>Ожидание телеметрии ядра…</small>}
+          </> : <small>Waiting for kernel telemetry…</small>}
         </section>
       )}
 
       {hud.widgets.workers && (
         <section className="hud-card workers-card">
           <div className="card-head">
-            <h2><i>04</i> <Activity size={14}/> Воркеры</h2>
+            <h2><i>04</i> <Activity size={14}/> Workers</h2>
             <span className="count-tag">{telemetry?.workers.length ?? 0}</span>
           </div>
           {telemetry?.workers.length ? (
@@ -296,7 +296,7 @@ export function RightWing({
               ))}
             </div>
           ) : (
-            <small>STANDBY // Нет активных фоновых воркеров.</small>
+            <small>STANDBY // No active background workers.</small>
           )}
         </section>
       )}
@@ -304,7 +304,7 @@ export function RightWing({
       {hud.widgets.tasks && (
         <section className="hud-card tasks-card">
           <div className="card-head">
-            <h2><i>05</i> Задачи</h2>
+            <h2><i>05</i> Tasks</h2>
             <button type="button" className="wing-open-btn" onClick={e => { e.stopPropagation(); onOpenTask(); }}>
               {doneCount}/{tasks.length} <ArrowRight size={12}/>
             </button>
@@ -340,12 +340,12 @@ export function RightWing({
             }}
           >
             <input
-              aria-label="Новая задача"
-              placeholder="Быстрая задача (Solo)…"
+              aria-label="New task"
+              placeholder="Quick task (Solo)…"
               value={draftTask}
               onChange={e => setDraftTask(e.target.value)}
             />
-            <button type="submit" disabled={adding || !draftTask.trim()} aria-label="Добавить задачу"><Plus size={15}/></button>
+            <button type="submit" disabled={adding || !draftTask.trim()} aria-label="Add task"><Plus size={15}/></button>
           </form>
           <div className="task-list">
             {openTasks.slice(0, 7).map(t => {
@@ -354,7 +354,7 @@ export function RightWing({
                 <div className="task-item ws-mini-task" key={t.id}>
                   <input
                     type="checkbox"
-                    aria-label={`Отметить ${t.title}`}
+                    aria-label={`Toggle ${t.title}`}
                     checked={t.status === 'done'}
                     onChange={() => void onToggleTaskDone(t)}
                   />
@@ -366,14 +366,14 @@ export function RightWing({
                     <span>{t.title}</span>
                     <small>
                       {t.space.startsWith('team:') && <><Users size={10}/> {t.space.slice(5)} · </>}
-                      {t.subtasks.length ? `куски ${subDone}/${t.subtasks.length}` : t.priority}
+                      {t.subtasks.length ? `slices ${subDone}/${t.subtasks.length}` : t.priority}
                       {t.unread_count > 0 ? ` · +${t.unread_count}` : ''}
                     </small>
                   </button>
                 </div>
               );
             })}
-            {!openTasks.length && <small>Нет открытых задач. Откройте вкладку TASKS для командного репо.</small>}
+            {!openTasks.length && <small>No open tasks. Open the TASKS tab for Solo or team repos.</small>}
           </div>
         </section>
       )}

@@ -34,7 +34,7 @@ def _mirror_to_telegram(cfg: KernelConfig, entity_name: str, user_text: str, rep
     reply = scrubber.scrub(reply_text.strip()) or "(empty reply)"
     if len(prompt) > 600:
         prompt = prompt[:597] + "..."
-    body = f"[Desktop]\nВы: {prompt}\n\n{entity_name}: {reply}"
+    body = f"[Desktop]\nYou: {prompt}\n\n{entity_name}: {reply}"
     try:
         TelegramPoller(cfg.telegram).send_message(cfg.telegram.allowed_user_id, body)
         return True

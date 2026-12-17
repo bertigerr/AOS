@@ -19,7 +19,7 @@ root.dataset.theme = preview ? restoreTheme() : 'cyberpunk';
 export function ThemePicker({settings = false}: {settings?: boolean}) {
   if (!preview) return null;
   return <label className="theme-picker">
-    {settings ? 'Theme · applies immediately' : <span>Тема интерфейса</span>}
+    {settings ? 'Theme · applies immediately' : <span>Interface theme</span>}
     <select defaultValue={root.dataset.theme} onChange={event => {
       const theme = event.currentTarget.value;
       root.dataset.theme = theme;

@@ -44,7 +44,7 @@ entity
 
 - **1 — Continue with ChatGPT (no API key):** open the local link in your browser, confirm **AgentOS**, and press Enter for the default model (or pick a number). Requires OpenSSL 3 and an eligible account; uses your [ChatGPT plan limits](https://chatgpt.com/settings/usage), not your ChatGPT history.
 - **2–4 — OpenAI, Anthropic or Gemini API:** press Enter to pick the recommended default model (or choose a number / enter any custom model ID) and paste your API key at the hidden prompt. Keys are saved locally in a `0600` file. Prefer an environment variable? See [manual API setup](#api-key-setup).
-- **1-minute onboarding wizard:** choose EN/RU, gender, a name (e.g. `Eva-Lyn`, or leave blank for a suggestion), and an optional 5-question brief. Confirm **Save and greet me** — Entity immediately introduces itself tailored to your goals. Change anytime with `/settings`.
+- **1-minute onboarding wizard:** choose gender, a name (e.g. `Eva-Lyn`, or leave blank for a suggestion), and an optional 5-question brief. Confirm **Save and greet me** — Entity immediately introduces itself tailored to your goals. Change anytime with `/settings`.
 
 **4. Try your first 3 “aha” workflows right away:**
 
@@ -279,7 +279,7 @@ Telegram jobs return to their owner. CLI jobs stay local. The outbox remembers s
 
 ## Worker configuration and approval
 
-See the [hands-on guide to custom tools, Agent Skills and MCP (Russian)](toolbox/TOOLS.md) for a disposable workbench, broker permissions, a local MCP stdio example and removal steps. MCP clients run outside the kernel; there is no automatic MCP or Skill registration in ROOT.
+See the [hands-on guide to custom tools, Agent Skills and MCP](toolbox/TOOLS.md) for a disposable workbench, broker permissions, a local MCP stdio example and removal steps. MCP clients run outside the kernel; there is no automatic MCP or Skill registration in ROOT.
 
 External CLI examples in the generated config are disabled. Enable a harness only after testing its installed version, authentication and JSON output. A minimal offline worker profile in `kernel.toml` looks like this.
 

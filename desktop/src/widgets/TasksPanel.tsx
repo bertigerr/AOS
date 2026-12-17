@@ -12,12 +12,12 @@ import {
 
 const STATUS_LABELS: Record<TaskStatus, string> = {
   inbox: 'Inbox',
-  todo: 'К работе',
-  in_progress: 'В работе',
-  blocked: 'Блок',
-  review: 'Ревью',
-  done: 'Готово',
-  cancelled: 'Отмена',
+  todo: 'To Do',
+  in_progress: 'In Progress',
+  blocked: 'Blocked',
+  review: 'Review',
+  done: 'Done',
+  cancelled: 'Cancelled',
 };
 
 const SUB_NEXT: Record<SubtaskStatus, SubtaskStatus> = {
@@ -31,7 +31,7 @@ const SUB_NEXT: Record<SubtaskStatus, SubtaskStatus> = {
 
 function shortTime(ts: string): string {
   const d = new Date(ts);
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('ru-RU', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'});
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('en-GB', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'});
 }
 
 type Props = {
@@ -152,7 +152,7 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
       setNewSlices('');
       setShowNewTask(false);
       onSelectTask(created.id);
-    }, 'Задача создана.');
+    }, 'Task created.');
   }
 
   async function handleConnectRepo(e: FormEvent) {
@@ -165,14 +165,14 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
       setShowConnectRepo(false);
       setSpaceFilter(`team:${link.repo_id}`);
       setNewSpace(`team:${link.repo_id}`);
-    }, 'Общее репо подключено (ветка aos/tasks, кодовые ветки не затронуты).');
+    }, 'Shared repo connected (aos/tasks branch; code branches untouched).');
   }
 
   async function handleSync(repoId: string) {
     await runAction(async () => {
       const rep = await syncTeamRepo(repoId, true);
-      const conflictNote = rep.claim_conflicts ? ` · ⚠ конфликтов захвата: ${rep.claim_conflicts}` : '';
-      setNotice(`Синк ${rep.repo_id} (${rep.branch}): ${rep.message} · задач: ${rep.task_count}${conflictNote}`);
+      const conflictNote = rep.claim_conflicts ? ` · ⚠ claim conflicts: ${rep.claim_conflicts}` : '';
+      setNotice(`Synced ${rep.repo_id} (${rep.branch}): ${rep.message} · tasks: ${rep.task_count}${conflictNote}`);
     });
   }
 
@@ -187,16 +187,16 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
       const logs = d.linked_pilot_log.map(l => `- [${l.kind}] ${l.title}: ${l.body}`).join('\n');
       if (sendToEntity) {
         onSendToChat(
-          `Помоги собрать короткий, чистый Handoff для коллеги по задаче "${task.title}" (${task.id}).\n` +
-          `Мои закрытые куски:\n${doneMine || '(нет)'}\n` +
-          `Мои куски в работе:\n${openMine || '(нет)'}\n` +
-          `Ветка/коммиты: ${d.repo.code_branch || '—'} ${commits ? `(${commits})` : ''}\n` +
-          `Связанные записи PILOT LOG:\n${logs || '(нет)'}\n\n` +
-          `Сделай структуру: 1) Что готово, 2) Что изменилось на стыке, 3) Что разблокировано, 4) Открытые вопросы (без секретов и личных путей).`
+          `Help me draft a concise, clean Handoff for a teammate on task "${task.title}" (${task.id}).\n` +
+          `My completed slices:\n${doneMine || '(none)'}\n` +
+          `My open slices:\n${openMine || '(none)'}\n` +
+          `Branch/commits: ${d.repo.code_branch || '—'} ${commits ? `(${commits})` : ''}\n` +
+          `Linked PILOT LOG entries:\n${logs || '(none)'}\n\n` +
+          `Structure it as: 1) What is done, 2) Interface/integration changes, 3) What is unblocked, 4) Open questions (no secrets or private paths).`
         );
       } else {
-        setHoSummary(doneMine ? `Закрыты куски:\n${doneMine}` : `Обновление по задаче ${task.title}`);
-        setHoChanged(commits ? `Ветка ${d.repo.code_branch || ''}: ${commits}` : '');
+        setHoSummary(doneMine ? `Completed slices:\n${doneMine}` : `Update on ${task.title}`);
+        setHoChanged(commits ? `Branch ${d.repo.code_branch || ''}: ${commits}` : '');
         setHoUnblocked('');
         setHoQuestion('');
         setShowHandoff(true);
@@ -223,15 +223,15 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
       setHoUnblocked('');
       setHoQuestion('');
       setShowHandoff(false);
-    }, 'Эстафета (Handoff) опубликована в задачу.');
+    }, 'Handoff posted to task.');
   }
 
   return (
     <div className="ws-panel tasks-panel">
       <div className="ws-toolbar">
-        <div className="ws-chips" role="tablist" aria-label="Пространства задач">
+        <div className="ws-chips" role="tablist" aria-label="Task spaces">
           <button type="button" className={spaceFilter === 'all' ? 'active' : ''} onClick={() => setSpaceFilter('all')}>
-            Все
+            All
           </button>
           <button type="button" className={spaceFilter === 'solo' ? 'active' : ''} onClick={() => { setSpaceFilter('solo'); setNewSpace('solo'); }}>
             Solo
@@ -255,14 +255,14 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
         <div className="ws-toolbar-right">
           {activeRepoId && (
             <button type="button" className="ws-btn" disabled={busy} onClick={() => void handleSync(activeRepoId)}>
-              <RefreshCw size={13}/> Синк {activeRepoId}
+              <RefreshCw size={13}/> Sync {activeRepoId}
             </button>
           )}
           <button type="button" className="ws-btn" onClick={() => setShowConnectRepo(v => !v)}>
-            <FolderGit2 size={13}/> Репо
+            <FolderGit2 size={13}/> Repo
           </button>
           <button type="button" className="ws-btn primary" onClick={() => setShowNewTask(v => !v)}>
-            <Plus size={14}/> Задача
+            <Plus size={14}/> Task
           </button>
         </div>
       </div>
@@ -272,26 +272,26 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
 
       {showConnectRepo && (
         <form className="ws-form-card" onSubmit={e => void handleConnectRepo(e)}>
-          <div className="ws-form-title"><GitBranch size={13}/> Подключить общее Git-репо команды (ветка <code>aos/tasks</code>)</div>
+          <div className="ws-form-title"><GitBranch size={13}/> Connect a shared team Git repo (<code>aos/tasks</code> branch)</div>
           <div className="ws-form-row">
             <input
-              aria-label="Путь к локальному Git-репозиторию"
-              placeholder="/путь/к/общему-репо"
+              aria-label="Path to local Git repository"
+              placeholder="/path/to/shared-repo"
               value={repoPath}
               onChange={e => setRepoPath(e.target.value)}
               required
             />
             <input
-              aria-label="Короткий ID проекта (опционально)"
-              placeholder="ID проекта (например, evi)"
+              aria-label="Short project ID (optional)"
+              placeholder="Project ID (e.g. aos)"
               value={repoIdInput}
               onChange={e => setRepoIdInput(e.target.value)}
             />
           </div>
-          <small>Создаётся изолированный worktree на служебной ветке <code>aos/tasks</code>; ваши ветки кода не затрагиваются.</small>
+          <small>Creates an isolated worktree on the orphan <code>aos/tasks</code> branch; your code branches are never touched.</small>
           <div className="ws-form-actions">
-            <button type="button" className="ws-btn" onClick={() => setShowConnectRepo(false)}>Отмена</button>
-            <button type="submit" className="ws-btn primary" disabled={busy || !repoPath.trim()}>Подключить</button>
+            <button type="button" className="ws-btn" onClick={() => setShowConnectRepo(false)}>Cancel</button>
+            <button type="submit" className="ws-btn primary" disabled={busy || !repoPath.trim()}>Connect</button>
           </div>
         </form>
       )}
@@ -299,38 +299,38 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
       {showNewTask && (
         <form className="ws-form-card" onSubmit={e => void handleCreateTask(e)}>
           <div className="ws-form-row">
-            <select aria-label="Пространство задачи" value={newSpace} onChange={e => setNewSpace(e.target.value)}>
-              <option value="solo">Solo (личная)</option>
+            <select aria-label="Task space" value={newSpace} onChange={e => setNewSpace(e.target.value)}>
+              <option value="solo">Solo (personal)</option>
               {repos.map(r => <option key={r.repo_id} value={`team:${r.repo_id}`}>Team: {r.repo_id}</option>)}
             </select>
-            <select aria-label="Приоритет" value={newPrio} onChange={e => setNewPrio(e.target.value as TaskPriority)}>
+            <select aria-label="Priority" value={newPrio} onChange={e => setNewPrio(e.target.value as TaskPriority)}>
               {(['P0', 'P1', 'P2', 'P3'] as TaskPriority[]).map(p => <option key={p} value={p}>{p}</option>)}
             </select>
             <input
-              aria-label="Название задачи"
-              placeholder="Общая цель / название задачи…"
+              aria-label="Task title"
+              placeholder="Goal / task title…"
               value={newTitle}
               onChange={e => setNewTitle(e.target.value)}
               required
             />
           </div>
           <textarea
-            aria-label="Описание задачи"
-            placeholder="Контекст, критерий готовности (опционально)…"
+            aria-label="Task description"
+            placeholder="Context and acceptance criteria (optional)…"
             value={newDesc}
             onChange={e => setNewDesc(e.target.value)}
             rows={2}
           />
           <textarea
-            aria-label="Куски работы (подзадачи)"
-            placeholder={"Сразу поделить на куски (по строке на кусок, можно указать @владелец):\nБэкенд API @alice\nВерстка экрана @bob\nПроверка сборки"}
+            aria-label="Work slices (subtasks)"
+            placeholder={"Split into slices right away (one per line, optional @owner):\nBackend API @alice\nScreen layout @bob\nBuild verification"}
             value={newSlices}
             onChange={e => setNewSlices(e.target.value)}
             rows={3}
           />
           <div className="ws-form-actions">
-            <button type="button" className="ws-btn" onClick={() => setShowNewTask(false)}>Отмена</button>
-            <button type="submit" className="ws-btn primary" disabled={busy || !newTitle.trim()}>Создать задачу</button>
+            <button type="button" className="ws-btn" onClick={() => setShowNewTask(false)}>Cancel</button>
+            <button type="submit" className="ws-btn primary" disabled={busy || !newTitle.trim()}>Create task</button>
           </div>
         </form>
       )}
@@ -339,14 +339,14 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
         <div className="tasks-rail">
           <div className="tasks-rail-filters">
             <button type="button" className={sliceFilter === 'all' ? 'active' : ''} onClick={() => setSliceFilter('all')}>
-              Все ({visibleTasks.length})
+              All ({visibleTasks.length})
             </button>
             <button type="button" className={sliceFilter === 'unassigned' ? 'active' : ''} onClick={() => setSliceFilter('unassigned')}>
-              Есть свободные куски
+              Unassigned slices
             </button>
             <label className="closed-toggle">
               <input type="checkbox" checked={showClosed} onChange={e => setShowClosed(e.target.checked)}/>
-              <span>Закрытые</span>
+              <span>Closed</span>
             </label>
           </div>
 
@@ -354,8 +354,8 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
             {!visibleTasks.length && (
               <div className="ws-empty compact">
                 <CheckSquare size={22}/>
-                <strong>Нет задач</strong>
-                <small>Создайте личную (Solo) или общую командную задачу в вашем репо.</small>
+                <strong>No tasks</strong>
+                <small>Create a personal (Solo) task or a shared team task in a connected repo.</small>
               </div>
             )}
             {visibleTasks.map(t => {
@@ -373,13 +373,13 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                     <span className={`space-tag ${t.space.startsWith('team:') ? 'team' : 'solo'}`}>
                       {t.space === 'solo' ? 'SOLO' : t.space.replace('team:', 'TEAM:')}
                     </span>
-                    {hasConflict && <span className="conflict-tag"><AlertTriangle size={11}/> СПОР</span>}
+                    {hasConflict && <span className="conflict-tag"><AlertTriangle size={11}/> CONFLICT</span>}
                     {t.unread_count > 0 && <span className="unread-dot">+{t.unread_count}</span>}
                   </div>
                   <strong>{t.title}</strong>
                   <div className="task-row-meta">
                     <span>{STATUS_LABELS[t.status]}</span>
-                    {t.subtasks.length > 0 && <span>Куски {doneSub}/{t.subtasks.length}</span>}
+                    {t.subtasks.length > 0 && <span>Slices {doneSub}/{t.subtasks.length}</span>}
                     {t.participants.length > 1 && <span><Users size={11}/> {t.participants.join(', ')}</span>}
                   </div>
                 </button>
@@ -392,8 +392,8 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
           {!activeTask ? (
             <div className="ws-empty">
               <Users size={26}/>
-              <strong>Выберите задачу или создайте новую</strong>
-              <small>В командном режиме общую задачу можно поделить на куски с коллегой и синхронизировать через ветку <code>aos/tasks</code>.</small>
+              <strong>Select a task or create a new one</strong>
+              <small>In team mode, split shared tasks into slices and sync cleanly through the <code>aos/tasks</code> branch.</small>
             </div>
           ) : (
             <>
@@ -414,7 +414,7 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                 </div>
                 <div className="workbench-controls">
                   <select
-                    aria-label="Статус задачи"
+                    aria-label="Task status"
                     value={activeTask.status}
                     onChange={e => void runAction(() => setWorkspaceTaskStatus(activeTask.id, e.target.value as TaskStatus).then(() => {}))}
                   >
@@ -425,17 +425,17 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                   <button
                     type="button"
                     className="ws-btn"
-                    title="Попросить Entity разбить или обсудить задачу"
+                    title="Ask Entity to split or discuss this task"
                     onClick={() => onSendToChat(
-                      `Давай поработаем над задачей "${activeTask.title}" (${activeTask.id}, ${activeTask.space}).\n` +
-                      (activeTask.description ? `Описание: ${activeTask.description}\n` : '') +
+                      `Let’s work on task "${activeTask.title}" (${activeTask.id}, ${activeTask.space}).\n` +
+                      (activeTask.description ? `Description: ${activeTask.description}\n` : '') +
                       (activeTask.subtasks.length
-                        ? `Текущие куски:\n${activeTask.subtasks.map(s => `- [${s.status}] ${s.title} (${s.owner || 'свободно'})`).join('\n')}\n`
-                        : 'Пока без разбиения на куски.\n') +
-                      `\nПомоги определить следующие шаги или разделить работу на независимые куски.`
+                        ? `Current slices:\n${activeTask.subtasks.map(s => `- [${s.status}] ${s.title} (${s.owner || 'unassigned'})`).join('\n')}\n`
+                        : 'No slices yet.\n') +
+                      `\nHelp me define the next steps or split this work into independent slices.`
                     )}
                   >
-                    <Sparkles size={13}/> С Entity
+                    <Sparkles size={13}/> With Entity
                   </button>
                 </div>
               </div>
@@ -443,7 +443,7 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
               {activeTask.space === 'solo' && repos.length > 0 && (
                 <div className="share-strip">
                   <Share2 size={13}/>
-                  <span>Поделиться с коллегой в репо:</span>
+                  <span>Share with teammates in repo:</span>
                   <select value={shareTarget || repos[0].repo_id} onChange={e => setShareTarget(e.target.value)}>
                     {repos.map(r => <option key={r.repo_id} value={r.repo_id}>{r.repo_id} ({r.branch})</option>)}
                   </select>
@@ -454,9 +454,9 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                     onClick={() => void runAction(async () => {
                       const target = shareTarget || repos[0].repo_id;
                       await shareTaskToRepo(activeTask.id, target);
-                    }, 'Задача перенесена в общее репо (секреты проверены).')}
+                    }, 'Task moved to shared repo (scrubbed for secrets).')}
                   >
-                    В общее репо
+                    Share to repo
                   </button>
                 </div>
               )}
@@ -464,7 +464,7 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
               {/* Subtask slices */}
               <section className="wb-section">
                 <div className="wb-sec-head">
-                  <h4>КУСКИ РАБОТЫ / ДЕЛЕНИЕ ({activeTask.subtasks.filter(s => s.status === 'done').length}/{activeTask.subtasks.length})</h4>
+                  <h4>WORK SLICES ({activeTask.subtasks.filter(s => s.status === 'done').length}/{activeTask.subtasks.length})</h4>
                 </div>
                 <div className="slice-list">
                   {activeTask.subtasks.map(st => (
@@ -472,7 +472,7 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                       <button
                         type="button"
                         className={`slice-check ${st.status}`}
-                        title={`Статус: ${st.status} (нажмите для смены)`}
+                        title={`Status: ${st.status} (click to cycle)`}
                         onClick={() => void runAction(() => setSubtaskStatus(activeTask.id, st.id, SUB_NEXT[st.status]).then(() => {}))}
                       >
                         {st.status === 'done' ? <Check size={12}/> : st.status === 'in_progress' ? '▶' : ''}
@@ -480,31 +480,31 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                       <div className="slice-body">
                         <div className="slice-title">
                           <span>{st.title}</span>
-                          {st.blocked_by.length > 0 && <small className="dep-tag">ждёт: {st.blocked_by.join(', ')}</small>}
+                          {st.blocked_by.length > 0 && <small className="dep-tag">blocked by: {st.blocked_by.join(', ')}</small>}
                         </div>
                         {st.claim_conflict.length > 0 && (
                           <div className="slice-conflict">
-                            <AlertTriangle size={12}/> Одновременный захват: {st.claim_conflict.join(' и ')} — выберите одного владельца.
+                            <AlertTriangle size={12}/> Concurrent claim: {st.claim_conflict.join(' and ')} — choose one owner.
                           </div>
                         )}
                       </div>
                       <div className="slice-owner-box">
                         <span className={`owner-pill ${st.owner ? 'owned' : 'free'}`}>
-                          {st.owner || 'СВОБОДНО'}
+                          {st.owner || 'UNASSIGNED'}
                         </span>
                         <button
                           type="button"
                           className="mini-action"
                           onClick={() => void runAction(() => claimSubtask(activeTask.id, st.id).then(() => {}))}
                         >
-                          Взять
+                          Claim
                         </button>
                         <button
                           type="button"
                           className="mini-action"
                           onClick={() => { setReassignFor(reassignFor === st.id ? null : st.id); setReassignOwner(st.owner); }}
                         >
-                          Передать
+                          Assign
                         </button>
                       </div>
                       {reassignFor === st.id && (
@@ -519,16 +519,16 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                           }}
                         >
                           <input
-                            placeholder="имя коллеги (или пусто = освободить)"
+                            placeholder="teammate name (blank = unassign)"
                             value={reassignOwner}
                             onChange={e => setReassignOwner(e.target.value)}
                           />
-                          <button type="submit" className="ws-btn primary">ОК</button>
+                          <button type="submit" className="ws-btn primary">OK</button>
                         </form>
                       )}
                     </div>
                   ))}
-                  {!activeTask.subtasks.length && <small className="wb-muted">Пока нет кусков — добавьте ниже или попросите Entity разбить задачу.</small>}
+                  {!activeTask.subtasks.length && <small className="wb-muted">No slices yet — add one below or ask Entity to split this task.</small>}
                 </div>
 
                 <form
@@ -544,15 +544,15 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                   }}
                 >
                   <input
-                    aria-label="Новый кусок работы"
-                    placeholder="Добавить кусок работы…"
+                    aria-label="New work slice"
+                    placeholder="Add a work slice…"
                     value={sliceTitle}
                     onChange={e => setSliceTitle(e.target.value)}
                   />
                   <input
                     className="owner-input"
-                    aria-label="Владелец куска"
-                    placeholder="кто (пусто=свободно)"
+                    aria-label="Slice owner"
+                    placeholder="owner (blank = open)"
                     value={sliceOwner}
                     onChange={e => setSliceOwner(e.target.value)}
                   />
@@ -563,9 +563,9 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
               {/* Decisions & Code Refs */}
               <section className="wb-section">
                 <div className="wb-sec-head">
-                  <h4>РЕШЕНИЯ И ССЫЛКИ НА КОД</h4>
+                  <h4>DECISIONS &amp; CODE REFS</h4>
                   <button type="button" className="mini-action" onClick={() => setShowRefForm(v => !v)}>
-                    <GitBranch size={12}/> + Ссылка на код
+                    <GitBranch size={12}/> + Code ref
                   </button>
                 </div>
                 {activeTask.decisions.map(d => (
@@ -592,13 +592,13 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                     }}
                   >
                     <div className="ws-form-row">
-                      <input placeholder="ветка (feature/...)" value={refBranch} onChange={e => setRefBranch(e.target.value)}/>
-                      <input placeholder="относительный путь к файлу" value={refPath} onChange={e => setRefPath(e.target.value)}/>
-                      <input placeholder="пояснение" value={refNote} onChange={e => setRefNote(e.target.value)}/>
+                      <input placeholder="branch (feature/...)" value={refBranch} onChange={e => setRefBranch(e.target.value)}/>
+                      <input placeholder="relative file path" value={refPath} onChange={e => setRefPath(e.target.value)}/>
+                      <input placeholder="note" value={refNote} onChange={e => setRefNote(e.target.value)}/>
                     </div>
                     <div className="ws-form-actions">
-                      <button type="button" className="ws-btn" onClick={() => setShowRefForm(false)}>Отмена</button>
-                      <button type="submit" className="ws-btn primary" disabled={busy}>Прикрепить</button>
+                      <button type="button" className="ws-btn" onClick={() => setShowRefForm(false)}>Cancel</button>
+                      <button type="submit" className="ws-btn primary" disabled={busy}>Attach</button>
                     </div>
                   </form>
                 )}
@@ -614,40 +614,40 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                   }}
                 >
                   <input
-                    aria-label="Зафиксировать решение"
-                    placeholder="Зафиксировать общее решение по задаче…"
+                    aria-label="Record decision"
+                    placeholder="Record a shared decision for this task…"
                     value={decisionText}
                     onChange={e => setDecisionText(e.target.value)}
                   />
-                  <button type="submit" className="ws-btn" disabled={busy || !decisionText.trim()}>Зафиксировать</button>
+                  <button type="submit" className="ws-btn" disabled={busy || !decisionText.trim()}>Record</button>
                 </form>
               </section>
 
               {/* Handoffs & Team Comments */}
               <section className="wb-section">
                 <div className="wb-sec-head">
-                  <h4>ЭСТАФЕТА (HANDOFF) И КОММЕНТАРИИ</h4>
+                  <h4>HANDOFFS &amp; COMMENTS</h4>
                   <div className="wb-sec-actions">
                     <button type="button" className="mini-action accent" disabled={busy} onClick={() => void handleDraftHandoff(activeTask, true)}>
-                      <Sparkles size={12}/> Черновик через Entity
+                      <Sparkles size={12}/> Draft with Entity
                     </button>
                     <button type="button" className="mini-action" disabled={busy} onClick={() => void handleDraftHandoff(activeTask, false)}>
-                      <Send size={12}/> Опубликовать Handoff
+                      <Send size={12}/> Post Handoff
                     </button>
                   </div>
                 </div>
 
                 {showHandoff && (
                   <form className="ws-form-card inline" onSubmit={e => void handlePostHandoff(e)}>
-                    <textarea placeholder="Что сделано (итог для коллеги)…" value={hoSummary} onChange={e => setHoSummary(e.target.value)} rows={2} required/>
+                    <textarea placeholder="Summary for your teammate…" value={hoSummary} onChange={e => setHoSummary(e.target.value)} rows={2} required/>
                     <div className="ws-form-row">
-                      <input placeholder="Что изменилось на стыке" value={hoChanged} onChange={e => setHoChanged(e.target.value)}/>
-                      <input placeholder="Что разблокировано" value={hoUnblocked} onChange={e => setHoUnblocked(e.target.value)}/>
+                      <input placeholder="Interface / integration changes" value={hoChanged} onChange={e => setHoChanged(e.target.value)}/>
+                      <input placeholder="What is now unblocked" value={hoUnblocked} onChange={e => setHoUnblocked(e.target.value)}/>
                     </div>
-                    <input placeholder="Открытый вопрос коллеге (опционально)" value={hoQuestion} onChange={e => setHoQuestion(e.target.value)}/>
+                    <input placeholder="Open question for teammate (optional)" value={hoQuestion} onChange={e => setHoQuestion(e.target.value)}/>
                     <div className="ws-form-actions">
-                      <button type="button" className="ws-btn" onClick={() => setShowHandoff(false)}>Отмена</button>
-                      <button type="submit" className="ws-btn primary" disabled={busy || !hoSummary.trim()}>Опубликовать</button>
+                      <button type="button" className="ws-btn" onClick={() => setShowHandoff(false)}>Cancel</button>
+                      <button type="submit" className="ws-btn primary" disabled={busy || !hoSummary.trim()}>Post</button>
                     </div>
                   </form>
                 )}
@@ -661,21 +661,21 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                         type="button"
                         className="mini-action"
                         onClick={() => onSendToChat(
-                          `Подхвати Handoff от ${h.actor} по задаче "${activeTask.title}" (${activeTask.id}):\n` +
-                          `Итог: ${h.summary}\n` +
-                          (h.changed ? `Изменения: ${h.changed}\n` : '') +
-                          (h.unblocked ? `Разблокировано: ${h.unblocked}\n` : '') +
-                          (h.question ? `Вопрос: ${h.question}\n` : '') +
-                          `\nЧто мне проверить или сделать дальше по моему куску?`
+                          `Pick up this Handoff from ${h.actor} on task "${activeTask.title}" (${activeTask.id}):\n` +
+                          `Summary: ${h.summary}\n` +
+                          (h.changed ? `Changes: ${h.changed}\n` : '') +
+                          (h.unblocked ? `Unblocked: ${h.unblocked}\n` : '') +
+                          (h.question ? `Question: ${h.question}\n` : '') +
+                          `\nWhat should I check or do next on my slice?`
                         )}
                       >
-                        <MessageSquare size={11}/> В чат Entity
+                        <MessageSquare size={11}/> To Entity chat
                       </button>
                     </div>
                     <p>{h.summary}</p>
-                    {h.changed && <small><b>Стык:</b> {h.changed}</small>}
-                    {h.unblocked && <small><b>Разблокировано:</b> {h.unblocked}</small>}
-                    {h.question && <small><b>Вопрос:</b> {h.question}</small>}
+                    {h.changed && <small><b>Changed:</b> {h.changed}</small>}
+                    {h.unblocked && <small><b>Unblocked:</b> {h.unblocked}</small>}
+                    {h.question && <small><b>Question:</b> {h.question}</small>}
                   </div>
                 ))}
 
@@ -697,8 +697,8 @@ export function TasksPanel({tasks, repos, selectedTaskId, onSelectTask, onRefres
                   }}
                 >
                   <input
-                    aria-label="Комментарий к задаче"
-                    placeholder="Короткий комментарий коллеге…"
+                    aria-label="Task comment"
+                    placeholder="Short comment for your teammate…"
                     value={commentBody}
                     onChange={e => setCommentBody(e.target.value)}
                   />

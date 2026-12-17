@@ -1,12 +1,12 @@
-# Приём `/bug` без VPS
+# Serverless `/bug` inbox (no VPS)
 
-Пользователь отправляет отчёт в Cloudflare Worker. Worker создаёт Issue в отдельном приватном репозитории и возвращает номер. Аккаунты GitHub и Cloudflare нужны только владельцу. Описание и диагностику обрабатывают оба сервиса. Не отправляйте секреты.
+Users send reports to a Cloudflare Worker. The Worker creates an issue in a separate private GitHub repository and returns the issue number. Only the operator needs GitHub and Cloudflare accounts. Both services process the description and diagnostics. Do not submit secrets.
 
-## Один раз для владельца
+## One-time operator setup
 
-1. Создайте **отдельный private** репозиторий GitHub с включёнными Issues, без автоматизаций на входящих заявках. Не меняйте видимость на public: это раскроет старые отчёты.
-2. Создайте [fine-grained token](https://github.com/settings/personal-access-tokens/new) с ограниченным сроком действия. Выберите **Only select repositories** → только этот репозиторий. Права: **Issues: Read and write**, **Metadata: Read-only**. Не передавайте токен пользователям и не записывайте в файлы проекта.
-3. Создайте аккаунт Cloudflare и выберите поддомен `workers.dev` в Workers & Pages. Нужен Node.js 22 с npm. Из корня проекта:
+1. Create a **separate private** GitHub repository with Issues enabled and no automations triggered on incoming issues. Never switch it to public: that would expose past reports.
+2. Create an expiring [fine-grained token](https://github.com/settings/personal-access-tokens/new). Choose **Only select repositories** → only this repository. Permissions: **Issues: Read and write**, **Metadata: Read-only**. Never share the token with users or commit it to repository files.
+3. Create a Cloudflare account and choose a `workers.dev` subdomain in Workers & Pages. Requires Node.js 22 with npm. From the repository root:
 
 ```sh
 cd deploy/bug-inbox
@@ -14,26 +14,26 @@ node --test worker.test.mjs
 npx wrangler@4 login
 npx wrangler@4 deploy
 npx wrangler@4 secret put GITHUB_REPO
-# В приглашении введите OWNER/REPO без https:// и без .git
+# At the prompt, enter OWNER/REPO without https:// or .git
 npx wrangler@4 secret put GITHUB_TOKEN
-# В приглашении вставьте токен. Для замены повторите эту команду.
+# At the prompt, paste the token. Re-run this command to rotate it.
 ```
 
-До установки обоих секретов Worker не принимает отчёты. Нужен Wrangler ≥ 4.36.0. Если `namespace_id` 7319 уже используется в аккаунте, выберите свободное целое значение в `wrangler.json` до деплоя.
+The Worker rejects reports until both secrets are set. Requires Wrangler ≥ 4.36.0. If `namespace_id` 7319 is already used in your account, choose another free integer in `wrangler.json` before deploying.
 
-## Подключить клиент
+## Connect a client
 
-По умолчанию Entity использует приёмник проекта. Для своего приёмника возьмите URL из вывода `deploy`, добавьте `/bugs`. Установите переменную **до запуска** Entity в окружении каждого клиента. Для постоянной настройки добавьте export в профиль оболочки. Адрес публичный, токен клиенту не нужен.
+By default, Entity uses the project's inbox. To use your own, take the URL from `deploy` output and append `/bugs`. Set the environment variable **before launching** Entity in each client environment (or export it in your shell profile). The URL is public; clients never need a token.
 
 ```sh
 export AGENTOS_BUG_URL='https://entity-bug-inbox.YOUR-SUBDOMAIN.workers.dev/bugs'
-entity bug 'Тест приёмника'
+entity bug 'Inbox test'
 ```
 
-Проверьте, что номер в ответе совпал с новым Issue. В интерактивном чате используйте `/bug описание`, `/bug --logs описание` для добавления сводки запусков, `/bug --local описание` для черновика без отправки. `export AGENTOS_BUG_URL=''` отключает отправку для новых процессов, `unset AGENTOS_BUG_URL` возвращает адрес проекта. Автоотчёты требуют отдельного согласия в `/settings`. Одинаковые сбои увеличивают счётчик в заголовке открытого Issue; не переименовывайте его, если хотите продолжить группировку. Счётчик приблизительный при одновременных запросах.
+Verify that the returned issue number matches the newly created issue. In interactive chat, use `/bug description`, `/bug --logs description` to include recent run metadata, or `/bug --local description` for a local draft without sending. `export AGENTOS_BUG_URL=''` disables delivery for new processes; `unset AGENTOS_BUG_URL` restores the default project inbox. Automatic crash reports require separate opt-in in `/settings`. Repeated crashes increment the counter in the open issue title; keep the title unchanged to preserve grouping. Counts are approximate under concurrent requests.
 
-## Границы
+## Boundaries
 
-- Анонимный `POST /bugs`, только запись. До 64 КиБ, включая форматирование. Лимит 5 запросов за 60 секунд на IP приблизительный и действует отдельно в каждой точке Cloudflare. Он не исключает распределённый спам. Следите за квотами и сроком действия токена.
-- Входящие отчёты — недоверенный текст. Worker проверяет видимость до каждой записи, не публикует содержимое в ответе и не повторяет запрос при ошибке. Если подтверждение не пришло, проверьте Issues перед повтором.
-- Для остановки приёма отключите Worker и отзовите токен. Удаляйте ненужные отчёты по своей политике хранения.
+- Anonymous `POST /bugs`, write-only. Max 64 KiB including formatting. The 5 requests / 60s per-IP limit is approximate and enforced per Cloudflare edge location; it does not prevent distributed spam. Monitor quotas and token expiration.
+- Incoming reports are untrusted text. The Worker checks repository visibility before every write, never echoes report contents in responses, and never retries on error. If delivery is unconfirmed, check Issues before resending.
+- To stop receiving reports, disable the Worker and revoke the token. Delete old reports according to your own retention policy.

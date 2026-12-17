@@ -322,6 +322,11 @@ def _snapshot(
     messages: list[dict[str, object]] = []
     for m in db.recent_ui_log(120):
         chan = _normalize_channel(m.channel)
+        if m.channel == "intro":
+            # The acquaintance prompt is internal: only the greeting reply is user-visible.
+            if m.sender != "assistant":
+                continue
+            chan = "cli"
         if chan is not None and m.sender in {"user", "assistant"}:
             messages.append(
                 {

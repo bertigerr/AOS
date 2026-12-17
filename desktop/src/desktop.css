@@ -939,3 +939,67 @@
   font-size: 11px;
   color: #64748b;
 }
+
+.lg-onboard-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lg-onboard-pick {
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.lg-onboard-pick.active {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.16);
+  color: #f8fafc;
+}
+
+.lg-onboard-field select {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: rgba(9, 13, 22, 0.7);
+  color: #f8fafc;
+  font: inherit;
+  font-size: 13.5px;
+  outline: none;
+}
+
+.lg-onboard-field select:focus {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.lg-onboard-review {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 13px;
+  color: #e2e8f0;
+}
+
+.lg-onboard-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+
+.lg-onboard-check input {
+  margin-top: 2px;
+  width: auto;
+}

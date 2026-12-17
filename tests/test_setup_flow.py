@@ -6,11 +6,20 @@ from typing import Any
 
 import pytest
 
+from test_procmgr import _ScriptedLLM
+from test_release import USAGE
+
 from entity.config import KernelConfig, init_agentos_home
 from entity.daemon import HomeRuntimeLock, KernelRuntime
+from entity.llm import LLMResponse
 from entity.model import LLMError
 from entity_adapters import setup_flow
-from entity_adapters.desktop import serve
+from entity_adapters.desktop import dispatch, serve
+
+
+def dispatch_snapshot(rt: KernelRuntime) -> list[dict[str, object]]:
+    snap = dispatch(rt, {'op': 'history'})
+    return snap['messages']  # type: ignore[return-value]
 
 ANTHROPIC_MODELS = json.dumps({
     'data': [
@@ -270,3 +279,68 @@ def test_desktop_pipe_releases_local_runtime_for_setup(tmp_path: Path,
     assert history2['telemetry']['model'] == 'claude-sonnet-5-5'
     assert saved2['connected'] is True
     assert saved2['model'] == 'claude-opus-4-5'
+
+
+def test_setup_state_flags_intro_and_intro_state_lists_options(tmp_path: Path) -> None:
+    home = tmp_path / 'home'
+    setup_flow.dispatch_setup(home, {'op': 'setup_state'})
+    # Fresh node: provider is not connected yet, but the acquaintance is pending.
+    state = setup_flow.dispatch_setup(home, _save_payload())
+    assert state['connected'] is True
+    assert state['intro_needed'] is True
+
+    intro = setup_flow.dispatch_setup(home, {'op': 'setup_intro_state'})
+    assert intro['needed'] is True
+    assert intro['identity'] == {}
+    assert intro['profile'] == {}
+    options = intro['options']
+    assert options['gender'] == ['Female', 'Male']
+    assert 'Programming' in options['goals']
+    assert isinstance(intro['crash'], dict)
+    assert intro['crash']['available'] == bool(setup_flow.inbox_url())
+
+
+def test_intro_save_saves_preferences_rotates_and_greets(tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv('AGENTOS_ROOT_API_KEY', raising=False)
+    home = init_agentos_home(tmp_path / 'home').home
+    setup_flow.dispatch_setup(home, _save_payload())
+    model = _ScriptedLLM([LLMResponse('hello from Luna', (), USAGE)])
+
+    res = setup_flow.dispatch_setup(home, {
+        'op': 'setup_intro_save',
+        'identity': {'gender': 'Female', 'name': 'Luna'},
+        'profile': {'nickname': 'Albert', 'address': 'Informal', 'occupation': 'Freelance',
+                    'goals': 'Work, Programming', 'style': 'Concise'},
+    }, llm=model)
+    assert res['greeting'] == 'hello from Luna'
+    assert res['identity']['name'] == 'Luna'
+    assert res['profile']['goals'] == 'Work, Programming'
+    assert len(model.requests) == 1
+
+    soul = (home / 'identity' / 'SOUL.md').read_text(encoding='utf-8')
+    user = (home / 'identity' / 'USER.md').read_text(encoding='utf-8')
+    assert 'Luna' in soul and 'Albert' in user
+    assert setup_flow.dispatch_setup(home, {'op': 'setup_state'})['intro_needed'] is False
+    assert setup_flow.dispatch_setup(home, {'op': 'setup_intro_state'})['needed'] is False
+
+    with KernelRuntime.open(home, owner='cli:chat') as rt:
+        assert rt.mmu.epoch_id == 2
+        messages = dispatch_snapshot(rt)
+    assert [m['role'] for m in messages] == ['assistant']
+    assert messages[0]['text'] == 'hello from Luna'
+
+
+def test_intro_save_rejects_unknown_option_and_skip_marks_node(tmp_path: Path) -> None:
+    home = init_agentos_home(tmp_path / 'home').home
+    setup_flow.dispatch_setup(home, _save_payload())
+    assert setup_flow.dispatch_setup(home, {
+        'op': 'setup_intro_save', 'identity': {'gender': 'Robot', 'name': 'Luna'}, 'profile': {},
+    }) == {'error': 'invalid'}
+    assert setup_flow.dispatch_setup(home, {
+        'op': 'setup_intro_save', 'identity': {'gender': 'Female', 'name': 'Ann-Marie'}, 'profile': {},
+    }) == {'error': 'invalid'}
+
+    skipped = setup_flow.dispatch_setup(home, {'op': 'setup_intro_skip'})
+    assert skipped['intro_needed'] is False
+    assert setup_flow.dispatch_setup(home, {'op': 'setup_intro_state'})['needed'] is False

@@ -8,6 +8,7 @@ other than the private bridge pipe.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import threading
 import uuid
@@ -23,10 +24,23 @@ from entity.config import (
     init_agentos_home,
     resolve_secret_ref,
 )
-from entity.daemon import HomeRuntimeLock, KernelRuntime, RuntimeBusyError
+from entity.daemon import ContextDenied, HomeRuntimeLock, KernelRuntime, RuntimeBusyError
 from entity.db import KernelDB
 from entity.model import LLMError
 from entity_adapters import http
+from entity_adapters.bug_report import crash_enabled, inbox_url, set_crash_enabled
+from entity_adapters.onboarding import (
+    ADDRESS,
+    GENDER,
+    GOALS,
+    GREETING,
+    SOUL,
+    STYLE,
+    USER,
+    WORK,
+    preferences,
+    save as save_preferences,
+)
 
 Transport = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
 
@@ -195,6 +209,19 @@ def _context_proof(cfg: KernelConfig) -> str:
     return f"{epoch}:{cfg.recipient()}"
 
 
+def _intro_pending(home: Path) -> bool:
+    """True while the node has no Entity identity and the operator has not skipped the brief."""
+    soul = home / "identity" / "SOUL.md"
+    if soul.is_file() and preferences(soul, SOUL):
+        return False
+    db_path = home / "runtime" / "kernel.sqlite"
+    if db_path.is_file():
+        with KernelDB(db_path, initialize=False) as db:
+            if db.get_meta("onboarding_skipped"):
+                return False
+    return True
+
+
 def _op_state(home: Path) -> dict[str, object]:
     if not (home / "kernel.toml").is_file():
         init_agentos_home(home)
@@ -214,6 +241,7 @@ def _op_state(home: Path) -> dict[str, object]:
         "model": root.model,
         "base_url": root.base_url,
         "context_held": False,
+        "intro_needed": _intro_pending(home),
     }
     if proof := _context_proof(cfg):
         out["context_held"] = True
@@ -371,8 +399,109 @@ def _op_chatgpt_finish(home: Path, payload: dict[str, Any]) -> dict[str, object]
     return _op_state(home)
 
 
+def _op_intro_state(home: Path) -> dict[str, object]:
+    if not (home / "kernel.toml").is_file():
+        init_agentos_home(home)
+    soul, user = home / "identity" / "SOUL.md", home / "identity" / "USER.md"
+    return {
+        "needed": _intro_pending(home),
+        "identity": preferences(soul, SOUL) if soul.is_file() else {},
+        "profile": preferences(user, USER) if user.is_file() else {},
+        "options": {
+            "gender": list(GENDER),
+            "address": list(ADDRESS),
+            "work": list(WORK),
+            "goals": list(GOALS),
+            "style": list(STYLE),
+        },
+        "crash": {"available": bool(inbox_url()), "enabled": crash_enabled(home)},
+    }
+
+
+def _clean_identity(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise SetupError("invalid")
+    gender = str(raw.get("gender") or "").strip()
+    name = str(raw.get("name") or "").strip()
+    if gender not in GENDER or not re.fullmatch(r"[A-Za-z][A-Za-z-]{0,7}", name) or name.endswith("-"):
+        raise SetupError("invalid")
+    return {"language": "EN", "gender": gender, "name": name}
+
+
+def _clean_goal_list(raw: object) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",")]
+    elif isinstance(raw, list):
+        items = [str(part).strip() for part in raw]
+    else:
+        raise SetupError("invalid")
+    goals = [item for item in items if item]
+    if any(goal not in GOALS for goal in goals):
+        raise SetupError("invalid")
+    return goals
+
+
+def _clean_profile(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise SetupError("invalid")
+    out: dict[str, str] = {}
+    nickname = str(raw.get("nickname") or "").strip()
+    if nickname:
+        if len(nickname) > 48 or not nickname.isprintable():
+            raise SetupError("invalid")
+        out["nickname"] = nickname
+    for field, allowed in (("address", ADDRESS), ("occupation", WORK), ("style", STYLE)):
+        value = str(raw.get(field) or "").strip()
+        if value:
+            if value not in allowed:
+                raise SetupError("invalid")
+            out[field] = value
+    goals = _clean_goal_list(raw.get("goals"))
+    if goals:
+        out["goals"] = ", ".join(goal for goal in GOALS if goal in goals)
+    return out
+
+
+def _op_intro_save(home: Path, payload: dict[str, Any], *, llm: Any = None) -> dict[str, object]:
+    identity = _clean_identity(payload.get("identity"))
+    profile = _clean_profile(payload.get("profile"))
+    crash = payload.get("crash")
+    if crash is not None and not isinstance(crash, bool):
+        raise SetupError("invalid")
+    if not (home / "kernel.toml").is_file():
+        init_agentos_home(home)
+    with KernelRuntime.open(home, llm=llm, owner="cli:chat") as rt:
+        soul, user = rt.config.home / "identity" / "SOUL.md", rt.config.home / "identity" / "USER.md"
+        old_identity, old_profile = preferences(soul, SOUL), preferences(user, USER)
+        if profile != old_profile or identity != old_identity:
+            rt.check_recipient()
+            if profile != old_profile or not old_profile:
+                save_preferences(user, USER, profile)
+            if identity != old_identity:
+                save_preferences(soul, SOUL, identity)
+            rt.mmu.rotate_epoch("", reason="identity_setup")
+        if isinstance(crash, bool) and inbox_url():
+            set_crash_enabled(rt.config.home, crash)
+        greeting = ""
+        try:
+            greeting = rt.handle_user_message(GREETING, channel="intro").reply_text
+        except (LLMError, ValueError):
+            greeting = ""
+    return {"greeting": greeting, "identity": identity, "profile": profile, "intro_needed": False}
+
+
+def _op_intro_skip(home: Path) -> dict[str, object]:
+    if not (home / "kernel.toml").is_file():
+        init_agentos_home(home)
+    with KernelDB(home / "runtime" / "kernel.sqlite", initialize=False) as db:
+        db.set_meta("onboarding_skipped", "1")
+    return _op_state(home)
+
+
 def dispatch_setup(home: Path, payload: dict[str, Any], *,
-                   transport: Transport | None = None) -> dict[str, object]:
+                   transport: Transport | None = None, llm: Any = None) -> dict[str, object]:
     """Handle one `setup_*` bridge op. Unknown ops and bad input map to short error codes."""
     send = transport or http.stdlib_http_transport
     op = payload.get("op")
@@ -391,8 +520,16 @@ def dispatch_setup(home: Path, payload: dict[str, Any], *,
             return _op_chatgpt_poll(home, payload)
         if op == "setup_chatgpt_finish":
             return _op_chatgpt_finish(home, payload)
+        if op == "setup_intro_state":
+            return _op_intro_state(home)
+        if op == "setup_intro_save":
+            return _op_intro_save(home, payload, llm=llm)
+        if op == "setup_intro_skip":
+            return _op_intro_skip(home)
     except SetupError as exc:
         return {"error": exc.code}
+    except ContextDenied:
+        return {"error": "context"}
     except RuntimeBusyError:
         return {"error": "busy"}
     except OSError:

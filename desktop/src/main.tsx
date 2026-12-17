@@ -220,7 +220,9 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [setupChecked, setSetupChecked] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [needsIntro, setNeedsIntro] = useState(false);
   const [setupSkipped, setSetupSkipped] = useState(false);
+  const [forceSetup, setForceSetup] = useState(false);
 
   const feedRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -254,21 +256,27 @@ export function App() {
     [applySnapshot],
   );
 
-  // A node without a provider credential opens on the setup wizard instead of an empty chat.
-  useEffect(() => {
-    void (async () => {
-      try {
-        const state = await setupState();
-        setNeedsSetup(!state.connected);
-      } catch {
-        setNeedsSetup(false);
-      } finally {
-        setSetupChecked(true);
-      }
-    })();
+  // A node without a provider credential opens on the setup wizard; a connected node without an
+  // Entity identity opens on the acquaintance steps instead of an empty chat.
+  const refreshSetup = useCallback(async () => {
+    try {
+      const state = await setupState();
+      setNeedsSetup(!state.connected);
+      setNeedsIntro(Boolean(state.intro_needed) && state.connected);
+    } catch {
+      setNeedsSetup(false);
+      setNeedsIntro(false);
+    } finally {
+      setSetupChecked(true);
+    }
   }, []);
 
-  const onboardingOpen = setupChecked && needsSetup && !setupSkipped;
+  useEffect(() => {
+    void refreshSetup();
+  }, [refreshSetup]);
+
+  const setupWizard = needsSetup || forceSetup;
+  const onboardingOpen = setupChecked && (setupWizard || needsIntro) && !setupSkipped;
 
   // Opening the history holds the node lock, so it waits for the setup decision.
   useEffect(() => {
@@ -277,10 +285,10 @@ export function App() {
   }, [setupChecked, onboardingOpen, load]);
 
   const finishSetup = useCallback(() => {
-    setNeedsSetup(false);
     setSetupSkipped(false);
-    void load(false);
-  }, [load]);
+    setForceSetup(false);
+    void refreshSetup();
+  }, [refreshSetup]);
 
   // Background polling for live Telegram sync and status updates
   useEffect(() => {
@@ -427,7 +435,12 @@ export function App() {
     return (
       <div className="lg-shell">
         <Backdrop />
-        <Onboarding onDone={finishSetup} onSkip={() => setSetupSkipped(true)} />
+        <Onboarding
+          key={setupWizard ? 'setup' : 'intro'}
+          initialStep={setupWizard ? 'method' : 'intro-identity'}
+          onDone={finishSetup}
+          onSkip={() => setSetupSkipped(true)}
+        />
         <GlassToaster gather={false} title="Esquadra" />
       </div>
     );
@@ -467,7 +480,7 @@ export function App() {
             className="w-8 !px-0"
             onClick={() => {
               setSetupSkipped(false);
-              setNeedsSetup(true);
+              setForceSetup(true);
             }}
             disabled={sessionBusy}
             aria-label="Open provider setup"

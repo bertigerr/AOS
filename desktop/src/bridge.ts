@@ -116,8 +116,23 @@ export type SetupState = {
   model: string;
   base_url: string;
   context_held: boolean;
+  intro_needed: boolean;
   proof?: string;
   error?: string;
+};
+
+export type IntroState = {
+  needed: boolean;
+  identity: Record<string, string>;
+  profile: Record<string, string>;
+  options: {
+    gender: string[];
+    address: string[];
+    work: string[];
+    goals: string[];
+    style: string[];
+  };
+  crash: {available: boolean; enabled: boolean};
 };
 
 export type SetupModelsResult = {protocol?: string; models?: SetupModel[]; error?: string};
@@ -181,6 +196,22 @@ export function setupChatgptPoll(): Promise<SetupChatgptPoll> {
 
 export function setupChatgptFinish(model: string): Promise<SetupState> {
   return call<SetupState>('setup_chatgpt_finish', {model});
+}
+
+export function setupIntroState(): Promise<IntroState> {
+  return call<IntroState>('setup_intro_state');
+}
+
+export function setupIntroSave(args: {
+  identity: {gender: string; name: string};
+  profile: Record<string, string | string[]>;
+  crash: boolean | null;
+}): Promise<{greeting: string; identity: Record<string, string>; profile: Record<string, string>}> {
+  return call('setup_intro_save', args);
+}
+
+export function setupIntroSkip(): Promise<SetupState> {
+  return call<SetupState>('setup_intro_skip');
 }
 
 export async function openExternal(url: string): Promise<void> {

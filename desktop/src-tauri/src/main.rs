@@ -164,8 +164,9 @@ impl Drop for Bridge {
 static SESSION: Mutex<Option<Bridge>> = Mutex::new(None);
 
 async fn call_session(request: Value) -> Result<Value, &'static str> {
+// A second IPC call waits for the first one instead of reporting a false "another terminal" busy.
     tauri::async_runtime::spawn_blocking(move || {
-        let mut session = SESSION.try_lock().map_err(|_| "busy")?;
+        let mut session = SESSION.lock().map_err(|_| "runtime")?;
         if session.is_none() {
             *session = Some(Bridge::open("entity_adapters.desktop").map_err(|_| "runtime")?);
         }
@@ -256,6 +257,27 @@ async fn setup_chatgpt_finish(model: String) -> Result<Value, &'static str> {
     call_session(json!({"op":"setup_chatgpt_finish", "model":model})).await
 }
 
+#[tauri::command]
+async fn setup_intro_state() -> Result<Value, &'static str> {
+    call_session(json!({"op":"setup_intro_state"})).await
+}
+
+#[tauri::command]
+async fn setup_intro_save(identity: Value, profile: Value, crash: Option<bool>) -> Result<Value, &'static str> {
+    if identity.to_string().len() > 512 || profile.to_string().len() > 1024 {
+        return Err("invalid");
+    }
+    call_session(json!({
+        "op":"setup_intro_save", "identity":identity, "profile":profile, "crash":crash
+    }))
+    .await
+}
+
+#[tauri::command]
+async fn setup_intro_skip() -> Result<Value, &'static str> {
+    call_session(json!({"op":"setup_intro_skip"})).await
+}
+
 /// Open the one-time local ChatGPT sign-in launch URL in the system browser.
 #[tauri::command]
 fn open_url(url: String) -> Result<(), &'static str> {
@@ -291,6 +313,9 @@ fn main() {
             setup_chatgpt_start,
             setup_chatgpt_poll,
             setup_chatgpt_finish,
+            setup_intro_state,
+            setup_intro_save,
+            setup_intro_skip,
             open_url
         ])
         .run(tauri::generate_context!())

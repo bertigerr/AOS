@@ -1,6 +1,7 @@
 import {FormEvent, ReactNode, useCallback, useEffect, useRef, useState} from 'react';
 import {ArrowLeft, KeyRound, Loader2, LogIn, RefreshCw} from 'lucide-react';
 import {
+  IntroState,
   SetupModel,
   SetupState,
   openExternal,
@@ -9,6 +10,9 @@ import {
   setupChatgptPoll,
   setupChatgptStart,
   setupErrorText,
+  setupIntroSave,
+  setupIntroSkip,
+  setupIntroState,
   setupModels,
   setupSave,
   setupState,
@@ -17,6 +21,7 @@ import {
 export type OnboardingProps = {
   onDone: () => void;
   onSkip: () => void;
+  initialStep?: Step;
 };
 
 type Step =
@@ -27,7 +32,10 @@ type Step =
   | 'api-model'
   | 'chatgpt'
   | 'chatgpt-model'
-  | 'context';
+  | 'context'
+  | 'intro-identity'
+  | 'intro-brief'
+  | 'intro-review';
 
 const STEP_LABELS: Record<Step, string> = {
   method: 'Connect',
@@ -38,7 +46,12 @@ const STEP_LABELS: Record<Step, string> = {
   chatgpt: 'ChatGPT',
   'chatgpt-model': 'Model',
   context: 'Approve',
+  'intro-identity': 'Name',
+  'intro-brief': 'About you',
+  'intro-review': 'Review',
 };
+
+const NAME_PATTERN = /^[A-Za-z][A-Za-z-]{0,7}$/;
 
 const PROVIDERS = [
   {key: 'anthropic', label: 'Anthropic (Claude)', hint: 'api.anthropic.com'},
@@ -51,10 +64,19 @@ function codeText(caught: unknown): string {
   return setupErrorText(typeof caught === 'string' ? caught : 'runtime');
 }
 
-export function Onboarding({onDone, onSkip}: OnboardingProps) {
-  const [trail, setTrail] = useState<Step[]>(['method']);
+export function Onboarding({onDone, onSkip, initialStep = 'method'}: OnboardingProps) {
+  const [trail, setTrail] = useState<Step[]>([initialStep]);
   const step = trail[trail.length - 1];
   const [current, setCurrent] = useState<SetupState | null>(null);
+  const [intro, setIntro] = useState<IntroState | null>(null);
+  const [gender, setGender] = useState('Female');
+  const [entityName, setEntityName] = useState('');
+  const [nickname, setNickname] = useState('');
+  const [address, setAddress] = useState('');
+  const [occupation, setOccupation] = useState('');
+  const [goals, setGoals] = useState<string[]>([]);
+  const [style, setStyle] = useState('');
+  const [crashOn, setCrashOn] = useState(false);
   const [provider, setProvider] = useState('anthropic');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -83,6 +105,20 @@ export function Onboarding({onDone, onSkip}: OnboardingProps) {
         setCurrent(await setupState());
       } catch {
         /* the wizard still works without the current configuration */
+      }
+      try {
+        const state = await setupIntroState();
+        setIntro(state);
+        setGender(state.identity.gender || 'Female');
+        setEntityName(state.identity.name || '');
+        setNickname(state.profile.nickname || '');
+        setAddress(state.profile.address || '');
+        setOccupation(state.profile.occupation || '');
+        setGoals(state.profile.goals ? state.profile.goals.split(', ').filter(Boolean) : []);
+        setStyle(state.profile.style || '');
+        setCrashOn(Boolean(state.crash.enabled));
+      } catch {
+        /* the acquaintance steps stay optional when the state is unavailable */
       }
     })();
   }, []);
@@ -114,6 +150,26 @@ export function Onboarding({onDone, onSkip}: OnboardingProps) {
       window.clearInterval(timer);
     };
   }, [step, chatgptUrl, push]);
+
+  const introMode = initialStep !== 'method';
+
+  const skipIntro = useCallback(async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await setupIntroSkip();
+      onDone();
+    } catch (caught) {
+      setError(codeText(caught));
+    } finally {
+      setBusy(false);
+    }
+  }, [onDone]);
+
+  const sandboxEscape = useCallback(() => {
+    if (introMode) void skipIntro();
+    else onSkip();
+  }, [introMode, skipIntro, onSkip]);
 
   const confirmModel = useCallback(
     async (modelId: string) => {
@@ -154,7 +210,7 @@ export function Onboarding({onDone, onSkip}: OnboardingProps) {
       const typed = editing ? String((target as HTMLInputElement).value || '').length > 0 : false;
       if (event.key === 'Escape') {
         event.preventDefault();
-        onSkip();
+        sandboxEscape();
         return;
       }
       if (event.key === 'Backspace' && !typed) {
@@ -175,7 +231,7 @@ export function Onboarding({onDone, onSkip}: OnboardingProps) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [step, models, busy, back, onSkip]);
+  }, [step, models, busy, back, sandboxEscape]);
 
   useEffect(() => {
     listRef.current?.querySelector<HTMLElement>('.lg-onboard-model.active')?.scrollIntoView({block: 'nearest'});
@@ -242,6 +298,42 @@ export function Onboarding({onDone, onSkip}: OnboardingProps) {
       setBusy(false);
     }
   }, []);
+
+  const submitIdentity = useCallback(
+    (event?: FormEvent) => {
+      event?.preventDefault();
+      const name = entityName.trim();
+      if (!NAME_PATTERN.test(name) || name.endsWith('-')) {
+        setError('Name: 1-8 characters, letters and a single hyphen between parts.');
+        return;
+      }
+      setError('');
+      setEntityName(name);
+      push('intro-brief');
+    },
+    [entityName, push],
+  );
+
+  const toggleGoal = useCallback((goal: string) => {
+    setGoals(prev => (prev.includes(goal) ? prev.filter(g => g !== goal) : [...prev, goal]));
+  }, []);
+
+  const submitIntro = useCallback(async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await setupIntroSave({
+        identity: {gender, name: entityName.trim()},
+        profile: {nickname: nickname.trim(), address, occupation, goals, style},
+        crash: intro?.crash.available ? crashOn : null,
+      });
+      onDone();
+    } catch (caught) {
+      setError(codeText(caught));
+    } finally {
+      setBusy(false);
+    }
+  }, [gender, entityName, nickname, address, occupation, goals, style, intro, crashOn, onDone]);
 
   const authorize = useCallback(async () => {
     setBusy(true);
@@ -459,6 +551,164 @@ export function Onboarding({onDone, onSkip}: OnboardingProps) {
           </button>
         </div>
       </>
+    );
+  } else if (step === 'intro-identity') {
+    body = (
+      <form className="lg-onboard-field" onSubmit={submitIdentity}>
+        <h1 className="lg-onboard-title">Let's get acquainted</h1>
+        <p className="lg-onboard-sub">Pick how Entity introduces itself. Change it later with /settings.</p>
+        <div className="lg-onboard-chips">
+          {(intro?.options.gender ?? ['Female', 'Male']).map(option => (
+            <button
+              key={option}
+              type="button"
+              className={`lg-onboard-pick${gender === option ? ' active' : ''}`}
+              onClick={() => setGender(option)}
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+        <label htmlFor="onboard-name">Name</label>
+        <input
+          id="onboard-name"
+          name="entity-name"
+          type="text"
+          autoFocus
+          spellCheck={false}
+          autoComplete="off"
+          maxLength={8}
+          placeholder="Up to 8 characters (a-z, -)"
+          value={entityName}
+          onChange={e => setEntityName(e.target.value)}
+        />
+        <div className="lg-onboard-actions">
+          <button type="submit" className="lg-onboard-btn primary" disabled={busy}>
+            Next
+          </button>
+          <button type="button" className="lg-onboard-btn" disabled={busy} onClick={() => void skipIntro()}>
+            Skip
+          </button>
+        </div>
+      </form>
+    );
+  } else if (step === 'intro-brief') {
+    const addressOptions = intro?.options.address ?? ['Informal', 'Formal'];
+    const workOptions = intro?.options.work ?? [];
+    const goalOptions = intro?.options.goals ?? [];
+    const styleOptions = intro?.options.style ?? [];
+    body = (
+      <form
+        className="lg-onboard-field"
+        onSubmit={event => {
+          event.preventDefault();
+          setError('');
+          push('intro-review');
+        }}
+      >
+        <h1 className="lg-onboard-title">About you</h1>
+        <p className="lg-onboard-sub">
+          Optional. This brief is sent to the model with chat; leave anything empty to skip it.
+        </p>
+        <label htmlFor="onboard-nick">What should I call you?</label>
+        <input
+          id="onboard-nick"
+          name="nickname"
+          type="text"
+          autoFocus
+          spellCheck={false}
+          autoComplete="off"
+          maxLength={48}
+          value={nickname}
+          onChange={e => setNickname(e.target.value)}
+        />
+        <label htmlFor="onboard-address">How should I address you?</label>
+        <select id="onboard-address" value={address} onChange={e => setAddress(e.target.value)}>
+          <option value="">Skip</option>
+          {addressOptions.map(option => (
+            <option key={option} value={option}>
+              {option}
+            </option>
+          ))}
+        </select>
+        <label htmlFor="onboard-work">What do you do?</label>
+        <select id="onboard-work" value={occupation} onChange={e => setOccupation(e.target.value)}>
+          <option value="">Skip</option>
+          {workOptions.map(option => (
+            <option key={option} value={option}>
+              {option}
+            </option>
+          ))}
+        </select>
+        <label>How can I help? (pick any)</label>
+        <div className="lg-onboard-chips">
+          {goalOptions.map(goal => (
+            <button
+              key={goal}
+              type="button"
+              className={`lg-onboard-pick${goals.includes(goal) ? ' active' : ''}`}
+              onClick={() => toggleGoal(goal)}
+            >
+              {goal}
+            </button>
+          ))}
+        </div>
+        <label htmlFor="onboard-style">Preferred style?</label>
+        <select id="onboard-style" value={style} onChange={e => setStyle(e.target.value)}>
+          <option value="">Skip</option>
+          {styleOptions.map(option => (
+            <option key={option} value={option}>
+              {option}
+            </option>
+          ))}
+        </select>
+        <div className="lg-onboard-actions">
+          <button type="submit" className="lg-onboard-btn primary" disabled={busy}>
+            Next
+          </button>
+        </div>
+      </form>
+    );
+  } else if (step === 'intro-review') {
+    const summary = [
+      `${entityName} · ${gender}`,
+      nickname ? `Your name: ${nickname}` : '',
+      address,
+      occupation,
+      goals.join(', '),
+      style,
+    ].filter(Boolean);
+    body = (
+      <form
+        className="lg-onboard-field"
+        onSubmit={event => {
+          event.preventDefault();
+          void submitIntro();
+        }}
+      >
+        <h1 className="lg-onboard-title">Ready to say hello</h1>
+        <p className="lg-onboard-sub">Your profile is sent to the model with chat.</p>
+        <div className="lg-onboard-review">
+          {summary.map(line => (
+            <span key={line}>{line}</span>
+          ))}
+        </div>
+        {intro?.crash.available ? (
+          <label className="lg-onboard-check">
+            <input type="checkbox" checked={crashOn} onChange={e => setCrashOn(e.target.checked)} />
+            Send anonymous crash reports: error type, code location, version and OS. No chat, logs or error text.
+          </label>
+        ) : null}
+        <div className="lg-onboard-actions">
+          <button type="submit" className="lg-onboard-btn primary" disabled={busy}>
+            {busy ? <Loader2 size={14} className="animate-spin" /> : null}
+            Save and greet me
+          </button>
+          <button type="button" className="lg-onboard-btn" disabled={busy} onClick={() => void skipIntro()}>
+            Skip
+          </button>
+        </div>
+      </form>
     );
   }
 

@@ -227,6 +227,35 @@ def build_parser() -> argparse.ArgumentParser:
     diff_no.add_argument("diff_id")
     diff_no.add_argument("--home", default=argparse.SUPPRESS)
 
+    p_skill = sub.add_parser("skill", help="Compile, inspect, test, approve or reject quarantined skills")
+    p_skill.add_argument("--home", default=None)
+    sk_sub = p_skill.add_subparsers(dest="skill_action", required=True)
+    sk_distill = sk_sub.add_parser("distill", help="Compile traces/tasks/goal into a quarantined deterministic skill")
+    sk_distill.add_argument("--workbench", required=True, help="Target mounted workbench ID")
+    sk_distill.add_argument("--name", required=True, help="Skill slug (alphanumeric, -, _)")
+    sk_distill.add_argument("--from-event", action="append", default=[],
+                            help="Verbose event IDs (comma-separated or repeatable)")
+    sk_distill.add_argument("--from-task", action="append", default=[],
+                            help="Task PIDs from runtime/tasks/ (repeatable)")
+    sk_distill.add_argument("--goal", default="", help="Explicit goal description for the compiled skill")
+    sk_distill.add_argument("--home", default=argparse.SUPPRESS)
+    sk_ls = sk_sub.add_parser("list", help="List quarantined skills in runtime/staging/skills")
+    sk_ls.add_argument("--home", default=argparse.SUPPRESS)
+    sk_sh = sk_sub.add_parser("show", help="Show quarantined skill files and diff against installed skill")
+    sk_sh.add_argument("ref", help="<workbench>/<skill>")
+    sk_sh.add_argument("--home", default=argparse.SUPPRESS)
+    sk_test = sk_sub.add_parser("test", help="Run smoke.json cases for a quarantined skill inside offline bwrap")
+    sk_test.add_argument("ref", help="<workbench>/<skill>")
+    sk_test.add_argument("--home", default=argparse.SUPPRESS)
+    sk_ok = sk_sub.add_parser("approve", help="Promote a quarantined skill into <workbench>/skills/<slug>/")
+    sk_ok.add_argument("ref", help="<workbench>/<skill>")
+    sk_ok.add_argument("--broker", action="store_true",
+                       help="Also add <workbench>/<skill> to [security].broker_skills in kernel.toml")
+    sk_ok.add_argument("--home", default=argparse.SUPPRESS)
+    sk_no = sk_sub.add_parser("reject", help="Delete a quarantined skill draft")
+    sk_no.add_argument("ref", help="<workbench>/<skill>")
+    sk_no.add_argument("--home", default=argparse.SUPPRESS)
+
     for command, help_text in COMMANDS.items():
         client = sub.add_parser(command, help=help_text)
         client.add_argument("--home")
@@ -823,6 +852,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return _cmd_reflect(args, stdout=sys.stdout)
     if args.command == "diff":
         return _cmd_diff(args, stdout=sys.stdout)
+    if args.command == "skill":
+        return _cmd_skill(args, stdout=sys.stdout)
     parser.error(f"Unknown command: {args.command}")
 
 
@@ -994,6 +1025,44 @@ def _cmd_diff(args: argparse.Namespace, *, stdout: TextIO) -> int:
         stdout.write(json.dumps(reflect.reject_diff(cfg, args.diff_id), ensure_ascii=False, indent=2) + "\n")
         return 0
     raise ValueError(f"Unknown diff action: {action}")
+
+
+def _cmd_skill(args: argparse.Namespace, *, stdout: TextIO) -> int:
+    from entity_adapters import skills
+
+    cfg = KernelConfig.load(args.home)
+    action = args.skill_action
+    if action == "distill":
+        report = skills.distill_skill(
+            cfg,
+            workbench=args.workbench,
+            name=args.name,
+            from_events=_parse_event_ids(args.from_event),
+            from_tasks=tuple(args.from_task),
+            goal=args.goal,
+        )
+        stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    if action == "list":
+        stdout.write(json.dumps({"skills": skills.list_staged_skills(cfg)}, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    if action == "show":
+        stdout.write(json.dumps(skills.show_staged_skill(cfg, args.ref), ensure_ascii=False, indent=2) + "\n")
+        return 0
+    if action == "test":
+        result = skills.test_staged_skill(cfg, args.ref)
+        stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        return 0 if result["passed"] else 1
+    if action == "approve":
+        stdout.write(
+            json.dumps(skills.approve_staged_skill(cfg, args.ref, broker=args.broker), ensure_ascii=False, indent=2)
+            + "\n"
+        )
+        return 0
+    if action == "reject":
+        stdout.write(json.dumps(skills.reject_staged_skill(cfg, args.ref), ensure_ascii=False, indent=2) + "\n")
+        return 0
+    raise ValueError(f"Unknown skill action: {action}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

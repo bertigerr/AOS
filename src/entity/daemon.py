@@ -8,6 +8,7 @@ import fcntl
 import json
 import logging
 import os
+import shlex
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 
 from entity import meter
 from entity.config import KernelConfig, WorkbenchManifest, atomic_write_text, resolve_secret_ref
+from entity.ctl import resolve_skill_dir, resolve_skill_entrypoint, run_brokered_skill, run_sandboxed_skill
 from entity.db import InboxEvent, KernelDB, digest, utc_now_iso
 from entity.llm import HttpLLMClient, LLMClient, LLMError, LLMRequest, LLMResponse, ToolCall, ToolResult, ToolSpec
 from entity.mmu import EpochMMU, RotationRecord
@@ -78,6 +80,22 @@ PILOT_LOG_SEARCH_TOOL = _spec(
     "Search or list entries from the Pilot's personal PILOT LOG (ideas, problems, decisions, notes, summaries) "
     "as read-only data.",
     {"query": "string", "kind": "string", "scope": "string", "from": "string", "to": "string", "limit": "integer"},
+)
+SKILL_RUN_TOOL = ToolSpec(
+    name="skill_run",
+    description=(
+        "Execute an approved deterministic workbench skill (offline bwrap) or broker_skills entry "
+        "(out-of-process with .creds and scrubbed output) directly at ~0 LLM tokens."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "workbench": {"type": "string"},
+            "skill": {"type": "string"},
+            "args": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["workbench", "skill"],
+    },
 )
 
 class ContextDenied(LLMError):
@@ -327,10 +345,23 @@ class KernelRuntime:
         return (manifest.id == key and "web-search" in manifest.toolbox_allow
                 and (not manifest.egress_allowlist or web_search.HOST in manifest.egress_allowlist))
 
+    def _has_callable_skills(self) -> bool:
+        if any(ref.partition("/")[0] in self.config.mounts for ref in self.config.security.broker_skills):
+            return True
+        for wb_root in self.config.mounts.values():
+            skills_dir = wb_root / "skills"
+            if skills_dir.is_dir() and not skills_dir.is_symlink():
+                for cand in skills_dir.iterdir():
+                    if cand.is_dir() and not cand.is_symlink() and (cand / "SKILL.md").is_file():
+                        return True
+        return False
+
     def active_tools(self) -> tuple[ToolSpec, ...]:
         tools: list[ToolSpec] = [FS_LIST_TOOL, FS_READ_TOOL]
         if self.db.get_meta("memory_build") or memory.has_indexable_sources(self.config):
             tools.append(MEM_TOOL)
+        if self._has_callable_skills():
+            tools.append(SKILL_RUN_TOOL)
         egress_locked = memory.egress_blocked(self.config.home, self.db, self.mmu.epoch_id)
         allowed = [] if egress_locked else [key for key in self.config.mounts if self._search_allowed(key)]
         if allowed:
@@ -624,16 +655,28 @@ class KernelRuntime:
                         name = tc.name if tc.name in {t.name for t in self.active_tools()} else "unauthorized"
                         recipient = web_search.HOST if name == "web_search" else "local"
                         op = self.db.intent(self.run_id, name, args, recipient, "syscall")
+                        skill_brokered = False
                         if name == "bash":
                             meter.reserve(self.db, op, meter.policy(self.config.home), "bash",
                                           local=self.config.security.bash_mode == "bwrap", bounded=False)
                             meter.dispatch(self.db, op)
+                        elif name == "skill_run":
+                            wb_arg = str(tc.arguments.get("workbench", "")).strip()
+                            sk_arg = str(tc.arguments.get("skill", "")).strip()
+                            skill_brokered = f"{wb_arg}/{sk_arg}" in self.config.security.broker_skills
+                            meter.reserve(
+                                self.db, op, meter.policy(self.config.home), f"skill:{wb_arg}/{sk_arg}",
+                                local=not skill_brokered, bounded=not skill_brokered,
+                            )
+                            meter.dispatch(self.db, op)
                         tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=last_clean)
-                        if name == "bash" and tr.is_error:
+                        if (name == "bash" or (name == "skill_run" and skill_brokered)) and tr.is_error:
                             meter.uncertain(self.db, op)
                         else:
                             if name == "bash":
                                 meter.settle(self.db, op, units=1, unit="commands")
+                            elif name == "skill_run":
+                                meter.settle(self.db, op, units=1, unit="skills")
                             self.db.outcome(op, "failed" if tr.is_error else "confirmed", tr.output)
                         total_tools += 1
                     trace.record("tool", result=tr, executed=not separate)
@@ -768,6 +811,9 @@ class KernelRuntime:
             if tc.name == "bash":
                 out, is_err = self._syscall_bash(a)
                 return ToolResult(tc.call_id, tc.name, out, is_err), None
+            if tc.name == "skill_run":
+                out, is_err = self._syscall_skill_run(a)
+                return ToolResult(tc.call_id, tc.name, out, is_err, "SkillFailed" if is_err else ""), None
             if tc.name == "proc_spawn":
                 return ToolResult(tc.call_id, tc.name, self._syscall_proc_spawn(a, reply_channel), False), None
             if tc.name == "proc_ctl":
@@ -813,6 +859,67 @@ class KernelRuntime:
             timeout_sec=int(args.get("timeout", 30) or 30),
         )
         return f"[exit_code={res.exit_code}]\n{res.output}".rstrip(), res.exit_code != 0
+
+    def _syscall_skill_run(self, args: dict[str, Any]) -> tuple[str, bool]:
+        wb_id = str(args.get("workbench", "")).strip()
+        skill_name = str(args.get("skill", "")).strip()
+        if not wb_id or not skill_name:
+            raise ValueError("skill_run requires 'workbench' and 'skill'")
+        raw_args = args.get("args", [])
+        if raw_args is None:
+            skill_args: list[str] = []
+        elif isinstance(raw_args, list):
+            skill_args = [str(item) for item in raw_args][:64]
+        elif isinstance(raw_args, str):
+            skill_args = shlex.split(raw_args)[:64] if raw_args.strip() else []
+        else:
+            raise ValueError("skill_run 'args' must be a list of strings")
+
+        wb_root = self._resolve_mounted_workbench(wb_id)
+        manifest = WorkbenchManifest.load_optional(wb_id, wb_root)
+        skill_dir, is_wb_local = resolve_skill_dir(manifest, skill_name)
+        entrypoint = resolve_skill_entrypoint(skill_dir, skill_name)
+        scratch = self.config.home / "runtime" / "scratch"
+        is_brokered = f"{wb_id}/{skill_name}" in self.config.security.broker_skills
+
+        self._release_wal_before_io()
+        if is_brokered:
+            refs = (self.config.root.api_key_ref, self.config.telegram.bot_token_ref)
+            base_secrets = [v for r in refs if (v := resolve_secret_ref(r, required=False))]
+            rc, output = run_brokered_skill(
+                workbench=manifest,
+                entrypoint=entrypoint,
+                skill_args=skill_args,
+                scratch_home=scratch,
+                base_secrets=base_secrets,
+            )
+        else:
+            skill_md = skill_dir / "SKILL.md"
+            if not is_wb_local or not skill_md.is_file() or skill_md.is_symlink():
+                raise SandboxViolationError(
+                    f"Skill {wb_id}/{skill_name} is not an approved workbench skill "
+                    "(requires SKILL.md or broker_skills)"
+                )
+            hidden_secrets = [resolve_workbench_secrets_dir(p) for p in self.config.mounts.values()]
+            rc, output = run_sandboxed_skill(
+                workbench=manifest,
+                entrypoint=entrypoint,
+                skill_args=skill_args,
+                agentos_home=self.config.home,
+                scratch_home=scratch,
+                scrubber=self.scrubber,
+                hidden_secret_dirs=hidden_secrets,
+            )
+        output = self.scrubber.scrub(output)
+        if rc != 0:
+            rel_entry = (
+                entrypoint.resolve().relative_to(wb_root).as_posix()
+                if entrypoint.resolve().is_relative_to(wb_root)
+                else entrypoint.name
+            )
+            diag = f"[skill_failed exit_code={rc} skill={wb_id}/{skill_name} entrypoint={rel_entry}]"
+            return (f"{diag}\n{output}" if output else diag), True
+        return output or f"[skill_ok exit_code=0 skill={wb_id}/{skill_name}]", False
 
     def _syscall_proc_spawn(self, args: dict[str, Any], channel: str) -> str:
         if self.owner == "cli:chat":

@@ -333,6 +333,54 @@ def _read_template(filename: str, fallback: str) -> str:
         cand = Path(__file__).resolve().parents[2] / "templates" / filename
     return cand.read_text(encoding="utf-8") if cand.is_file() else fallback
 
+def _skill_summary(skill_md: Path) -> str:
+    """Extract a concise one-line description from a workbench SKILL.md."""
+    if skill_md.is_symlink() or not skill_md.is_file():
+        return ""
+    try:
+        raw = skill_md.read_bytes()[:4096].decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = raw.splitlines()
+    if lines and lines[0].strip() == "---":
+        for line in lines[1:30]:
+            stripped = line.strip()
+            if stripped == "---":
+                break
+            if stripped.lower().startswith("description:"):
+                desc = stripped.partition(":")[2].strip().strip("'\"")
+                if desc:
+                    return desc[:120]
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped == "---" or stripped.startswith("```"):
+            continue
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip()
+            if heading:
+                return heading[:120]
+            continue
+        return stripped[:120]
+    return ""
+
+
+def _workbench_skill_lines(wb_path: Path) -> list[str]:
+    skills_dir = wb_path / "skills"
+    if not skills_dir.is_dir() or skills_dir.is_symlink():
+        return []
+    entries: list[str] = []
+    for cand in sorted(skills_dir.iterdir()):
+        if not cand.is_dir() or cand.is_symlink():
+            continue
+        skill_md = cand / "SKILL.md"
+        if not skill_md.is_file() or skill_md.is_symlink():
+            continue
+        summary = _skill_summary(skill_md)
+        suffix = f": {summary}" if summary else ""
+        entries.append(f"  - skill `{cand.name}`{suffix}")
+    return entries
+
+
 def render_index_md(mounts: Mapping[str, Path], toolbox_dir: Path | None = None) -> str:
     lines = ["# AgentOS Node Index", "", "## Mounted Workbenches"]
     if mounts:
@@ -343,11 +391,62 @@ def render_index_md(mounts: Mapping[str, Path], toolbox_dir: Path | None = None)
                 lines.append(f"- `{wb_id}` ({mf.name}) -> `{wb_path}` [profile={mf.default_profile}, toolbox={allow}]")
             except (OSError, ValueError, tomllib.TOMLDecodeError):
                 lines.append(f"- `{wb_id}` -> `{wb_path}`")
+            lines.extend(_workbench_skill_lines(wb_path))
     else:
         lines.append("- None mounted yet (`entity workbench mount <path>`).")
     tb = toolbox_dir if toolbox_dir is not None else (Path(__file__).resolve().parents[2] / "toolbox")
     skills = [f"- `{s.parent.name}`" for s in sorted(tb.glob("*/SKILL.md"))] if tb.is_dir() else []
     return "\n".join([*lines, "", "## Shared Toolbox", *(skills or ["- No shared skills installed."])]) + "\n"
+
+
+def add_broker_skill(home: Path | str | None, skill_ref: str) -> None:
+    """Safely add '<workbench>/<skill>' to [security].broker_skills in kernel.toml."""
+    cfg = KernelConfig.load(home)
+    if skill_ref in cfg.security.broker_skills:
+        return
+    cfg_path = cfg.home / "kernel.toml"
+    original = cfg_path.read_text(encoding="utf-8")
+    new_list = [*cfg.security.broker_skills, skill_ref]
+    entry = "broker_skills = " + json.dumps(new_list, ensure_ascii=False)
+    hdr_pat = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    key_pat = re.compile(r"^\s*broker_skills\s*=")
+    lines = original.splitlines()
+    sec_idx, end_idx = None, -1
+    for idx, line in enumerate(lines):
+        if m := hdr_pat.match(line):
+            if m.group(1).strip() == "security":
+                sec_idx = idx
+            elif sec_idx is not None:
+                end_idx = idx
+                break
+    end_idx = len(lines) if end_idx < 0 else end_idx
+    if sec_idx is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend(["[security]", entry])
+    else:
+        replaced = False
+        i = sec_idx + 1
+        while i < end_idx:
+            if key_pat.match(lines[i]):
+                # Handle single-line or multi-line array assignment cleanly.
+                j = i
+                bracket_balance = lines[j].count("[") - lines[j].count("]")
+                while bracket_balance > 0 and j + 1 < end_idx:
+                    j += 1
+                    bracket_balance += lines[j].count("[") - lines[j].count("]")
+                lines[i : j + 1] = [entry]
+                replaced = True
+                break
+            i += 1
+        if not replaced:
+            lines.insert(end_idx, entry)
+    updated = "\n".join(lines) + "\n"
+    parsed = tomllib.loads(updated)
+    if skill_ref not in _str_tuple(_as_table(parsed.get("security")).get("broker_skills")):
+        raise RuntimeError("TOML broker_skills update verification failed")
+    KernelConfig.from_dict(cfg.home, parsed)
+    atomic_write_text(cfg_path, updated, mode=0o600)
 
 def _upsert_mount_in_toml(raw_toml: str, wb_id: str, wb_root: Path) -> str:
     entry = f"{json.dumps(wb_id)} = {json.dumps(str(wb_root))}"

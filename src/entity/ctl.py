@@ -11,8 +11,9 @@ import re
 import shutil
 import socket
 import sys
+import tempfile
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -23,9 +24,11 @@ from entity.sandbox import (
     SandboxViolationError,
     SecretScrubber,
     build_sanitized_env,
+    copy_workspace,
     ensure_within_directory,
     load_workbench_credentials,
     resolve_workbench_secrets_dir,
+    worker_command,
 )
 
 SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
@@ -42,7 +45,28 @@ def _open_unix_addr(sock_path: Path) -> tuple[str, int | None]:
     dir_fd = os.open(sock_path.parent, os.O_RDONLY | os.O_DIRECTORY)
     return f"/proc/self/fd/{dir_fd}/{sock_path.name}", dir_fd
 
-def _resolve_skill_entrypoint(skill_dir: Path, skill_name: str) -> Path:
+def resolve_skill_dir(
+    workbench: WorkbenchManifest, skill_name: str, *, toolbox_root: Path | None = None
+) -> tuple[Path, bool]:
+    """Resolve a skill directory under <workbench>/skills/<name> or allowed shared toolbox/<name>."""
+    if not SKILL_NAME_RE.match(skill_name):
+        raise SandboxViolationError(f"Invalid skill name: {skill_name!r}")
+    wb_skills_root = workbench.root / "skills"
+    if wb_skills_root.is_symlink():
+        raise SandboxViolationError("Symlinked skill root")
+    if (wb_cand := wb_skills_root / skill_name).exists():
+        if wb_cand.is_symlink() or not wb_cand.is_dir():
+            raise SandboxViolationError(f"Workbench skill {skill_name!r} must be a regular directory")
+        return ensure_within_directory(wb_cand, wb_skills_root), True
+    if skill_name not in workbench.toolbox_allow:
+        raise SandboxViolationError(f"Skill {skill_name!r} not in workbench and not permitted by toolbox.allow")
+    tb_root = toolbox_root or (Path(__file__).resolve().parents[2] / "toolbox")
+    if (tb_cand := tb_root / skill_name).is_symlink() or not tb_cand.is_dir():
+        raise FileNotFoundError(f"Allowed toolbox skill {skill_name!r} is not installed")
+    return ensure_within_directory(tb_cand, tb_root), False
+
+
+def resolve_skill_entrypoint(skill_dir: Path, skill_name: str) -> Path:
     alt = skill_name.replace("-", "_")
     for rel in (
         f"scripts/{skill_name}.py", f"scripts/{alt}.py", "scripts/run.py", "run.py", "scripts/run.sh", "run.sh"
@@ -55,6 +79,91 @@ def _resolve_skill_entrypoint(skill_dir: Path, skill_name: str) -> Path:
         if len(found) == 1:
             return ensure_within_directory(found[0], skill_dir)
     raise FileNotFoundError(f"No executable skill script found in {skill_dir}")
+
+
+_resolve_skill_entrypoint = resolve_skill_entrypoint
+
+
+def run_brokered_skill(
+    *,
+    workbench: WorkbenchManifest,
+    entrypoint: Path,
+    skill_args: Sequence[str],
+    scratch_home: Path,
+    base_secrets: Sequence[str] = (),
+    timeout_sec: int = 60,
+    cancelled: threading.Event | None = None,
+    invoke: Callable[[Callable[[], tuple[int, str]]], tuple[int, str]] | None = None,
+) -> tuple[int, str]:
+    """Execute a broker-authorized skill out-of-process with workbench .creds and output scrubbing."""
+    cred_env, cred_secrets = load_workbench_credentials(resolve_workbench_secrets_dir(workbench.root))
+    scrubber = SecretScrubber([*base_secrets, *cred_secrets])
+    wb_runtime = workbench.root / ".runtime"
+    if wb_runtime.is_symlink():
+        raise SandboxViolationError("invalid workbench runtime")
+    for d in (wb_runtime, scratch_home):
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    child_env = {**build_sanitized_env(scratch_home), **cred_env, "WORKBENCH_RUNTIME": str(wb_runtime)}
+    runner = sys.executable if entrypoint.suffix == ".py" else (shutil.which("bash") or "/bin/bash")
+    clamped = max(1, min(int(timeout_sec), 120))
+    args_list = [str(a) for a in skill_args][:64]
+
+    def execute() -> tuple[int, str]:
+        return capture([runner, str(entrypoint), *args_list], entrypoint.parent, child_env, clamped,
+                       cancelled=cancelled)
+
+    rc, combined = invoke(execute) if invoke else execute()
+    scrubbed = scrubber.scrub(combined)
+    if len(scrubbed) > MAX_OUTPUT_CHARS:
+        scrubbed = scrubbed[:MAX_OUTPUT_CHARS] + "\n...[truncated by broker]"
+    return rc, scrubbed
+
+
+def run_sandboxed_skill(
+    *,
+    workbench: WorkbenchManifest,
+    entrypoint: Path,
+    skill_args: Sequence[str],
+    agentos_home: Path,
+    scratch_home: Path,
+    scrubber: SecretScrubber,
+    hidden_secret_dirs: Iterable[Path] = (),
+    timeout_sec: int = 60,
+    staged_override: tuple[str, Path] | None = None,
+) -> tuple[int, str]:
+    """Execute a deterministic workbench skill offline inside Linux bwrap without .creds."""
+    if not shutil.which("bwrap"):
+        raise SandboxViolationError("bwrap unavailable for sandboxed skill execution; refusing host fallback.")
+    scratch_home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    clamped = max(1, min(int(timeout_sec), 120))
+    args_list = [str(a) for a in skill_args][:64]
+    env = build_sanitized_env(scratch_home)
+    with tempfile.TemporaryDirectory(dir=agentos_home / "runtime") as directory:
+        work = Path(directory) / "work"
+        copy_workspace(workbench.root, work, {*hidden_secret_dirs, agentos_home})
+        if staged_override is not None:
+            slug, staged_dir = staged_override
+            dest_skill = work / "skills" / slug
+            if dest_skill.exists():
+                shutil.rmtree(dest_skill)
+            dest_skill.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            copy_workspace(staged_dir, dest_skill, set())
+            rel_entry = Path("skills") / slug / entrypoint.resolve().relative_to(staged_dir.resolve())
+        else:
+            rel_entry = entrypoint.resolve().relative_to(workbench.root.resolve())
+        sandbox_entry = f"/work/{rel_entry.as_posix()}"
+        if entrypoint.suffix == ".py":
+            cmd = ["/usr/bin/python3", "-I", sandbox_entry, *args_list]
+        else:
+            cmd = ["/bin/bash", sandbox_entry, *args_list]
+        argv = worker_command(cmd, work, env, socket=None)
+        rc, output = capture(argv, work, env, clamped)
+    scrubbed = scrubber.scrub(output)
+    if rc and scrubbed.startswith("bwrap:"):
+        raise SandboxViolationError(f"OS bwrap sandbox unavailable ({scrubbed.splitlines()[0]}).")
+    if len(scrubbed) > MAX_OUTPUT_CHARS:
+        scrubbed = scrubbed[:MAX_OUTPUT_CHARS] + "\n...[truncated by kernel]"
+    return rc, scrubbed
 
 class WorkerSocketBroker:
     """Per-worker Unix socket RPC server brokering `.creds/` skills and escalations out-of-process."""
@@ -159,20 +268,8 @@ class WorkerSocketBroker:
         return {"ok": False, "error": f"unknown_op:{op}"}
 
     def _resolve_skill_dir(self, skill_name: str) -> Path:
-        if not SKILL_NAME_RE.match(skill_name):
-            raise SandboxViolationError(f"Invalid skill name: {skill_name!r}")
-        wb_skills_root = self.workbench.root / "skills"
-        if wb_skills_root.is_symlink():
-            raise SandboxViolationError("Symlinked skill root")
-        if (wb_cand := wb_skills_root / skill_name).exists():
-            if wb_cand.is_symlink() or not wb_cand.is_dir():
-                raise SandboxViolationError(f"Workbench skill {skill_name!r} must be a regular directory")
-            return ensure_within_directory(wb_cand, wb_skills_root)
-        if skill_name not in self.workbench.toolbox_allow:
-            raise SandboxViolationError(f"Skill {skill_name!r} not in workbench and not permitted by toolbox.allow")
-        if (tb_cand := self.toolbox_root / skill_name).is_symlink() or not tb_cand.is_dir():
-            raise FileNotFoundError(f"Allowed toolbox skill {skill_name!r} is not installed")
-        return ensure_within_directory(tb_cand, self.toolbox_root)
+        skill_dir, _ = resolve_skill_dir(self.workbench, skill_name, toolbox_root=self.toolbox_root)
+        return skill_dir
 
     def _op_run_skill(self, req: dict[str, Any]) -> dict[str, Any]:
         skill_name = str(req.get("skill", "")).strip()
@@ -180,28 +277,31 @@ class WorkerSocketBroker:
             return {"ok": False, "error": "skill not authorized by node"}
         raw_args = req.get("args", [])
         skill_args = [str(a) for a in raw_args][:64] if isinstance(raw_args, list) else []
-        cred_env, cred_secrets = load_workbench_credentials(resolve_workbench_secrets_dir(self.workbench.root))
+        _, cred_secrets = load_workbench_credentials(resolve_workbench_secrets_dir(self.workbench.root))
         scrubber = SecretScrubber([*self._base_secrets, *cred_secrets, self._auth_token])
         try:
-            entrypoint = _resolve_skill_entrypoint(self._resolve_skill_dir(skill_name), skill_name)
+            entrypoint = resolve_skill_entrypoint(self._resolve_skill_dir(skill_name), skill_name)
         except (SandboxViolationError, FileNotFoundError, ValueError) as exc:
             return {"ok": False, "exit_code": 126, "output": scrubber.scrub(str(exc))}
-        wb_runtime = self.workbench.root / ".runtime"
-        if wb_runtime.is_symlink():
+        if (self.workbench.root / ".runtime").is_symlink():
             return {"ok": False, "error": "invalid workbench runtime"}
-        for d in (wb_runtime, self.work_dir, self.scratch_home):
-            d.mkdir(parents=True, exist_ok=True, mode=0o700)
-        child_env = {**build_sanitized_env(self.scratch_home), **cred_env, "WORKBENCH_RUNTIME": str(wb_runtime)}
-        runner = sys.executable if entrypoint.suffix == ".py" else (shutil.which("bash") or "/bin/bash")
-
-        def execute() -> tuple[int, str]:
-            return capture([runner, str(entrypoint), *skill_args], entrypoint.parent, child_env,
-                           self.skill_timeout_sec, cancelled=self._stop)
-
-        rc, combined = self.invoke(skill_name, json.dumps(skill_args), execute) if self.invoke else execute()
-        scrubbed = scrubber.scrub(combined)
-        if len(scrubbed) > MAX_OUTPUT_CHARS:
-            scrubbed = scrubbed[:MAX_OUTPUT_CHARS] + "\n...[truncated by broker]"
+        self.work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        inv = self.invoke
+        invoke_fn = (
+            (lambda fn: inv(skill_name, json.dumps(skill_args), fn))
+            if inv is not None
+            else None
+        )
+        rc, scrubbed = run_brokered_skill(
+            workbench=self.workbench,
+            entrypoint=entrypoint,
+            skill_args=skill_args,
+            scratch_home=self.scratch_home,
+            base_secrets=(*self._base_secrets, self._auth_token),
+            timeout_sec=self.skill_timeout_sec,
+            cancelled=self._stop,
+            invoke=invoke_fn,
+        )
         return {"ok": True, "exit_code": rc, "output": scrubbed}
 
     def _op_escalate(self, req: dict[str, Any]) -> dict[str, Any]:

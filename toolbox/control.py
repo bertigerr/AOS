@@ -139,7 +139,8 @@ def quarantine(cfg: KernelConfig, scrubber: SecretScrubber) -> dict[str, str]:
     root = cfg.home / "runtime/staging/skills"
     if root.resolve() != root:
         raise ValueError("Invalid staging root")
-    for path in sorted(root.glob("*/SKILL.md"))[:20]:
+    candidates = sorted({*root.glob("*/SKILL.md"), *root.glob("*/*/SKILL.md")})[:20]
+    for path in candidates:
         if path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size > 32000:
             continue
         name = path.relative_to(root).as_posix()

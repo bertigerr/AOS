@@ -71,9 +71,18 @@ async fn send_message(text: String) -> Result<Value, &'static str> {
     call(json!({"op":"send", "text":text})).await
 }
 
+#[tauri::command]
+async fn rotate_epoch() -> Result<Value, &'static str> {
+    call(json!({"op":"rotate"})).await
+}
+
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![history, send_message])
+        .invoke_handler(tauri::generate_handler![
+            history,
+            send_message,
+            rotate_epoch
+        ])
         .run(tauri::generate_context!())
         .expect("Cannot launch Esquadra");
 }

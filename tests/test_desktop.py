@@ -1,4 +1,5 @@
 import json
+import threading
 from io import StringIO
 from pathlib import Path
 
@@ -12,33 +13,95 @@ from entity.llm import LLMResponse
 from entity_adapters.desktop import dispatch, serve
 
 
-def test_desktop_history_and_turn(tmp_path: Path) -> None:
+def test_desktop_history_telemetry_turn_and_rotate(tmp_path: Path) -> None:
     home = init_agentos_home(tmp_path / 'home').home
     model = _ScriptedLLM([LLMResponse('hello', (), USAGE)])
     with KernelRuntime.open(home, llm=model) as rt:
+        rt.db.append_ui_log(sender='user', channel='telegram', epoch_id=1, content='from tg')
         for text in ('  ', 'я' * 32769):
             assert dispatch(rt, {'op': 'send', 'text': text}) == {'error': 'invalid'}
-        assert dispatch(rt, {'op': 'history'})['messages'] == []
+        snap = dispatch(rt, {'op': 'history'})
+        assert [m['text'] for m in snap['messages']] == ['from tg']  # type: ignore[index]
+        assert snap['messages'][0]['channel'] == 'telegram'  # type: ignore[index]
+        telemetry = snap['telemetry']
+        assert isinstance(telemetry, dict)
+        assert telemetry['connection'] == 'local'
+        assert telemetry['epoch_id'] == 1
+        assert telemetry['workers'] == []
         assert not model.requests
-        assert dispatch(rt, {'op': 'send', 'text': 'Привет\nEntity'}) == {'reply': 'hello'}
+
+        sent = dispatch(rt, {'op': 'send', 'text': 'Привет\nEntity'})
+        assert sent['reply'] == 'hello'
+        assert isinstance(sent['telemetry'], dict)
+
+        rotated = dispatch(rt, {'op': 'rotate'})
+        assert rotated['telemetry']['epoch_id'] == 2  # type: ignore[index]
+
     with KernelRuntime.open(home, llm=model) as rt:
-        assert dispatch(rt, {'op': 'history'})['messages'] == [
-            {'role': 'user', 'text': 'Привет\nEntity'}, {'role': 'assistant', 'text': 'hello'}]
+        snap2 = dispatch(rt, {'op': 'history'})
+        assert [(m['role'], m['text'], m['channel']) for m in snap2['messages']] == [  # type: ignore[index]
+            ('user', 'from tg', 'telegram'),
+            ('user', 'Привет\nEntity', 'cli'),
+            ('assistant', 'hello', 'cli'),
+        ]
     assert len(model.requests) == 1
 
 
-def test_desktop_pipe_single_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_desktop_pipe_single_owner_and_service_attach(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = init_agentos_home(tmp_path / 'home').home
     monkeypatch.setenv('AGENTOS_HOME', str(home))
     monkeypatch.setenv('AGENTOS_ROOT_API_KEY', 'test')
+
+    # Non-service owner still blocks with 'busy'
     output = StringIO()
-    with KernelRuntime.open(home):
+    with KernelRuntime.open(home, owner='cli:chat'):
         serve(StringIO('{"op":"history"}\n'), output)
     assert json.loads(output.getvalue()) == {'error': 'busy'}
+
+    # Running background service allows transparent desktop attach (history + send + rotate)
+    model = _ScriptedLLM([LLMResponse('via service', (), USAGE)])
+    ready = threading.Event()
+    stop = threading.Event()
+    svc_err: list[Exception] = []
+
+    def run_service_thread() -> None:
+        try:
+            with KernelRuntime.open(home, llm=model, owner='service') as service_rt:
+                ready.set()
+                while not stop.is_set():
+                    service_rt.pump()
+                    stop.wait(0.02)
+        except Exception as exc:
+            svc_err.append(exc)
+            ready.set()
+
+    worker = threading.Thread(target=run_service_thread, daemon=True)
+    worker.start()
+    assert ready.wait(timeout=5)
+    assert not svc_err
+    try:
+        svc_out = StringIO()
+        serve(
+            StringIO('{"op":"history"}\n{"op":"send","text":"hi service"}\n{"op":"rotate"}\n'),
+            svc_out,
+        )
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+    assert not svc_err
+
+    hist, sent, rot = map(json.loads, svc_out.getvalue().splitlines())
+    assert hist['telemetry']['connection'] == 'service'
+    assert sent['reply'] == 'via service'
+    assert sent['telemetry']['connection'] == 'service'
+    assert rot['telemetry']['epoch_id'] == 2
+    assert 'auth_token' not in json.dumps(hist)
+
+    # Once service stops, desktop can open locally again and releases lock on exit
     output = StringIO()
     serve(StringIO('{"op":"history"}\n{"op":"unknown"}\n'), output)
     history, error = map(json.loads, output.getvalue().splitlines())
-    assert history['messages'] == []
+    assert history['telemetry']['connection'] == 'local'
     assert error == {'error': 'invalid'}
     with KernelRuntime.open(home):
         pass

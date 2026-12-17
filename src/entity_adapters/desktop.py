@@ -32,7 +32,8 @@ TELEMETRY_LOG_REL = "logs/desktop-telemetry.jsonl"
 _UI_EVENT_KINDS = frozenset({"session_start", "perf", "camera_pan", "ui_error", "action"})
 _UI_ALLOWED_KEYS = frozenset({
     "kind", "boot_ms", "fps", "long_frames", "ipc_ms", "avg_ipc_ms",
-    "zone", "from_zone", "to_zone", "trigger", "mode", "viewport", "code", "name",
+    "zone", "from_zone", "to_zone", "cam_x", "trigger", "mode", "viewport",
+    "renderer", "code", "name",
 })
 _PROVIDER_HOSTS = {
     "anthropic": "api.anthropic.com",
@@ -240,7 +241,7 @@ def _start_background_service(cfg: KernelConfig, *, timeout_sec: float = 6.0) ->
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-u", "-m", "entity_adapters.cli", "up", "--home", str(cfg.home)],
+            [sys.executable, "-I", "-u", "-m", "entity", "up", "--home", str(cfg.home)],
             stdin=subprocess.DEVNULL,
             stdout=fd,
             stderr=fd,

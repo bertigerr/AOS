@@ -8,6 +8,7 @@ export type DesktopPerf = {
   longFrames: number;
   lastIpcMs: number | null;
   avgIpcMs: number | null;
+  renderer: string;
 };
 
 type Options = {
@@ -19,13 +20,23 @@ type Options = {
 
 const T_BOOT = performance.now();
 
+function detectRenderer(): string {
+  const ua = navigator.userAgent || '';
+  if (/Edg\//i.test(ua) || /Windows/i.test(ua)) return 'webview2';
+  if (/Chrome\//i.test(ua)) return 'chromium';
+  if (/WebKit/i.test(ua) && /Linux/i.test(ua)) return 'webkitgtk';
+  return 'unknown';
+}
+
 export function useDesktopTelemetry({ready, zone, mode, active}: Options) {
+  const renderer = useRef(detectRenderer()).current;
   const [perf, setPerf] = useState<DesktopPerf>({
     bootMs: null,
     fps: null,
     longFrames: 0,
     lastIpcMs: null,
     avgIpcMs: null,
+    renderer,
   });
   const bootedRef = useRef(false);
   const ipcSamples = useRef<number[]>([]);
@@ -45,13 +56,13 @@ export function useDesktopTelemetry({ready, zone, mode, active}: Options) {
     setPerf(prev => ({...prev, lastIpcMs: rounded, avgIpcMs: avg}));
   }, []);
 
-  const recordPan = useCallback((from: CameraZone, to: CameraZone, trigger: string) => {
-    void emitTelemetry({kind: 'camera_pan', from_zone: from, to_zone: to, trigger});
-  }, []);
+  const recordPan = useCallback((from: CameraZone, to: CameraZone, camX: number, trigger: string) => {
+    void emitTelemetry({kind: 'camera_pan', from_zone: from, to_zone: to, cam_x: camX, trigger, renderer});
+  }, [renderer]);
 
   const recordError = useCallback((code: string) => {
-    void emitTelemetry({kind: 'ui_error', code});
-  }, []);
+    void emitTelemetry({kind: 'ui_error', code, renderer});
+  }, [renderer]);
 
   // Log session startup latency once first snapshot arrives
   useEffect(() => {
@@ -64,8 +75,9 @@ export function useDesktopTelemetry({ready, zone, mode, active}: Options) {
       boot_ms: bootMs,
       viewport: viewportStr(),
       mode: modeRef.current,
+      renderer,
     });
-  }, [ready]);
+  }, [ready, renderer]);
 
   // Burst-sample FPS for 750ms every 15s (zero continuous idle rAF loop!)
   useEffect(() => {
@@ -109,6 +121,7 @@ export function useDesktopTelemetry({ready, zone, mode, active}: Options) {
             zone: zoneRef.current,
             mode: modeRef.current,
             viewport: viewportStr(),
+            renderer,
           });
         }
       };
@@ -123,7 +136,7 @@ export function useDesktopTelemetry({ready, zone, mode, active}: Options) {
       window.clearInterval(interval);
       cancelAnimationFrame(rafId);
     };
-  }, [active]);
+  }, [active, renderer]);
 
   return {perf, recordIpc, recordPan, recordError};
 }

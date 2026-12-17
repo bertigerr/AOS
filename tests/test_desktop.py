@@ -25,8 +25,10 @@ def test_desktop_history_telemetry_turn_and_rotate(
         for text in ('  ', 'я' * 32769):
             assert dispatch(rt, {'op': 'send', 'text': text}) == {'error': 'invalid'}
         snap = dispatch(rt, {'op': 'history'})
-        assert [m['text'] for m in snap['messages']] == ['from tg']  # type: ignore[index]
-        assert snap['messages'][0]['channel'] == 'telegram'  # type: ignore[index]
+        msgs = snap['messages']
+        assert isinstance(msgs, list)
+        assert [m['text'] for m in msgs] == ['from tg']
+        assert msgs[0]['channel'] == 'telegram'
         assert '332432688' not in json.dumps(snap)
         telemetry = snap['telemetry']
         assert isinstance(telemetry, dict)
@@ -52,7 +54,9 @@ def test_desktop_history_telemetry_turn_and_rotate(
 
     with KernelRuntime.open(home, llm=model) as rt:
         snap2 = dispatch(rt, {'op': 'history'})
-        assert [(m['role'], m['text'], m['channel']) for m in snap2['messages']] == [  # type: ignore[index]
+        msgs2 = snap2['messages']
+        assert isinstance(msgs2, list)
+        assert [(m['role'], m['text'], m['channel']) for m in msgs2] == [
             ('user', 'from tg', 'telegram'),
             ('user', 'Привет\nEntity', 'cli'),
             ('assistant', 'hello', 'cli'),
@@ -118,7 +122,7 @@ def test_desktop_pipe_single_owner_and_service_attach(tmp_path: Path, monkeypatc
     serve(
         StringIO(
             '{"op":"history"}\n'
-            '{"op":"telemetry","event":{"kind":"perf","fps":60,"ipc_ms":12,"secret":"DROP_ME"}}\n'
+            '{"op":"telemetry","event":{"kind":"perf","fps":165,"ipc_ms":7,"cam_x":-0.5,"renderer":"webview2","secret":"DROP_ME"}}\n'
             '{"op":"unknown"}\n'
         ),
         output,
@@ -134,6 +138,9 @@ def test_desktop_pipe_single_owner_and_service_attach(tmp_path: Path, monkeypatc
     entries = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
     kinds = {e['kind'] for e in entries}
     assert {'bridge_start', 'ipc', 'perf', 'bridge_stop'}.issubset(kinds)
+    perf_entry = next(e for e in entries if e['kind'] == 'perf')
+    assert perf_entry['renderer'] == 'webview2'
+    assert perf_entry['cam_x'] == -0.5
     assert 'DROP_ME' not in log_path.read_text(encoding='utf-8')
 
     with KernelRuntime.open(home):

@@ -1,31 +1,44 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {
-  ArrowUp, ChevronLeft, ChevronRight, Circle, Compass, Focus, Layers, Lock, Plus, Radio, RefreshCw, Unlock,
+  ArrowUp, BookOpen, Check, CheckSquare, Compass, Focus, Layers, Lock, MessageSquare,
+  Plus, Radio, RefreshCw, Sliders, Unlock,
 } from 'lucide-react';
 import './style.css';
 import Admin, {readConfig} from './Admin';
 import {ThemePicker} from './ThemePicker';
 import {
-  CockpitSettings, ERRORS, Message, PanelSize, PluginId, SessionTask, Telemetry, WingSide,
-  emitTelemetry, fetchHistory, launchTool, probeLlm, readCockpitSettings, readTasks,
-  rotateEpoch, saveCockpitSettings, saveTasks, sendMessage,
+  CockpitSettings, ERRORS, Message, PanelSize, PilotLogEntry, PilotLogKind, PluginId,
+  RepoLink, Telemetry, WingSide, WorkspaceTask,
+  appendPilotLog, createWorkspaceTask, emitTelemetry, fetchHistory, fetchPilotLog,
+  fetchWorkspaceTasks, launchTool, migrateLegacyLocalStorage, probeLlm,
+  readCockpitSettings, rotateEpoch, saveCockpitSettings, sendMessage,
+  setWorkspaceTaskStatus,
 } from './bridge';
 import {CameraZone, useHudCamera} from './camera';
 import {useDesktopTelemetry} from './telemetry';
+import {CyberDock} from './plugins/CyberSvg';
 import {HoloWing} from './plugins/HoloWing';
 import {PluginCatalog} from './plugins/PluginCatalog';
 import {CockpitContext, PLUGIN_MAP} from './plugins/registry';
+import {PilotLogPanel} from './widgets/PilotLogPanel';
+import {TasksPanel} from './widgets/TasksPanel';
 import './desktop.css';
 import './iris.css';
 
-const MODES = {Work: Layers, Personal: Circle, Focus};
-const ZONES: [CameraZone, string][] = [[-1, '01 NAV'], [0, '02 CHAT'], [1, '03 OPS']];
+type CenterTab = 'chat' | 'tasks' | 'log';
+
+const MODE_ORDER = ['Work', 'Personal', 'Focus'] as const;
 
 function shortTime(ts?: string): string {
   if (!ts) return '';
   const d = new Date(ts);
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'});
+}
+
+function firstLineTitle(text: string): string {
+  const first = text.trim().split(/\r?\n/)[0]?.trim() || 'Запись из чата';
+  return first.length > 100 ? `${first.slice(0, 97)}…` : first;
 }
 
 function snapshotSig(snap: {name: string; messages: Message[]; telemetry?: Telemetry}): string {
@@ -55,20 +68,25 @@ function App() {
   const [quiet, setQuiet] = useState(config.quiet);
   const [admin, setAdmin] = useState(location.hash === '#admin');
   const [cockpit, setCockpit] = useState<CockpitSettings>(readCockpitSettings);
+  const [editHud, setEditHud] = useState(false);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogSide, setCatalogSide] = useState<WingSide>('right');
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [centerTab, setCenterTab] = useState<CenterTab>('chat');
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const commands = useRef<HTMLDialogElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const reticleRef = useRef<HTMLDivElement>(null);
 
-  const [tasks, setTasks] = useState<SessionTask[]>(readTasks);
+  const [wsTasks, setWsTasks] = useState<WorkspaceTask[]>([]);
+  const [repos, setRepos] = useState<RepoLink[]>([]);
+  const [logEntries, setLogEntries] = useState<PilotLogEntry[]>([]);
+  const [toast, setToast] = useState('');
+
   const [name, setName] = useState('Entity');
   const [messages, setMessages] = useState<Message[]>([]);
   const [telemetry, setTelemetry] = useState<Telemetry | undefined>(undefined);
   const [draft, setDraft] = useState('');
-  const [note, setNote] = useState(() => {
-    try { return localStorage.getItem('evi-note') || ''; } catch { return ''; }
-  });
-  const [noteSaved, setNoteSaved] = useState(true);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'sending' | 'error'>('loading');
   const [probing, setProbing] = useState(false);
   const [launchStatus, setLaunchStatus] = useState('');
@@ -83,6 +101,11 @@ function App() {
   const size = new TextEncoder().encode(draft).length;
   const canSend = phase === 'ready' && draft.trim().length > 0 && size <= 65536;
 
+  const flashToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(prev => (prev === msg ? '' : prev)), 2600);
+  }, []);
+
   const updateCockpit = useCallback((updater: CockpitSettings | ((prev: CockpitSettings) => CockpitSettings)) => {
     setCockpit(prev => {
       const next = typeof updater === 'function' ? updater(prev) : updater;
@@ -91,20 +114,16 @@ function App() {
     });
   }, []);
 
-  const updateTasks = useCallback((updater: (prev: SessionTask[]) => SessionTask[]) => {
-    setTasks(prev => {
-      const next = updater(prev);
-      saveTasks(next);
-      return next;
-    });
-  }, []);
-
-  const panLogRef = useRef<(from: CameraZone, to: CameraZone, trigger: string) => void>(() => {});
-  const {zone, edgeCue, panTo, step} = useHudCamera({
+  const panLogRef = useRef<(from: CameraZone, to: CameraZone, camX: number, trigger: string) => void>(() => {});
+  const {zone, panTo} = useHudCamera({
+    stageRef,
+    reticleRef,
     enabled: mode !== 'Focus' && !admin,
-    edgePan: cockpit.edgePan && !quiet,
+    edgePan: cockpit.edgePan && !quiet && !editHud,
+    tiltWings: cockpit.tiltWings,
+    quiet,
     blocked: catalogOpen || paletteOpen || admin,
-    onPan: (from, to, trigger) => panLogRef.current(from, to, trigger),
+    onPan: (from, to, camX, trigger) => panLogRef.current(from, to, camX, trigger),
   });
 
   const {perf, recordIpc, recordPan, recordError} = useDesktopTelemetry({
@@ -114,6 +133,20 @@ function App() {
     active: !admin,
   });
   panLogRef.current = recordPan;
+
+  const refreshWorkspace = useCallback(async () => {
+    try {
+      const [taskRes, logs] = await Promise.all([
+        fetchWorkspaceTasks({include_closed: true}),
+        fetchPilotLog({limit: 100}),
+      ]);
+      setWsTasks(taskRes.tasks);
+      setRepos(taskRes.repos);
+      setLogEntries(logs);
+    } catch {
+      /* keep current workspace snapshot if bridge is temporarily unavailable */
+    }
+  }, []);
 
   const openCommands = useCallback(() => {
     if (commands.current && !commands.current.open) {
@@ -128,8 +161,16 @@ function App() {
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK') {
         e.preventDefault();
         openCommands();
-      } else if (e.key === 'Escape' && catalogOpen) {
-        setCatalogOpen(false);
+      } else if ((e.ctrlKey || e.metaKey) && e.code === 'KeyE') {
+        e.preventDefault();
+        setEditHud(prev => !prev);
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        if (e.key === '1') { e.preventDefault(); setCenterTab('chat'); panTo(0, 'tab'); }
+        else if (e.key === '2') { e.preventDefault(); setCenterTab('tasks'); panTo(0, 'tab'); }
+        else if (e.key === '3') { e.preventDefault(); setCenterTab('log'); panTo(0, 'tab'); }
+      } else if (e.key === 'Escape') {
+        if (catalogOpen) setCatalogOpen(false);
+        else if (editHud) setEditHud(false);
       }
     };
     window.addEventListener('keydown', shortcuts);
@@ -138,7 +179,7 @@ function App() {
       window.removeEventListener('keydown', shortcuts);
       window.removeEventListener('hashchange', syncHash);
     };
-  }, [catalogOpen, openCommands]);
+  }, [catalogOpen, editHud, openCommands, panTo]);
 
   const fail = useCallback((code: unknown) => {
     const key = String(code);
@@ -162,14 +203,17 @@ function App() {
     } catch (e) { fail(e); }
   }, [fail, recordIpc]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    void migrateLegacyLocalStorage().finally(() => { void refreshWorkspace(); });
+  }, [load, refreshWorkspace]);
 
-  // Background live sync (Telegram messages, host resources, workers & telemetry)
+  // Background live sync (Telegram turns, PILOT LOG, host resources, workers & telemetry)
   useEffect(() => {
     if (phase !== 'ready' || admin || !telemetry) return;
     let alive = true;
     let inflight = false;
-    const intervalMs = telemetry.connection === 'service' ? 4000 : 10000;
+    const intervalMs = telemetry.connection === 'service' ? 3500 : 10000;
     const id = window.setInterval(async () => {
       if (!alive || inflight || document.visibilityState !== 'visible') return;
       inflight = true;
@@ -186,22 +230,23 @@ function App() {
           setMessages(snap.messages);
           setName(snap.name);
           if (snap.telemetry) setTelemetry(snap.telemetry);
+          void refreshWorkspace();
         }
       } catch { /* keep current view until next poll or manual refresh */ }
       finally { inflight = false; }
     }, intervalMs);
     return () => { alive = false; window.clearInterval(id); };
-  }, [telemetry?.connection, phase, admin, recordIpc, telemetry]);
+  }, [telemetry?.connection, phase, admin, recordIpc, telemetry, refreshWorkspace]);
 
   useEffect(() => {
-    if (highlightIdx !== null) return;
+    if (centerTab !== 'chat' || highlightIdx !== null) return;
     if (log.current && stickBottomRef.current) {
       log.current.scrollTop = log.current.scrollHeight;
     }
     if (phase === 'ready' && zone === 0 && !catalogOpen && !paletteOpen) {
       input.current?.focus();
     }
-  }, [messages, phase, admin, zone, catalogOpen, paletteOpen, highlightIdx]);
+  }, [messages, phase, admin, zone, centerTab, catalogOpen, paletteOpen, highlightIdx]);
 
   async function send() {
     if (!canSend) return;
@@ -224,6 +269,7 @@ function App() {
       });
       if (res.telemetry) setTelemetry(res.telemetry);
       setPhase('ready');
+      void refreshWorkspace();
     } catch (e) {
       setDraft(text);
       setMessages(prev => prev.slice(0, -1));
@@ -260,13 +306,16 @@ function App() {
   const handleLaunchTool = useCallback(async (tool: 'browser' | 'terminal') => {
     void emitTelemetry({kind: 'action', name: `launch_${tool}`});
     const ok = await launchTool(tool);
-    setLaunchStatus(ok
-      ? (tool === 'browser' ? 'Браузер запущен.' : 'Терминал запущен.')
-      : 'Не удалось найти системное приложение для запуска.');
+    const msg = ok
+      ? (tool === 'browser' ? 'Браузер запущен' : 'Терминал запущен')
+      : 'Приложение для запуска не найдено';
+    setLaunchStatus(msg);
+    flashToast(msg);
     window.setTimeout(() => setLaunchStatus(''), 3200);
-  }, []);
+  }, [flashToast]);
 
   const handleJump = useCallback((index: number) => {
+    setCenterTab('chat');
     panTo(0, 'search');
     setHighlightIdx(index);
     window.setTimeout(() => {
@@ -276,13 +325,77 @@ function App() {
     window.setTimeout(() => setHighlightIdx(null), 1600);
   }, [panTo, quiet]);
 
-  const handleNoteChange = useCallback((val: string) => {
-    setNote(val);
-    try { localStorage.setItem('evi-note', val); setNoteSaved(true); }
-    catch { setNoteSaved(false); }
-  }, []);
+  const openTaskTab = useCallback((taskId?: string) => {
+    if (taskId) setSelectedTaskId(taskId);
+    setCenterTab('tasks');
+    panTo(0, 'tab');
+  }, [panTo]);
 
-  // Cockpit panel management: add, remove, resize, reorder & drag across wings
+  const openPilotLogTab = useCallback(() => {
+    setCenterTab('log');
+    panTo(0, 'tab');
+  }, [panTo]);
+
+  const sendToChat = useCallback((prompt: string) => {
+    setDraft(prompt);
+    setCenterTab('chat');
+    panTo(0, 'tab');
+    window.setTimeout(() => input.current?.focus(), 60);
+  }, [panTo]);
+
+  const handleQuickLog = useCallback(async (kind: PilotLogKind, text: string) => {
+    await appendPilotLog({
+      kind,
+      title: firstLineTitle(text),
+      body: text,
+      scope: mode === 'Personal' ? 'personal' : (telemetry?.mounts[0] || 'personal'),
+    });
+    await refreshWorkspace();
+    flashToast('Записано в PILOT LOG');
+  }, [mode, telemetry?.mounts, refreshWorkspace, flashToast]);
+
+  const handleQuickAddTask = useCallback(async (title: string) => {
+    await createWorkspaceTask({title, space: 'solo', priority: 'P2'});
+    await refreshWorkspace();
+  }, [refreshWorkspace]);
+
+  const handleToggleTaskDone = useCallback(async (task: WorkspaceTask) => {
+    await setWorkspaceTaskStatus(task.id, task.status === 'done' ? 'todo' : 'done');
+    await refreshWorkspace();
+  }, [refreshWorkspace]);
+
+  async function handleMessageToLog(m: Message) {
+    try {
+      await appendPilotLog({
+        kind: 'note',
+        title: firstLineTitle(m.text),
+        body: m.text.slice(0, 4000),
+        scope: mode === 'Personal' ? 'personal' : (telemetry?.mounts[0] || 'personal'),
+        event_id: m.id ?? null,
+      });
+      await refreshWorkspace();
+      flashToast('Сохранено в PILOT LOG');
+    } catch (e) {
+      flashToast(String(e));
+    }
+  }
+
+  async function handleMessageToTask(m: Message) {
+    try {
+      const created = await createWorkspaceTask({
+        title: firstLineTitle(m.text),
+        description: m.text.slice(0, 4000),
+        space: 'solo',
+        priority: 'P2',
+      });
+      await refreshWorkspace();
+      openTaskTab(created.id);
+    } catch (e) {
+      flashToast(String(e));
+    }
+  }
+
+  // Cockpit panel management (used inside Edit HUD mode & Plugin Catalog)
   const addPlugin = useCallback((id: PluginId, side: WingSide) => {
     updateCockpit(prev => {
       if (prev.panels.some(p => p.id === id)) return prev;
@@ -343,20 +456,20 @@ function App() {
     messages,
     telemetry,
     perf,
-    tasks,
-    note,
-    noteSaved,
+    tasks: wsTasks,
+    logEntries,
     busy: phase === 'loading' || phase === 'sending',
     probing,
     launchStatus,
-    onNoteChange: handleNoteChange,
+    onQuickLog: handleQuickLog,
+    onOpenPilotLog: openPilotLogTab,
     onJumpToMessage: handleJump,
-    onAddTask: text => updateTasks(prev => [...prev, {id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text, done: false}]),
-    onToggleTask: id => updateTasks(prev => prev.map(t => t.id === id ? {...t, done: !t.done} : t)),
-    onDeleteTask: id => updateTasks(prev => prev.filter(t => t.id !== id)),
+    onQuickAddTask: handleQuickAddTask,
+    onToggleTaskDone: handleToggleTaskDone,
+    onOpenTask: openTaskTab,
     onRotate: () => void handleRotate(),
     onProbeLlm: () => void handleProbeLlm(),
-    onRefresh: () => void load(),
+    onRefresh: () => { void load(); void refreshWorkspace(); },
     onToggleMirror: () => {
       setMirrorWarn(false);
       updateCockpit(prev => ({...prev, mirrorToTelegram: !prev.mirrorToTelegram}));
@@ -365,8 +478,9 @@ function App() {
     onFocusMode: () => setMode('Focus'),
     onOpenAdmin: () => { location.hash = 'admin'; },
   }), [
-    cockpit, messages, telemetry, perf, tasks, note, noteSaved, phase, probing, launchStatus,
-    handleNoteChange, handleJump, updateTasks, handleRotate, handleProbeLlm, load, updateCockpit, handleLaunchTool,
+    cockpit, messages, telemetry, perf, wsTasks, logEntries, phase, probing, launchStatus,
+    handleQuickLog, openPilotLogTab, handleJump, handleQuickAddTask, handleToggleTaskDone,
+    openTaskTab, handleRotate, handleProbeLlm, load, refreshWorkspace, updateCockpit, handleLaunchTool,
   ]);
 
   if (admin) {
@@ -374,82 +488,134 @@ function App() {
   }
 
   const focusMode = mode === 'Focus';
-  const showLeftCue = !focusMode && zone > -1;
-  const showRightCue = !focusMode && zone < 1;
+  const openTasksCount = wsTasks.filter(t => t.status !== 'done' && t.status !== 'cancelled').length;
+  const teamUnread = wsTasks.reduce((acc, t) => acc + t.unread_count, 0);
+
+  const cycleMode = () => {
+    const idx = MODE_ORDER.indexOf(mode as typeof MODE_ORDER[number]);
+    setMode(MODE_ORDER[(idx + 1) % MODE_ORDER.length]);
+  };
 
   return (
-    <main className={`app studio ${quiet ? 'quiet' : ''} ${!cockpit.tiltWings ? 'flat-hud' : ''} ${focusMode ? 'focus-mode' : ''}`} data-zone={zone}>
-      <div className="holo-space" aria-hidden="true"/>
+    <main
+      className={`app studio ${quiet ? 'quiet' : ''} ${!cockpit.tiltWings ? 'flat-hud' : ''} ${focusMode ? 'focus-mode' : ''} ${editHud ? 'edit-hud-active' : ''}`}
+      data-zone={zone}
+    >
+      {/* Atmospheric CyberArch deep backdrop & horizon grid */}
+      <div className="holo-space" aria-hidden="true">
+        <div className="holo-horizon"/>
+      </div>
 
-      <header className="studio-bar">
-        <strong className="brand-mark" onClick={() => panTo(0)}>
-          ESQUADRA <span>// COCKPIT</span>
-        </strong>
-
-        <nav className="mode-switch" aria-label="Режим отображения">
-          {Object.entries(MODES).map(([m, Icon]) => (
-            <button key={m} className={mode === m ? 'active' : ''} aria-pressed={mode === m} onClick={() => setMode(m)}>
-              <Icon size={14}/>{m}
-            </button>
-          ))}
-        </nav>
+      {/* Ultra-slim frameless top telemetry ribbon (de-cluttered!) */}
+      <header className="studio-ribbon">
+        <div className="ribbon-left">
+          <strong className="brand-mark" onClick={() => panTo(0, 'brand')}>
+            ESQUADRA
+          </strong>
+          {telemetry && (
+            <span className={`ribbon-status ${telemetry.connection}`}>
+              <i/>{telemetry.connection === 'service' ? 'SERVICE' : 'LOCAL'}
+            </span>
+          )}
+          {telemetry && (
+            <span className={`ribbon-stat ${telemetry.ctx_pct >= 75 ? 'hot' : ''}`}>
+              EP#{telemetry.epoch_id} · CTX {telemetry.ctx_pct.toFixed(0)}%
+            </span>
+          )}
+          {toast && <span className="ribbon-toast" role="status">{toast}</span>}
+        </div>
 
         {!focusMode && (
-          <div className="camera-compass" role="group" aria-label="Камера HUD">
-            <button type="button" className="compass-arrow" aria-label="Камера влево" disabled={zone === -1} onClick={() => step(-1)}>
-              <ChevronLeft size={14}/>
-            </button>
-            {ZONES.map(([z, label]) => (
-              <button
-                type="button"
-                key={z}
-                className={zone === z ? 'active' : ''}
-                aria-pressed={zone === z}
-                onClick={() => panTo(z)}
-              >
-                {label}
-              </button>
-            ))}
-            <button type="button" className="compass-arrow" aria-label="Камера вправо" disabled={zone === 1} onClick={() => step(1)}>
-              <ChevronRight size={14}/>
-            </button>
+          <div className="cam-reticle-wrap" role="group" aria-label="Камера HUD">
+            <button type="button" className={zone === -1 ? 'active' : ''} onClick={() => panTo(-1, 'reticle')}>NAV</button>
+            <div className="cam-reticle" ref={reticleRef} onClick={() => panTo(0, 'reticle')} title="Центрировать камеру (Ctrl+2)">
+              <span className="reticle-track"/>
+              <span className="reticle-needle"/>
+            </div>
+            <button type="button" className={zone === 1 ? 'active' : ''} onClick={() => panTo(1, 'reticle')}>OPS</button>
             <button
               type="button"
-              className={`compass-lock ${cockpit.edgePan ? 'auto' : 'locked'}`}
-              title={cockpit.edgePan ? 'Авто-сдвиг камеры от краёв включён' : 'Камера зафиксирована (ручное управление)'}
-              aria-label={cockpit.edgePan ? 'Зафиксировать камеру' : 'Включить авто-сдвиг камеры'}
+              className={`reticle-lock ${cockpit.edgePan ? 'auto' : 'locked'}`}
+              title={cockpit.edgePan ? 'Плавная камера включена (нажмите чтобы зафиксировать)' : 'Камера зафиксирована (ручное управление)'}
+              aria-label={cockpit.edgePan ? 'Зафиксировать камеру' : 'Включить плавную камеру'}
               aria-pressed={!cockpit.edgePan}
               onClick={() => updateCockpit(prev => ({...prev, edgePan: !prev.edgePan}))}
             >
-              {cockpit.edgePan ? <Unlock size={13}/> : <Lock size={13}/>}
-              <span>{cockpit.edgePan ? 'AUTO' : 'LOCK'}</span>
+              {cockpit.edgePan ? <Unlock size={11}/> : <Lock size={11}/>}
             </button>
           </div>
         )}
 
-        <div className="header-actions">
+        <div className="ribbon-right">
           <ThemePicker/>
+          {telemetry?.telegram && (
+            <button
+              type="button"
+              className={`ribbon-btn ${cockpit.mirrorToTelegram ? 'on' : ''}`}
+              aria-pressed={cockpit.mirrorToTelegram}
+              title={cockpit.mirrorToTelegram
+                ? 'Mirror to TG включён: диалог Desktop дублируется в Telegram'
+                : 'Включить Mirror to TG'}
+              onClick={() => {
+                setMirrorWarn(false);
+                updateCockpit(prev => ({...prev, mirrorToTelegram: !prev.mirrorToTelegram}));
+              }}
+            >
+              <Radio size={11}/> TG {cockpit.mirrorToTelegram ? 'ON' : 'OFF'}
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => { setCatalogSide(zone === -1 ? 'left' : 'right'); setCatalogOpen(true); }}
-            title="Добавить HUD-панель или настроить кокпит"
+            className={`ribbon-btn ${focusMode ? 'hot' : ''}`}
+            title="Переключить режим Work / Personal / Focus"
+            onClick={cycleMode}
           >
-            <Plus size={13}/> Панель
+            {focusMode ? <Focus size={11}/> : <Layers size={11}/>} {mode.toUpperCase()}
           </button>
-          <button type="button" onClick={openCommands}>Ctrl K</button>
-          <a className="admin-entry" href="#admin">ADMIN</a>
+          <button
+            type="button"
+            className={`ribbon-btn ${editHud ? 'hot' : ''}`}
+            aria-pressed={editHud}
+            title="Режим редактирования HUD (Ctrl+E)"
+            onClick={() => setEditHud(prev => !prev)}
+          >
+            {editHud ? <Check size={11}/> : <Sliders size={11}/>} {editHud ? 'DONE' : 'EDIT HUD'}
+          </button>
         </div>
       </header>
 
+      {/* Contextual Edit HUD bar — visible ONLY while editing */}
+      {editHud && (
+        <div className="edit-hud-strip" role="region" aria-label="Режим редактирования HUD">
+          <span>EDIT HUD // Перетаскивайте панели за ⠿, меняйте S/M/L или переносите между крыльями</span>
+          <div className="edit-hud-actions">
+            <button
+              type="button"
+              className="hairline-btn active"
+              onClick={() => { setCatalogSide(zone === -1 ? 'left' : 'right'); setCatalogOpen(true); }}
+            >
+              <Plus size={12}/> Каталог плагинов
+            </button>
+            <button type="button" className="hairline-btn" onClick={() => setEditHud(false)}>
+              <Check size={12}/> Готово
+            </button>
+          </div>
+        </div>
+      )}
+
       <dialog ref={commands} aria-label="Быстрые команды" onClose={() => setPaletteOpen(false)}>
-        <h2><Compass size={16}/> // COMMANDS</h2>
+        <h2><Compass size={15}/> // COMMANDS</h2>
         <form method="dialog">
+          <button onClick={() => { setCenterTab('chat'); panTo(0, 'palette'); }}>Открыть CHAT (диалог с Entity) · Alt+1</button>
+          <button onClick={() => openTaskTab()}>Открыть TASKS (Solo и командное репо) · Alt+2</button>
+          <button onClick={() => openPilotLogTab()}>Открыть PILOT LOG (журнал идей и проблем) · Alt+3</button>
           {!focusMode && <>
             <button onClick={() => panTo(-1, 'palette')}>Камера: 01 Левое крыло · Ctrl+1</button>
-            <button onClick={() => panTo(0, 'palette')}>Камера: 02 Чат Entity · Ctrl+2</button>
+            <button onClick={() => panTo(0, 'palette')}>Камера: 02 Центр · Ctrl+2</button>
             <button onClick={() => panTo(1, 'palette')}>Камера: 03 Правое крыло · Ctrl+3</button>
           </>}
-          <button onClick={() => setCatalogOpen(true)}>Кокпит: добавить / убрать HUD-панели</button>
+          <button onClick={() => setEditHud(prev => !prev)}>{editHud ? 'Выйти из Edit HUD · Ctrl+E' : 'Включить Edit HUD · Ctrl+E'}</button>
+          <button onClick={() => setCatalogOpen(true)}>Каталог HUD-плагинов и настройки камеры</button>
           <button onClick={() => void handleLaunchTool('browser')}>Открыть браузер</button>
           <button onClick={() => void handleLaunchTool('terminal')}>Открыть терминал</button>
           <button onClick={() => void handleProbeLlm()}>Проверить подключение к LLM</button>
@@ -458,8 +624,8 @@ function App() {
               {cockpit.mirrorToTelegram ? 'Telegram: выключить Mirror to TG' : 'Telegram: включить Mirror to TG'}
             </button>
           )}
-          {Object.keys(MODES).map(m => <button key={m} onClick={() => setMode(m)}>Режим: {m}</button>)}
-          <button onClick={() => void load()}>Обновить историю и телеметрию</button>
+          {MODE_ORDER.map(m => <button key={m} onClick={() => setMode(m)}>Режим: {m}</button>)}
+          <button onClick={() => { void load(); void refreshWorkspace(); }}>Обновить историю, задачи и PILOT LOG</button>
           <button onClick={() => { location.hash = 'admin'; }}>Administration</button>
           <button>Закрыть · Esc</button>
         </form>
@@ -476,40 +642,16 @@ function App() {
       />
 
       <div className="hud-viewport">
-        {showLeftCue && (
-          <button
-            type="button"
-            className={`edge-sensor edge-left ${edgeCue === 'left' ? 'charging' : ''}`}
-            aria-label="Сдвинуть камеру влево"
-            onClick={() => step(-1)}
-          >
-            <span className="edge-bar"/>
-            <ChevronLeft size={18}/>
-          </button>
-        )}
-
-        {showRightCue && (
-          <button
-            type="button"
-            className={`edge-sensor edge-right ${edgeCue === 'right' ? 'charging' : ''}`}
-            aria-label="Сдвинуть камеру вправо"
-            onClick={() => step(1)}
-          >
-            <ChevronRight size={18}/>
-            <span className="edge-bar"/>
-          </button>
-        )}
-
-        <div className="hud-stage" data-zone={zone}>
+        <div className="hud-stage" ref={stageRef} data-zone={zone}>
           {!focusMode && (
             <HoloWing
               side="left"
-              title="SECTOR 01 // LEFT WING"
-              peekHint="КРАЙ ◀"
+              title="01 // NAV & LOG"
               panels={leftPanels}
               ctx={cockpitCtx}
               active={zone === -1}
-              onFocusWing={() => panTo(-1)}
+              editMode={editHud}
+              onFocusWing={() => panTo(-1, 'wing')}
               onResize={resizePlugin}
               onMove={movePlugin}
               onSwapSide={swapPluginSide}
@@ -519,118 +661,162 @@ function App() {
           )}
 
           <section
-            className={`workspace panel ${zone === 0 || focusMode ? 'wing-active' : 'wing-peek'}`}
-            onClick={() => { if (!focusMode && zone !== 0) panTo(0); }}
+            className={`workspace ${zone === 0 || focusMode ? 'wing-active' : 'wing-peek'}`}
+            onClick={() => { if (!focusMode && zone !== 0) panTo(0, 'wing'); }}
           >
             <div className="workspace-top">
-              <b><span>✳</span> {name}</b>
-              <div className="chat-pills">
-                {telemetry && <>
-                  <span className={`pill-link ${telemetry.connection}`}>
-                    <i/>{telemetry.connection === 'service' ? 'SERVICE' : 'LOCAL'}
-                  </span>
-                  {telemetry.telegram && (
-                    <button
-                      type="button"
-                      className={`pill-mirror ${cockpit.mirrorToTelegram ? 'on' : ''}`}
-                      aria-pressed={cockpit.mirrorToTelegram}
-                      title={cockpit.mirrorToTelegram
-                        ? 'Mirror to TG включён: ответы из Desktop дублируются в Telegram'
-                        : 'Включить Mirror to TG: дублировать диалог Desktop в Telegram'}
-                      onClick={e => {
-                        e.stopPropagation();
-                        setMirrorWarn(false);
-                        updateCockpit(prev => ({...prev, mirrorToTelegram: !prev.mirrorToTelegram}));
-                      }}
-                    >
-                      <Radio size={12}/> TG {cockpit.mirrorToTelegram ? 'ON' : 'OFF'}
-                    </button>
-                  )}
-                  <span className="pill-stat">EP #{telemetry.epoch_id}</span>
-                  <span className={`pill-stat ${telemetry.ctx_pct >= 75 ? 'hot' : ''}`}>
-                    CTX {telemetry.ctx_pct.toFixed(0)}%
-                  </span>
-                </>}
+              <div className="ws-identity">
+                <b><span>✳</span> {name}</b>
+              </div>
+
+              <nav className="center-tabs" role="tablist" aria-label="Разделы кокпита">
                 <button
                   type="button"
-                  aria-label="Обновить историю"
-                  title="Обновить историю и телеметрию"
-                  onClick={e => { e.stopPropagation(); void load(); }}
-                  disabled={phase === 'loading' || phase === 'sending'}
+                  role="tab"
+                  aria-selected={centerTab === 'chat'}
+                  className={centerTab === 'chat' ? 'active' : ''}
+                  onClick={e => { e.stopPropagation(); setCenterTab('chat'); }}
                 >
-                  <RefreshCw size={15}/>
+                  <MessageSquare size={12}/> CHAT
+                  {phase === 'sending' && <em className="tab-pulse">…</em>}
                 </button>
-              </div>
-            </div>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={centerTab === 'tasks'}
+                  className={centerTab === 'tasks' ? 'active' : ''}
+                  onClick={e => { e.stopPropagation(); setCenterTab('tasks'); }}
+                >
+                  <CheckSquare size={12}/> TASKS
+                  <span className="tab-count">{openTasksCount}</span>
+                  {teamUnread > 0 && <em className="unread-dot">+{teamUnread}</em>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={centerTab === 'log'}
+                  className={centerTab === 'log' ? 'active' : ''}
+                  onClick={e => { e.stopPropagation(); setCenterTab('log'); }}
+                >
+                  <BookOpen size={12}/> PILOT LOG
+                  <span className="tab-count">{logEntries.length}</span>
+                </button>
+              </nav>
 
-            <div className="messages" role="log" ref={log}>
-              {messages.map((m, i) => (
-                <article key={m.id ?? i} className={`${m.role}-message ${highlightIdx === i ? 'flash' : ''}`}>
-                  <div className="msg-head">
-                    <b>{m.role === 'user' ? 'Вы' : name}</b>
-                    {m.channel === 'telegram' && <span className="chan-tg">TG</span>}
-                    {m.ts && <span className="msg-time">{shortTime(m.ts)}</span>}
-                  </div>
-                  <div className="msg-body">{m.text}</div>
-                </article>
-              ))}
-              {phase === 'ready' && !messages.length && (
-                <div className="empty">
-                  <span>✳</span>
-                  <strong>С чего начнём?</strong>
-                  <small>Подведите мышь к краю экрана для панорамы HUD или нажмите «+ Панель», чтобы собрать свой кокпит.</small>
-                </div>
-              )}
-              {phase === 'loading' && <p className="status-line">Открываю историю и телеметрию…</p>}
-              {phase === 'sending' && <p className="status-line pulse">Entity думает…</p>}
-            </div>
-
-            {phase === 'error' && (
-              <div role="alert">
-                {error}{' '}
-                <button type="button" onClick={() => void load()}>Обновить историю</button>
-              </div>
-            )}
-            {mirrorWarn && phase === 'ready' && (
-              <div className="mirror-warn" role="status">
-                Ответ получен, но не удалось продублировать в Telegram (проверьте сеть/токен).
-              </div>
-            )}
-
-            <div className="composer">
-              <textarea
-                ref={input}
-                aria-label="Сообщение"
-                placeholder="Напишите сообщение…"
-                value={draft}
-                readOnly={phase === 'sending'}
-                onChange={e => setDraft(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    void send();
-                  }
-                }}
-              />
-              <button type="button" aria-label="Отправить" disabled={!canSend} onClick={() => void send()}>
-                <ArrowUp/>
+              <button
+                type="button"
+                className="ws-refresh-btn"
+                aria-label="Обновить всё"
+                title="Обновить историю, задачи и PILOT LOG"
+                onClick={e => { e.stopPropagation(); void load(); void refreshWorkspace(); }}
+                disabled={phase === 'loading' || phase === 'sending'}
+              >
+                <RefreshCw size={14} className={phase === 'loading' ? 'spin' : ''}/>
               </button>
             </div>
-            <small className="composer-foot">
-              <span>{size > 65536 ? 'Сообщение больше 64 КБ' : 'Enter — отправить · Shift + Enter — новая строка'}</span>
-              {!focusMode && <span className="hint-cam">Края / Alt+←→ — камера · ⠿ — перетащить панель</span>}
-            </small>
+
+            {centerTab === 'chat' && (
+              <>
+                <div className="messages" role="log" ref={log}>
+                  {messages.map((m, i) => (
+                    <article key={m.id ?? i} className={`${m.role}-message ${highlightIdx === i ? 'flash' : ''}`}>
+                      <div className="msg-head">
+                        <b>{m.role === 'user' ? 'Вы' : name}</b>
+                        {m.channel === 'telegram' && <span className="chan-tg">TG</span>}
+                        {m.ts && <span className="msg-time">{shortTime(m.ts)}</span>}
+                        <span className="msg-actions">
+                          <button type="button" title="Сохранить в PILOT LOG" onClick={() => void handleMessageToLog(m)}>
+                            <BookOpen size={11}/> В лог
+                          </button>
+                          <button type="button" title="Создать задачу из сообщения" onClick={() => void handleMessageToTask(m)}>
+                            <Plus size={11}/> В задачу
+                          </button>
+                        </span>
+                      </div>
+                      <div className="msg-body">{m.text}</div>
+                    </article>
+                  ))}
+                  {phase === 'ready' && !messages.length && (
+                    <div className="empty">
+                      <span>✳</span>
+                      <strong>С чего начнём?</strong>
+                      <small>Ведите мышь к краям экрана для плавного панорамирования HUD или переключитесь на TASKS и PILOT LOG.</small>
+                    </div>
+                  )}
+                  {phase === 'loading' && <p className="status-line">Синхронизация истории и телеметрии…</p>}
+                  {phase === 'sending' && <p className="status-line pulse">Entity думает… (TASKS и PILOT LOG работают без задержек)</p>}
+                </div>
+
+                {phase === 'error' && (
+                  <div role="alert">
+                    {error}{' '}
+                    <button type="button" onClick={() => void load()}>Обновить историю</button>
+                  </div>
+                )}
+                {mirrorWarn && phase === 'ready' && (
+                  <div className="mirror-warn" role="status">
+                    Ответ получен, но не удалось продублировать в Telegram (проверьте сеть/токен).
+                  </div>
+                )}
+
+                <div className="composer">
+                  <textarea
+                    ref={input}
+                    aria-label="Сообщение"
+                    placeholder="Напишите сообщение… (например: «Запиши в pilot log идею: …»)"
+                    value={draft}
+                    readOnly={phase === 'sending'}
+                    onChange={e => setDraft(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void send();
+                      }
+                    }}
+                  />
+                  <button type="button" aria-label="Отправить" disabled={!canSend} onClick={() => void send()}>
+                    <ArrowUp size={16}/>
+                  </button>
+                </div>
+                <small className="composer-foot">
+                  <span>{size > 65536 ? 'Сообщение больше 64 КБ' : 'Enter — отправить · Shift+Enter — новая строка'}</span>
+                  <span className="hint-cam">Alt+1/2/3 · Ctrl+E — Edit HUD · Ctrl+K</span>
+                </small>
+              </>
+            )}
+
+            {centerTab === 'tasks' && (
+              <TasksPanel
+                tasks={wsTasks}
+                repos={repos}
+                selectedTaskId={selectedTaskId}
+                onSelectTask={setSelectedTaskId}
+                onRefresh={refreshWorkspace}
+                onSendToChat={sendToChat}
+              />
+            )}
+
+            {centerTab === 'log' && (
+              <PilotLogPanel
+                entries={logEntries}
+                repos={repos}
+                mounts={telemetry?.mounts ?? []}
+                onRefresh={refreshWorkspace}
+                onOpenTask={openTaskTab}
+                onSendToChat={sendToChat}
+              />
+            )}
           </section>
 
           {!focusMode && (
             <HoloWing
               side="right"
-              title="SECTOR 03 // RIGHT WING"
-              peekHint="КРАЙ ▶"
+              title="03 // OPS & CORE"
               panels={rightPanels}
               ctx={cockpitCtx}
               active={zone === 1}
-              onFocusWing={() => panTo(1)}
+              editMode={editHud}
+              onFocusWing={() => panTo(1, 'wing')}
               onResize={resizePlugin}
               onMove={movePlugin}
               onSwapSide={swapPluginSide}
@@ -640,6 +826,19 @@ function App() {
           )}
         </div>
       </div>
+
+      {/* Minimalist CyberArch notched bottom dock */}
+      <CyberDock
+        activeTab={centerTab}
+        openTasksCount={openTasksCount}
+        teamUnread={teamUnread}
+        logCount={logEntries.length}
+        editHud={editHud}
+        onSelectTab={tab => { setCenterTab(tab); panTo(0, 'dock'); }}
+        onLaunchTool={tool => void handleLaunchTool(tool)}
+        onToggleEditHud={() => setEditHud(prev => !prev)}
+        onOpenCommands={openCommands}
+      />
     </main>
   );
 }

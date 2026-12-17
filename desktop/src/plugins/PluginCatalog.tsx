@@ -28,15 +28,15 @@ export function PluginCatalog({
         onClick={e => e.stopPropagation()}
       >
         <div className="hud-modal-head">
-          <h2><Layers size={16}/> COCKPIT // ПЛАГИНЫ И HUD</h2>
-          <button type="button" className="hud-btn icon" aria-label="Закрыть" onClick={onClose}><X size={16}/></button>
+          <h2><Layers size={15}/> COCKPIT // ПЛАГИНЫ И HUD</h2>
+          <button type="button" className="hairline-btn icon" aria-label="Закрыть" onClick={onClose}><X size={15}/></button>
         </div>
 
         <div className="hud-modal-group">
           <small><Sliders size={11}/> КАМЕРА И КАНАЛЫ</small>
           <div className="settings-trio">
             <label className="hud-switch-row compact">
-              <span><b>Сдвиг камеры от краёв</b><small>Авто-панорама у границ окна</small></span>
+              <span><b>Плавная камера</b><small>Инерционное скольжение к краям</small></span>
               <input
                 type="checkbox"
                 checked={cockpit.edgePan}
@@ -44,7 +44,7 @@ export function PluginCatalog({
               />
             </label>
             <label className="hud-switch-row compact">
-              <span><b>Наклон крыльев</b><small>Голографический угол неактивных крыльев</small></span>
+              <span><b>Перспектива крыльев</b><small>Лёгкий 3D-разворот боковых модулей</small></span>
               <input
                 type="checkbox"
                 checked={cockpit.tiltWings}
@@ -63,7 +63,7 @@ export function PluginCatalog({
         </div>
 
         <div className="hud-modal-group">
-          <small>ДОСТУПНЫЕ HUD-ПЛАГИНЫ ({cockpit.panels.length} / {PLUGINS.length} АКТИВНО) · ПЕРЕТАСКИВАЙТЕ ЗА ⠿ И МЕНЯЙТЕ РАЗМЕР S/M/L</small>
+          <small>ДОСТУПНЫЕ HUD-МОДУЛИ ({cockpit.panels.length} / {PLUGINS.length} АКТИВНО) · В РЕЖИМЕ EDIT HUD ПЕРЕТАСКИВАЙТЕ И МЕНЯЙТЕ S/M/L</small>
           <div className="plugin-grid">
             {PLUGINS.map(spec => {
               const placed = activeMap.get(spec.id);
@@ -114,10 +114,10 @@ export function PluginCatalog({
         </div>
 
         <div className="hud-modal-foot">
-          <button type="button" className="hud-btn" onClick={() => onChange(structuredClone(DEFAULT_COCKPIT))}>
-            <RotateCcw size={13}/> Сбросить кокпит
+          <button type="button" className="hairline-btn" onClick={() => onChange(structuredClone(DEFAULT_COCKPIT))}>
+            <RotateCcw size={12}/> Сбросить кокпит
           </button>
-          <button type="button" className="hud-btn primary" onClick={onClose}>Готово</button>
+          <button type="button" className="hairline-btn active" onClick={onClose}>Готово</button>
         </div>
       </section>
     </div>

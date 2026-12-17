@@ -1,6 +1,21 @@
 # Esquadra desktop (Tauri 2)
 
-Linux / WSLg, configured Entity home, Node 22+, stable Rust and the [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/#linux) including WebKitGTK 4.1. The desktop is separate from the Python wheel. From the repository root:
+Native Windows (WebView2 + DirectX GPU) and Linux/WSLg desktop cockpit for Entity. Requires a configured Entity home, Node 22+, and stable Rust. The desktop is separate from the Python wheel.
+
+## Native Windows build (recommended on WSL2 hosts for 60–165 FPS GPU rendering)
+
+WSLg software RDP caps animated Linux WebKitGTK around 1–28 FPS. Building the native Windows `esquadra.exe` gives WebView2 DirectX GPU acceleration while keeping Entity, SQLite, Telegram, and Userland stores inside WSL2 over a shell-free `wsl.exe --exec` stdio pipe:
+
+```sh
+cd desktop
+sh build-windows.sh --install
+```
+
+The installer copies `esquadra.exe` to `%LOCALAPPDATA%\Esquadra\` and writes a local `esquadra-bridge.json` sidecar (never exposed to the webview) specifying `wsl_distro`, `wsl_python`, `agentos_home`, and `autostart_service`. All fields can also be overridden via `ESQUADRA_WSL_DISTRO`, `ESQUADRA_WSL_PYTHON`, `ESQUADRA_AGENTOS_HOME`, and `ESQUADRA_AUTOSTART_SERVICE`.
+
+## Linux build
+
+Requires the [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/#linux) including WebKitGTK 4.1. From the repository root:
 
 ```sh
 uv sync --frozen
@@ -10,16 +25,20 @@ npm run tauri build -- --debug --no-bundle
 ESQUADRA_PYTHON="$PWD/../.venv/bin/python" ./src-tauri/target/debug/esquadra
 ```
 
-To add a menu entry after building, run `sh install-launcher.sh` from this directory. Keep the checkout and virtual environment in place. Remove the `esquadra.desktop` entry from the user applications directory to uninstall the shortcut.
+To add a Linux menu entry after building, run `sh install-launcher.sh` from this directory.
 
-The app starts `entity_adapters.desktop` over private pipes. It uses `AGENTOS_HOME` or `~/.agentos`. If the background `entity up` (or `entity telegram`) service is already running, Desktop attaches to it automatically — sharing live history, real-time Telegram sync and epoch controls. Set `ESQUADRA_AUTOSTART_SERVICE=1` (enabled by `install-launcher.sh`) to automatically start the detached `entity up` service if no runtime is active, so both Desktop and Telegram stay available even after closing the window. Otherwise Desktop opens the home in local single-owner mode. Stop any conflicting interactive terminal chat first. A menu launch inherits the desktop environment, not shell-only API keys. No local chat server or browser is required.
+## Runtime & Architecture
 
-Standard builds use Cyberpunk only. The theme picker and the unfinished `iris-light` and `iris-dark` themes remain available in private preview mode. Standard builds leave the saved preview preference unchanged.
+The app opens two narrow, independent stdio JSON-lines pipes (no network listener):
+- **`entity_adapters.desktop`**: chat history, message turns, epoch rotation, non-billable TCP LLM reachability probe, host CPU/RAM/Disk telemetry, and automatic `logs/desktop-telemetry.jsonl` (`0600`, no message bodies or secrets).
+- **`entity_adapters.workspace_bridge`**: non-blocking Userland `TASKS` (Solo + shared-repo `aos/tasks` co-working) and `PILOT LOG` (`~/.agentos/pilot-log/`) so task and journal operations never block on LLM turns.
 
-Private previews can change the displayed theme family name with `VITE_THEME_FAMILY=example npm run build -- --mode private`. This only changes labels, not stored preferences. Do not distribute private previews.
+If the background `entity up` (or `entity telegram`) service is already running, Desktop attaches to it automatically — sharing live history, real-time Telegram sync, and opt-in `Mirror to TG` (with secret scrubbing). With `ESQUADRA_AUTOSTART_SERVICE=1` (enabled by default in both launchers), Desktop starts detached `entity up` in the background if no runtime is active; closing the window leaves Entity and Telegram running.
 
-The studio is a configurable pilot cockpit with translucent floating holographic HUD panels and three camera sectors: `01 NAV` (left wing), `02 CHAT` (center Entity dialogue) and `03 OPS` (right wing). The window opens maximized by default and uses lightweight GPU-composited transitions without software backdrop blurs for smooth WSLg rendering.
+## Cockpit HUD & Controls
 
-HUD panels are modular plugins registered in `desktop/src/plugins/registry.tsx` (Clock, Memory & Search, Pilot Note, Workbenches, LLM & Kernel, Host Resources & UI FPS, Quick Launcher for allowlisted Browser/Terminal, Kernel Workers, Tasks & Task Cards, Channels & Telegram). Drag any panel by its grip handle to reorder or move between wings, toggle its size (`S / M / L`), swap wings (`⇄`), remove it, or open `+ Панель` to add plugins from the catalog. Every desktop run records non-sensitive operational metrics (`bridge_start`, `ipc` timings, UI `session_start` boot latency, periodic `perf` FPS/IPC bursts, `camera_pan`, `action`) to `logs/desktop-telemetry.jsonl` (`0600`, no message bodies or secrets).
-
-Move the pointer near the left or right edge to pan the camera smoothly, click a peeking panel or compass button, or use `Alt+Left`/`Alt+Right` and `Ctrl+1`/`2`/`3`. Lock edge panning or enable `Mirror to TG` (which forwards Desktop turns to the authorized Telegram owner after secret scrubbing) from the chat header or plugin catalog. `Work`, `Personal` and `Focus` adjust layout emphasis on the same conversation. `Ctrl+K` opens the command palette. Only appearance settings in Administration apply; other admin fields remain local drafts. Do not enter credentials there.
+- **Frameless CyberArch-Shell HUD**: translucent floating modules over an atmospheric void backdrop, custom SVG system/context gauges (`CPU`, `RAM`, `Disk`, `Epoch`, `Context`, `KV Hit`), minimalist top telemetry ribbon, and notched bottom launch dock.
+- **Unified Studio Tabs**: `CHAT`, `TASKS`, and `PILOT LOG` (`Alt+1/2/3`), plus hover quick-actions (`В лог`, `В задачу`) on messages.
+- **Edit HUD (`Ctrl+E`)**: all layout controls (drag grips, `S/M/L` sizing, wing swap, remove, `+ Панель` catalog) stay hidden in operational mode and appear only while `Edit HUD` is active.
+- **Continuous Spring Camera**: critically damped spring pan with a 56% center deadzone and smooth proportional glide toward outer edges; click a wing/reticle or press `Ctrl+1/2/3` / `Alt+←/→` to focus smoothly, or toggle `Lock` in the top reticle.
+- **Standard Builds**: Cyberpunk only (`iris-light` / `iris-dark` remain gated in private preview builds). `Ctrl+K` opens the command palette.

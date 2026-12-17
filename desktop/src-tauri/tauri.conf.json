@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Esquadra",
+  "identifier": "app.esquadra.desktop",
+  "build": { "beforeBuildCommand": "npm run build", "frontendDist": "../dist" },
+  "app": {
+    "windows": [{"title":"Esquadra", "width":1180, "height":800, "minWidth":760, "minHeight":520}],
+    "security": {"csp":"default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; object-src 'none'; base-uri 'none'"}
+  },
+  "bundle": {"active":false, "icon":["icons/icon.png"]}
+}

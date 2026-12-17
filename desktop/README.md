@@ -4,10 +4,25 @@ Minimalist native Windows (WebView2 + DirectX GPU) and Linux/WSLg desktop client
 
 ## Native Windows build (recommended on WSL2 hosts)
 
-Building the native Windows `esquadra.exe` gives WebView2 DirectX GPU acceleration while keeping Entity, SQLite, and Telegram inside WSL2 over a shell-free `wsl.exe --exec` stdio pipe:
+Building the native Windows `esquadra.exe` gives WebView2 DirectX GPU acceleration while keeping Entity, SQLite, and Telegram inside WSL2 over a shell-free `wsl.exe --exec` stdio pipe.
+
+One-time cross-compilation setup inside WSL2 (requires `cargo`, `npm`, and LLVM `clang-cl` / `lld-link` / `llvm-lib` / `llvm-rc`):
+
+```sh
+if ! command -v xwin >/dev/null 2>&1; then
+  mkdir -p ~/.local/bin
+  curl -fsSL https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz \
+    | tar -xz -C ~/.local/bin --strip-components=1 xwin-0.10.0-x86_64-unknown-linux-musl/xwin
+fi
+~/.local/bin/xwin --accept-license --temp --arch x86_64 splat --output ~/.local/opt/xwin-sdk
+rustup target add x86_64-pc-windows-msvc
+```
+
+Build the frontend and native Windows executable, and install `esquadra.exe` + its bridge config into `%LOCALAPPDATA%\Esquadra\`:
 
 ```sh
 cd desktop
+npm ci
 sh build-windows.sh --install
 ```
 

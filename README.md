@@ -1,41 +1,60 @@
-# AgentOS 0.2.0rc1
+# AgentOS (`entity`) — 0.2.0rc1
 
-**[По-русски: как установить и начать чат](#первый-запуск)** · [Quick start](#quick-start) · [Telegram](#telegram) · [Architecture](ARCHITECTURE.md)
+**[По-русски: старт за 2 минуты](#первый-запуск)** · [Quick start](#quick-start) · [Desktop Studio](desktop/README.md) · [Telegram](#telegram) · [Mission Control](toolbox/README.md)
 
-AgentOS is a personal AI assistant you run from a terminal. Chat with it, give it background tasks or ask it to watch a file for changes. The command is called `entity`.
+**Your personal AI assistant, running locally on your machine — one shared mind across Terminal, Telegram and Desktop Studio.**
 
-Your conversation and settings live on your computer. The AI model runs at your chosen provider, which receives your messages and assistant context. This is not an offline chatbot.
+Keep your history, notes, tasks and workbenches on your own computer (`~/.agentos`) while connecting to your **ChatGPT plan** (no API key required) or OpenAI, Anthropic and Gemini APIs.
 
-> **Experimental / Pre-MVP.** Start with test data. Commands, configuration and storage formats may change. Do not run `pip install agentos` or `pip install entity`: both PyPI packages are unrelated.
+### Why AgentOS instead of a browser chat?
 
-## Quick start
+- **One live assistant everywhere:** start a conversation in Terminal or **[Esquadra Desktop Studio](desktop/README.md)** (native Tauri 2 panoramic HUD), continue it from your phone in **[Telegram](#telegram)** — synced live through one local service (`entity up`).
+- **Built-in personal journal & task flow:** tell Entity to capture ideas, problems and decisions in your local Markdown + FTS5 **`PILOT LOG`** (`entity log`), and turn them into Solo or conflict-free Git team tasks (`entity tasks`).
+- **Works with your local files & in the background:** read-only workbench inspection, opt-in web search, **[file watchers](#return-to-a-decision)** that ping you when a decision file changes, and **isolated Linux `bwrap` workers** with verifiers.
+- **Fast KV-cache epochs & zero lock-in:** Python 3.12 stdlib-only kernel (`dependencies = []`), prompt-cache-first epochs (`/rotate`), local SQLite WAL history and encrypted offline recovery capsules.
 
-**1. Install once** in a Linux terminal or Ubuntu on Windows via [WSL2](https://learn.microsoft.com/windows/wsl/install), not PowerShell:
+```text
+  Terminal (entity)  ──┐
+  Desktop HUD (Tauri) ─┼──▶  Local Entity Runtime (~/.agentos, SQLite WAL)  ──▶  ChatGPT / Claude / OpenAI / Gemini
+  Telegram Bot       ──┘        ├── PILOT LOG (personal Markdown + FTS5)
+                                ├── aos/tasks (Solo + Git team co-working)
+                                ├── File Watchers & Cron Triggers
+                                └── Sandboxed Workers (Linux bwrap + verifiers)
+```
+
+> **Note:** Your data lives locally on your computer, while messages and assistant context are sent to your chosen AI provider (this is not an offline model). Experimental pre-MVP — start with non-sensitive data. Do not run `pip install agentos` or `pip install entity` (unrelated PyPI packages).
+
+## Quick start (2 minutes)
+
+**1. Install once** in a Linux terminal or Ubuntu on Windows via [WSL2](https://learn.microsoft.com/windows/wsl/install) (not PowerShell):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bertigerr/AOS/main/install.sh | sh
 ```
 
-The [installer](install.sh) installs [uv](https://docs.astral.sh/uv/) if missing, uses Python 3.12 and installs the CLI from GitHub `main` for your user. It may add the tools directory to your shell's `PATH`. No Git, checkout or `sudo` required.
+The [installer](install.sh) sets up [uv](https://docs.astral.sh/uv/) and Python 3.12 if needed and installs the `entity` CLI for your user. No Git, checkout or `sudo` required.
 
-**2. Open a new terminal** and run this command, both now and next time:
+**2. Open a new terminal** and launch Entity:
 
 ```bash
 entity
 ```
 
-**3. Choose how to connect** on the first launch:
+**3. Connect a model & personalize Entity:**
 
-- **1 — ChatGPT:** open the displayed link on this computer, confirm **AgentOS** and choose a model number in the terminal. Requires OpenSSL 3 and an eligible account. Uses your [plan limits](https://chatgpt.com/settings/usage), not your ChatGPT history.
-- **2–4 — OpenAI, Anthropic or Gemini API:** enter a model ID and your API key at the hidden prompt. The key is saved locally in a private file. API calls are billed separately. Prefer an environment variable? See [manual API setup](#api-key-setup).
+- **1 — Continue with ChatGPT (no API key):** open the local link in your browser, confirm **AgentOS**, and press Enter for the default model (or pick a number). Requires OpenSSL 3 and an eligible account; uses your [ChatGPT plan limits](https://chatgpt.com/settings/usage), not your ChatGPT history.
+- **2–4 — OpenAI, Anthropic or Gemini API:** press Enter to pick the recommended default model (or choose a number / enter any custom model ID) and paste your API key at the hidden prompt. Keys are saved locally in a `0600` file. Prefer an environment variable? See [manual API setup](#api-key-setup).
+- **1-minute onboarding wizard:** choose EN/RU, gender, a name (e.g. `Eva-Lyn`, or leave blank for a suggestion), and an optional 5-question brief. Confirm **Save and greet me** — Entity immediately introduces itself tailored to your goals. Change anytime with `/settings`.
 
-**Personalize Entity.** On the first standalone terminal chat (also after upgrading an existing profile), use ↑/↓ or Tab to move, ←/→ to choose EN/RU and gender, then enter a name (up to 8 Latin letters including optional hyphens, e.g. `Eva-Lyn`). Leave it blank for a local suggestion. Esc on this screen skips setup. The optional five-question brief accepts a nickname in any language. Press Space to mark multiple goals, Enter to continue or Esc to skip a question.
+**4. Try your first 3 “aha” prompts right away:**
 
-Confirm to save and request a greeting. The wizard itself makes no model calls. Your preferences in `identity/SOUL.md` and `identity/USER.md` are part of the context sent to your model. Use `/settings` in standalone chat to change them or repeat the brief. Changes start a new epoch without deleting the chat archive.
+1. **Personal memory in `PILOT LOG`:** *“Log an idea in my PILOT LOG: automate weekly project summaries and send changes to Telegram.”* — then inspect it locally with `entity log list` or ask Entity to search your log later.
+2. **Turn thoughts into tasks:** use `entity tasks create "..."` or `entity tasks from-log <id>` to manage Solo or shared Git (`aos/tasks`) tasks.
+3. **Go live across Desktop & Telegram:** run `entity up` for background watchers/workers and [Telegram](#telegram) live sync, or build **[Esquadra Desktop Studio](desktop/README.md)** for the floating HUD with `CHAT`, `TASKS` and `PILOT LOG` tabs.
 
-Try **“Help me plan three dinners for two.”** Type `/quit` to exit. Run `entity setup` to reconnect or `entity diagnose` to troubleshoot. Your data lives in `~/.agentos` by default.
+Type `/quit` to exit. Run `entity setup` to switch providers or `entity diagnose` to troubleshoot.
 
-**Update:** run `entity update --check`, stop Entity, then run `entity update` for the latest stable release. See [updates and rollback](#updates-and-rollback). **Uninstall the CLI** without deleting your assistant data:
+**Update:** run `entity update --check`, stop Entity, then `entity update`. See [updates and rollback](#updates-and-rollback). **Uninstall the CLI** without deleting `~/.agentos`:
 
 ```bash
 UV_TOOL_DIR="$HOME/.local/share/entity/tools" uv tool uninstall agentos
@@ -44,40 +63,42 @@ UV_TOOL_DIR="$HOME/.local/share/entity/tools" uv tool uninstall agentos
 ## Первый запуск
 
 <details>
-<summary><strong>Открыть инструкцию на русском: от скачивания до первого ответа</strong></summary>
+<summary><strong>Открыть инструкцию на русском: установка, первый вау-сценарий, Telegram и Desktop</strong></summary>
 
-AgentOS — персональный ИИ-ассистент. Пока это программа для терминала, а не приложение с иконкой. Для первого разговора не нужны Telegram, сервер или аккаунт GitHub.
+**AgentOS (`entity`)** — персональный ИИ-ассистент, который живёт на вашем компьютере: единый диалог и память в **терминале**, **[Desktop Studio (Esquadra)](desktop/README.md)** и **[Telegram](#telegram)**, плюс личный журнал **`PILOT LOG`**, задачи **`aos/tasks`**, отслеживание файлов и фоновые воркеры. Для первого разговора не нужны сервер, Telegram или аккаунт GitHub.
 
-**Где вводить команды:** в терминале Linux. На Windows сначала [установите WSL2 с Ubuntu](https://learn.microsoft.com/ru-ru/windows/wsl/install), затем откройте **Ubuntu** через меню «Пуск». Команды ниже выполняйте в Ubuntu, не в PowerShell.
+**Где вводить команды:** в терминале Linux. На Windows сначала [установите WSL2 с Ubuntu](https://learn.microsoft.com/ru-ru/windows/wsl/install), затем откройте **Ubuntu** через меню «Пуск» (не PowerShell).
 
-**1. Установите программу.** Скопируйте команду в терминал и нажмите Enter:
+**1. Установите `entity` одной командой:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bertigerr/AOS/main/install.sh | sh
 ```
 
-[Установщик](install.sh) скачает программу с GitHub и при необходимости установит `uv` и Python. Если Ubuntu пишет `curl: command not found`, выполните `sudo apt update && sudo apt install curl openssl`, затем повторите команду установки.
+[Установщик](install.sh) при необходимости сам поставит `uv` и Python 3.12. Если Ubuntu пишет `curl: command not found`, выполните `sudo apt update && sudo apt install curl openssl` и повторите команду.
 
-**2. Откройте новый терминал** и введите:
+**2. Откройте новый терминал** и запустите:
 
 ```bash
 entity
 ```
 
-**3. Выберите способ входа.** Введите номер и нажмите Enter:
+**3. Подключите модель (на русском, без ручного поиска Model ID):**
 
-- **1 — ChatGPT.** Откройте ссылку из терминала в браузере на этом же компьютере. Проверьте название **AgentOS**, подтвердите доступ, вернитесь в терминал и введите номер модели. Нужны OpenSSL 3 и подходящий аккаунт ChatGPT.
-- **2, 3 или 4 — API OpenAI, Anthropic или Gemini.** Укажите идентификатор модели и ключ провайдера. При вводе ключ не отображается. Он сохранится в закрытом файле на вашем компьютере. Запросы оплачиваются отдельно от подписки ChatGPT.
+- **1 — Войти через ChatGPT (без API-ключа):** откройте ссылку из терминала в браузере, подтвердите **AgentOS** и нажмите Enter (выберется модель по умолчанию) или введите номер. Нужны OpenSSL 3 и подходящий тариф ChatGPT.
+- **2, 3 или 4 — API OpenAI, Anthropic (Claude) или Google Gemini:** выберите готовую модель нажатием Enter (или введите номер / свой ID) и вставьте ключ в скрытое поле — ссылка на страницу создания ключа сразу покажется в терминале. Ключ сохранится локально в приватном файле (`0600`).
 
-**4. Настройте Entity.** При первом запуске чата в отдельном терминале, в том числе после обновления, выберите язык и пол стрелками ←/→. Переключайтесь между полями через ↑/↓ или Tab. Введите имя латиницей (до 8 символов вместе с дефисами, например `Eva-Lyn`) или оставьте поле пустым для автоматического выбора. Esc на первом экране пропустит настройку.
+**4. Знакомство за минуту:** выберите язык и пол стрелками ←/→, имя латиницей до 8 символов (например `Eva-Lyn`, или оставьте пустым) и при желании ответьте на 5 коротких вопросов. Нажмите **«Сохранить и начать знакомство»** — Entity сразу представится с учётом вашего профиля. Поменять настройки можно в любой момент командой `/settings`.
 
-Дальше — необязательный бриф из пяти вопросов. Своё имя можно написать по-русски. Пробел отмечает несколько целей, Enter подтверждает выбор, Esc пропускает вопрос. До подтверждения сохранения мастер не обращается к модели. При подтверждении Entity запросит приветствие. Настройки из `identity/SOUL.md` и `identity/USER.md` передаются модели вместе с контекстом чата.
+**5. Что попробовать сразу (то, чего нет в обычном браузерном чате):**
 
-В локальном чате без запущенного сервиса команда `/settings` позволяет изменить настройки или пройти бриф заново. Изменения начинают новую сессию с сохранением архива.
+- **Личный `PILOT LOG`:** напишите *«Запиши идею в PILOT LOG: раз в неделю собирать итоги по проекту и присылать изменения в Telegram»* — запись сразу ляжет в ваш локальный Markdown-журнал (`entity log list`), и Entity сможет искать по нему в следующих сессиях.
+- **Задачи и командная работа:** `entity tasks create "..."` или превращение записи из журнала в задачу через `entity tasks from-log <id>`.
+- **Живой Telegram и Desktop HUD:** подключите [Telegram](#telegram) и запустите `entity up` — ваш ассистент начнёт отвечать с телефона в ту же историю, а через [Desktop Studio](desktop/README.md) откроется панорамный интерфейс с вкладками `CHAT`, `TASKS` и `PILOT LOG`.
 
-**5. Напишите в чате:** «Предложи три простых ужина на двоих и составь список покупок». Для выхода введите `/quit`. **Завтра просто запустите `entity`** из любой папки. Для повторной настройки есть `entity setup`.
+Для выхода введите `/quit`. **Завтра просто введите `entity`** из любой папки. Повторная настройка — `entity setup`.
 
-Настройки и история хранятся в `~/.agentos`. Сообщения и контекст ассистента передаются провайдеру модели. История из ChatGPT не импортируется. Версия экспериментальная — начните без личных документов и паролей.
+История и настройки хранятся локально в `~/.agentos`, сообщения передаются выбранному ИИ-провайдеру. Версия экспериментальная — начните без критичных личных документов и паролей.
 
 </details>
 

@@ -64,7 +64,10 @@ def test_real_terminal_first_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert not crash_enabled(tmp_path)
     first = llm.requests[0]
     assert all(value in first.zone_a for value in ('Ai-Ra', 'Male', 'RU', 'Аня', 'Formal', 'Work, Everyday tasks'))
+    assert 'senior systems peer' not in first.zone_a
+    assert 'Configure `kernel.toml`' not in first.zone_a
     assert 'по-русски' in first.messages[-1].content
+    assert 'PILOT LOG' in first.messages[-1].content
     with KernelRuntime.open(tmp_path, llm=llm) as rt:
         assert rt.mmu.epoch_id == 3
         assert 'Ai-Rx' in rt.mmu.zone_a
@@ -77,26 +80,34 @@ def test_skip_brief_review_and_cancel(tmp_path: Path, monkeypatch: pytest.Monkey
     llm = EchoLLM()
     with KernelRuntime.open(tmp_path, llm=llm) as rt:
         screens: list[str] = []
-        keys = iter(['enter', 'enter', 'a', '-', 'enter', 'b', 'enter', 'down', 'enter', 'esc'])
+        # Identity (A-B) -> Skip brief -> Crash reports (On) -> Cancel on review: zero side effects.
+        keys = iter(['enter', 'enter', 'a', '-', 'enter', 'b', 'enter', 'down', 'enter', 'down', 'enter', 'esc'])
 
         def choose(screen: str) -> str:
             screens.append(screen)
             return next(keys)
 
         assert ui.configure(rt, choose, settings=False) == (False, '')
+        assert 'Automatically send crash reports?' in screens[-2]
         assert 'A-B · EN · Female' in screens[-1]
+        assert 'Crash reports: On' in screens[-1]
         assert 'A-B' not in rt.mmu.zone_a
+        assert not crash_enabled(tmp_path)
         assert not ui.preferences(tmp_path / 'identity/SOUL.md', ui.SOUL)
-        keys = iter(['enter', 'enter', 'enter', 'down', 'enter', 'enter', 'down', 'enter'])
+        # Complete setup with Crash reports = On -> Save and greet me is the very last screen.
+        keys = iter(['enter', 'enter', 'enter', 'down', 'enter', 'down', 'enter', 'enter'])
         ru, greeting = ui.configure(rt, choose, settings=False)
-        assert not ru and 'English' in greeting
-        assert 'Automatically send crash reports?' in screens[-1]
+        assert not ru and 'English' in greeting and 'PILOT LOG' in greeting
+        assert 'Automatically send crash reports?' in screens[-2]
+        assert 'Save and greet me' in screens[-1]
         assert crash_enabled(tmp_path)
         epoch = rt.mmu.epoch_id
         keys = iter(['down', 'down', 'enter', 'up', 'enter'])
         ui.configure(rt, choose, settings=True)
         assert not crash_enabled(tmp_path) and rt.mmu.epoch_id == epoch
         assert 'Systems & AI Engineer' not in rt.mmu.zone_a
+        assert 'senior systems peer' not in rt.mmu.zone_a
+        assert 'Configure `kernel.toml`' not in rt.mmu.zone_a
         assert not llm.requests
 
 

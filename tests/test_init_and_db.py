@@ -131,6 +131,34 @@ def test_interactive_setup_and_resume(tmp_path: Path, monkeypatch: pytest.Monkey
     assert f"entity chat --home {shlex.quote(str(home))}" in capsys.readouterr().out
 
 
+def test_setup_model_presets_and_ru_locale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                           capsys: pytest.CaptureFixture[str]) -> None:
+    home = tmp_path / "ru-node"
+    monkeypatch.setenv("AGENTOS_HOME", str(home))
+    monkeypatch.setenv("LC_ALL", "ru_RU.UTF-8")
+    monkeypatch.delenv("AGENTOS_ROOT_API_KEY", raising=False)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    # Pick 3 (Anthropic), press Enter for default preset, then /quit in chat.
+    answers = iter(["3", "", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "sk-ant-test-local")
+    assert cli_main([]) == 0
+    out = capsys.readouterr().out
+    assert "Добро пожаловать в Entity" in out
+    assert "https://platform.claude.com/settings/keys" in out
+    assert "sk-ant-test-local" not in out
+    root = KernelConfig.load(home).root
+    assert (root.provider, root.model) == ("anthropic", "claude-sonnet-4-5")
+
+    # Re-run setup and choose numbered preset "2" for Gemini.
+    answers = iter(["4", "2", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "gem-test-local")
+    assert cli_main(["setup", "--home", str(home)]) == 0
+    root = KernelConfig.load(home).root
+    assert (root.provider, root.model) == ("gemini", "gemini-2.5-flash")
+
+
 def test_setup_requires_a_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     assert cli_main(["setup", "--home", str(tmp_path / "new")]) == 1

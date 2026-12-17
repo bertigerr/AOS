@@ -135,7 +135,7 @@ class Wizard:
             if key == 'enter':
                 return ', '.join(en for en, _ in options if en in selected) if multi else item
 
-    def summary(self, identity: dict[str, str], profile: dict[str, str]) -> str:
+    def summary(self, identity: dict[str, str], profile: dict[str, str], *, crash: bool | None = None) -> str:
         labels = {en: ru for en, ru in GENDER + ADDRESS + WORK + GOALS + STYLE} if self.ru else {}
         gender = identity.get('gender', '')
         rows = ['◆ ' + ' · '.join(filter(None, (identity.get('name', 'Entity'), identity.get('language'),
@@ -145,6 +145,9 @@ class Wizard:
         for field in ('address', 'occupation', 'goals', 'style'):
             if field in profile:
                 rows.append(', '.join(labels.get(s, s) for s in profile[field].split(', ')))
+        if crash is not None:
+            rows.append(self.t('Crash reports: ', 'Отчёты о сбоях: ')
+                        + (self.t('On', 'Да') if crash else self.t('Off', 'Нет')))
         return '\n'.join(rows)
 
     def brief(self, name: str, current: dict[str, str]) -> dict[str, str]:
@@ -185,12 +188,30 @@ def preferences(path: Path, prefix: str) -> dict[str, str]:
     return {}
 
 
+_SOUL_DEV_OPENER = (
+    'You are the ROOT supervisor session of an AgentOS node, '
+    'working side-by-side with the Pilot as a senior systems peer.'
+)
+_SOUL_GENERAL_OPENER = (
+    'You are the user\'s personal AgentOS assistant (ROOT session), '
+    'acting as a direct, reliable partner.'
+)
+_USER_SAMPLE_PREFIXES = (
+    '- **Role:**',
+    '- **Primary Mode:**',
+    '- **Communication:**',
+    '## Active Priorities',
+    '- Configure `kernel.toml`',
+)
+
+
 def save(path: Path, prefix: str, data: dict[str, str]) -> None:
     old = path.read_bytes().decode()
-    # The unedited example describes an engineer, not the person who just signed up.
+    # The unedited sample templates describe a systems engineer, not every new user.
     if prefix == USER and old == _read_template('PILOT.example.md', ''):
-        old = ''.join(row for row in old.splitlines(keepends=True)
-                      if not row.startswith(('- **Role:**', '- **Communication:**')))
+        old = ''.join(row for row in old.splitlines(keepends=True) if not row.startswith(_USER_SAMPLE_PREFIXES))
+    elif prefix == SOUL and old == _read_template('SOUL.example.md', ''):
+        old = old.replace(_SOUL_DEV_OPENER, _SOUL_GENERAL_OPENER, 1)
     line = prefix + json.dumps(data, ensure_ascii=False)
     lines = old.splitlines(keepends=True)
     for i, previous in enumerate(lines):
@@ -202,19 +223,26 @@ def save(path: Path, prefix: str, data: dict[str, str]) -> None:
     atomic_write_text(path, ''.join(lines))
 
 
-def crash_settings(w: Wizard, home: Path) -> None:
+def _ask_crash_opt_in(w: Wizard, current: bool) -> bool | None:
     destination = inbox_url()
     if not destination:
-        w.menu(w.t('Disabled by AGENTOS_BUG_URL', 'Отключено через AGENTOS_BUG_URL'), [('Back', 'Назад')])
-        return
+        return None
     title = w.t('Automatically send crash reports?\nOnly error type, code location, versions and OS. '
                 'No chat, logs or error text.',
                 'Автоматически отправлять отчёты о сбоях?\nТолько тип ошибки, место в коде, версии и ОС. '
                 'Без переписки, логов и текста ошибки.')
     choice = w.menu(f'{title}\n{destination}', [('Off', 'Нет'), ('On', 'Да')],
-                    'On' if crash_enabled(home) else 'Off')
-    if choice is not None:
-        set_crash_enabled(home, choice == 'On')
+                    'On' if current else 'Off')
+    return None if choice is None else choice == 'On'
+
+
+def crash_settings(w: Wizard, home: Path) -> None:
+    if not inbox_url():
+        w.menu(w.t('Disabled by AGENTOS_BUG_URL', 'Отключено через AGENTOS_BUG_URL'), [('Back', 'Назад')])
+        return
+    enabled = _ask_crash_opt_in(w, crash_enabled(home))
+    if enabled is not None:
+        set_crash_enabled(home, enabled)
 
 
 def configure(rt: KernelRuntime, ask: Callable[[str], str], *, settings: bool) -> tuple[bool, str]:
@@ -255,10 +283,14 @@ def configure(rt: KernelRuntime, ask: Callable[[str], str], *, settings: bool) -
             new_profile = w.brief(name, profile)
     elif action != 'Identity':
         new_profile = w.brief(name, {} if action == 'Repeat brief' else profile)
+    crash_choice: bool | None = None
+    if not settings and inbox_url():
+        selected_crash = _ask_crash_opt_in(w, crash_enabled(rt.config.home))
+        crash_choice = bool(selected_crash) if selected_crash is not None else False
     title = w.t('Your profile is sent to the model with chat.',
                 'Профиль передаётся модели вместе с чатом.')
     options = [('Save and greet me', 'Сохранить и начать знакомство')] if not settings else [('Save', 'Сохранить')]
-    review = w.summary(new_identity, new_profile) + '\n\n' + title
+    review = w.summary(new_identity, new_profile, crash=crash_choice) + '\n\n' + title
     if w.menu(review, options + [('Cancel', 'Отмена')]) != options[0][0]:
         return ru, ''
     if new_profile != profile or new_identity != identity:
@@ -268,10 +300,18 @@ def configure(rt: KernelRuntime, ask: Callable[[str], str], *, settings: bool) -
         if new_identity != identity:
             save(soul, SOUL, new_identity)
         rt.mmu.rotate_epoch('', reason='identity_setup')
-    if not settings and inbox_url():
-        crash_settings(w, rt.config.home)
-    greeting = w.t('Briefly introduce yourself by name in English and greet me using my preferences. No tools.',
-                   'Представься по имени и коротко поприветствуй меня по-русски с учётом профиля. Без инструментов.')
+    if crash_choice is not None:
+        set_crash_enabled(rt.config.home, crash_choice)
+    greeting = w.t(
+        'Briefly introduce yourself by name in English and greet me using my preferences. '
+        'In 2-3 short bullets tailored to my profile, suggest concrete first things we can try right here '
+        '(such as logging an idea or decision in my local PILOT LOG, organizing a task, or mounting a local folder). '
+        'Keep it crisp and natural. No tools.',
+        'Представься по имени и коротко поприветствуй меня по-русски с учётом профиля. '
+        'В 2–3 коротких пунктах под мои цели предложи, с чего интересного можем начать прямо сейчас '
+        '(например, записать идею или решение в личный PILOT LOG, завести задачу или подключить локальную папку). '
+        'Коротко и естественно, без инструментов.',
+    )
     return w.ru, '' if settings else greeting
 
 

@@ -136,14 +136,20 @@ def login(home: Path, *args: str) -> Path:
     return session
 
 
-def test_interactive_plan_setup_and_resume(setup: tuple[Path, Provider], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_interactive_plan_setup_and_resume(setup: tuple[Path, Provider], monkeypatch: pytest.MonkeyPatch,
+                                           capsys: pytest.CaptureFixture[str]) -> None:
     home, fake = setup
     monkeypatch.setenv("AGENTOS_HOME", str(home))
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
     monkeypatch.delenv("AGENTOS_ROOT_API_KEY")
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    answers = iter(["1", "1", "/quit", "/quit"])
+    # Empty Enter picks model 1 (default) from the ChatGPT catalog.
+    answers = iter(["1", "", "/quit", "/quit"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     assert main([]) == 0
+    out = capsys.readouterr().out
+    assert "Connected with ChatGPT plan: gpt-6.3-astra" in out
+    assert "No inference requested" not in out
     assert KernelConfig.load(home).root.chatgpt_session is not None
     assert main([]) == 0
     assert not fake.calls

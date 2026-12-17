@@ -1,22 +1,22 @@
 html[data-theme="iris-light"] {
   color-scheme: light;
-  --canvas: #f0f9ff; --surface: #fff; --ink: #091c2c;
-  --banner: #105acb; --banner-control: #ffffff12; --banner-edge: #ffffff70;
-  --muted: #516371; --line: #d7e5ef; --field: #a9c2d6;
-  --accent: #0957c5; --on-accent: #fff; --tint: #e3f2ff;
-  --success: #176638; --danger: #ac3215;
-  --clock: #94d6ff; --clock-ink: #08283f;
+  --canvas: #f8f4f2; --surface: #fff; --ink: #000;
+  --banner: #105cd4; --banner-control: #ffffff12; --banner-edge: #ffffff70;
+  --muted: #000a; --line: #0002; --field: #0004;
+  --accent: #105cd4; --on-accent: #fff; --tint: #1f9cff1a;
+  --success: #102e19; --danger: #ac3215;
+  --clock: #1f9cff; --clock-ink: #000;
   --progress: #79f5a7; --progress-ink: #102e19;
 }
 
 html[data-theme="iris-dark"] {
   color-scheme: dark;
-  --canvas: #0c1115; --surface: #161e24; --ink: #f4faf8;
-  --banner: #112a2c; --banner-control: #79f5a713; --banner-edge: #79f5a766;
-  --muted: #acbec5; --line: #2c3941; --field: #475f68;
-  --accent: #79f5a7; --on-accent: #0c2017; --tint: #1c3731;
-  --success: #79f5a7; --danger: #ff9a76;
-  --clock: #123954; --clock-ink: #a8ddff;
+  --canvas: #000; --surface: #000; --ink: #fff;
+  --banner: #102e19; --banner-control: #79f5a713; --banner-edge: #79f5a766;
+  --muted: #fffb; --line: #fff3; --field: #fff5;
+  --accent: #79f5a7; --on-accent: #102e19; --tint: #102e19;
+  --success: #79f5a7; --danger: #ff5f00;
+  --clock: #105cd4; --clock-ink: #fff;
   --progress: #102e19; --progress-ink: #79f5a7;
 }
 
@@ -84,10 +84,10 @@ html:is([data-theme="iris-light"], [data-theme="iris-dark"]) {
   & .studio header :is(strong, strong span) { color: white }
   & .studio header :is(.mode-switch button, button, .admin-entry, .theme-picker select) {
     background: var(--banner-control); color: white; border-color: var(--banner-edge);
-    &:is(:hover, :focus-visible) { color: #0c2017; background: #d6ffed; outline-color: white }
+    &:is(:hover, :focus-visible) { color: #102e19; background: #f8f4f2; outline-color: white }
   }
   & .studio header option { color: var(--ink); background: var(--surface) }
-  & .studio header .mode-switch button.active { background: #79f5a7; color: #0c2017; border-color: transparent }
+  & .studio header .mode-switch button.active { background: #79f5a7; color: #102e19; border-color: transparent }
   & .studio .mode-switch button:focus-visible { box-shadow: none }
   & .studio .dashboard { padding-block: 3vh; gap: clamp(12px, 2vw, 32px) }
   & .studio :is(aside, .messages) { scrollbar-color: var(--field) transparent }
@@ -109,6 +109,7 @@ html:is([data-theme="iris-light"], [data-theme="iris-dark"]) {
   & .studio :is(.local-time, .meter) small { color: inherit; font-size: 11px; font-weight: 500 }
   & .studio .meter i { transform: none; background: currentColor; opacity: .2; border-radius: 3px; height: 6px }
   & .studio .meter i.filled { opacity: 1; box-shadow: none }
+  & .studio .meter i.filled:not(:has(+ .filled)) { background: #ff5f00 }
   & .studio .workspace-top { background: none; color: var(--muted); font-size: 11px; letter-spacing: .06em; padding: 14px 20px }
   & .studio .workspace-top b { color: var(--ink); font: 700 18px var(--display); letter-spacing: 0 }
   & .studio .messages b { color: var(--accent); font-weight: 650 }

@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 const themes = ['cyberpunk', 'iris-light', 'iris-dark'] as const;
-const family = import.meta.env.MODE === 'private' && import.meta.env.VITE_THEME_FAMILY || 'iris';
+const preview = import.meta.env.MODE === 'private';
+const family = import.meta.env.VITE_THEME_FAMILY || 'iris';
 const key = 'esquadra-theme';
 const root = document.documentElement;
 
@@ -13,11 +14,12 @@ function restoreTheme() {
   }
 }
 
-root.dataset.theme = restoreTheme();
+root.dataset.theme = preview ? restoreTheme() : 'cyberpunk';
 
-export function ThemePicker() {
+export function ThemePicker({settings = false}: {settings?: boolean}) {
+  if (!preview) return null;
   return <label className="theme-picker">
-    <span>Тема интерфейса</span>
+    {settings ? 'Theme · applies immediately' : <span>Тема интерфейса</span>}
     <select defaultValue={root.dataset.theme} onChange={event => {
       const theme = event.currentTarget.value;
       root.dataset.theme = theme;

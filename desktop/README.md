@@ -14,7 +14,7 @@ To add a menu entry after building, run `sh install-launcher.sh` from this direc
 
 The app starts `entity_adapters.desktop` over private pipes. It uses `AGENTOS_HOME` or `~/.agentos` and needs exclusive ownership. Stop any running service or terminal session first. A menu launch inherits the desktop environment, not shell-only API keys. No local chat server or browser is required.
 
-Choose `cyberpunk` (default), `iris-light` or `iris-dark` in the header or Admin → Appearance. Themes apply immediately and persist in local webview storage independently of workspace mode and draft settings.
+Standard builds use Cyberpunk only. The theme picker and the unfinished `iris-light` and `iris-dark` themes remain available in private preview mode. Standard builds leave the saved preview preference unchanged.
 
 Private previews can change the displayed theme family name with `VITE_THEME_FAMILY=example npm run build -- --mode private`. This only changes labels, not stored preferences. Do not distribute private previews.
 

@@ -123,22 +123,8 @@ class Ledger:
             return item
 
     def reindex(self) -> int:
-        with self.edit() as rows:
-            items = list(index.documents(self.cfg, node_scrubber(self.cfg)))
-            allowed = {index.scope(self.cfg, n) for n in ("global", *self.cfg.mounts)}
-            model = self.cfg.root.provider + "/" + self.cfg.root.model
-            for row in [r for r in rows if r["kind"] == "episode"] + current(rows):
-                if row["scope"] not in allowed:
-                    continue
-                if row["kind"] == "version":
-                    if row["model"] != model:
-                        continue
-                    body = f'{row["layer"]} ({row["status"]}): {row["claim"]}'
-                else:
-                    body = f'{row["case"]}: {row["context"]}\n{row["outcome"]} [ui_log: {row["events"]}]'
-                items.extend(index.chunks(row["scope"], row["id"], self.scrub(body), row["at"]))
-            index.rebuild(self.db, items, index.build_key(self.cfg))
-            return len(items)
+        with self.edit():
+            return index.reindex(self.cfg, self.db, node_scrubber(self.cfg))
 
 
 def main() -> None:

@@ -42,7 +42,9 @@ def episode(uid: int, case: str = "first") -> dict[str, Any]:
 def test_local_memory_before_recovery_still_needs_explicit_focus(node: Path) -> None:
     with KernelRuntime.open(node) as rt:
         assert not memory.recovered(node)
-        assert "mem_search" not in {t.name for t in rt.active_tools()}
+        # Epoch 1 was rotated in the node fixture, so auto-indexed local memory is ready immediately.
+        assert "mem_search" in {t.name for t in rt.active_tools()}
+        assert "epoch_0001.jsonl" in memory.search(rt.db, rt.config, {"query": "first"}, record_exposure=False)
         ledger = Ledger(rt.config, rt.db)
         assert not (node / "memory").exists()
         ledger.episode("global", episode(1))
@@ -51,7 +53,10 @@ def test_local_memory_before_recovery_still_needs_explicit_focus(node: Path) -> 
         assert memory.search(rt.db, rt.config, {"query": "telescope"}) == "[]"
         ledger.focus("global")
         assert "telescope" in memory.search(rt.db, rt.config, {"query": "telescope"})
-        assert {t.name for t in rt.active_tools()} == {"mem_search", "session_rotate"}
+        active_names = {t.name for t in rt.active_tools()}
+        expected_local = {"mem_search", "fs_list", "fs_read", "state_update", "pilot_log_append", "session_rotate"}
+        assert expected_local <= active_names
+        assert "web_search" not in active_names
 
 
 def test_canonical_event_query_scope_and_rebuild(ready: Path) -> None:
@@ -59,7 +64,8 @@ def test_canonical_event_query_scope_and_rebuild(ready: Path) -> None:
         db, cfg = rt.db, rt.config
         ledger = Ledger(cfg, db)
         ledger.reindex()
-        assert memory.search(db, cfg, {"query": "first"}) == "[]"
+        assert "epoch_0001.jsonl" in memory.search(db, cfg, {"query": "first"}, record_exposure=False)
+        assert memory.search(db, cfg, {"query": "telescope"}) == "[]"
         with pytest.raises(ValueError, match="scope"):
             ledger.episode("missing", episode(1))
         item = ledger.episode("red", {**episode(1), "events": [2, 1, 1]})
@@ -68,7 +74,8 @@ def test_canonical_event_query_scope_and_rebuild(ready: Path) -> None:
         with pytest.raises(ValueError, match="already"):
             ledger.episode("blue", episode(1))
         rt.mmu.rotate_epoch("more")
-        assert ledger.reindex() == ledger.reindex() == 3
+        count = ledger.reindex()
+        assert count == ledger.reindex() and count >= 5
         assert db.conn.execute("SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH 'telescope'").fetchone()[0] == 1
         query = {"workbench": "red", "query": "navigation"}
         assert "Private" not in memory.search(db, cfg, query)
@@ -87,13 +94,16 @@ def test_canonical_event_query_scope_and_rebuild(ready: Path) -> None:
         assert memory.search(db, cfg, {**query, "query": "telescopes"}) == "[]"
 
 
-def test_recall_in_zone_c_only_and_no_brief_leak(ready: Path) -> None:
+def test_recall_in_zone_c_only_blocks_web_search_and_keeps_local_tools(ready: Path, tmp_path: Path) -> None:
+    (tmp_path / "red/workbench.toml").write_text('[workbench]\nid="red"\n[toolbox]\nallow=["web-search"]\n')
     call = ToolCall("recall", "mem_search", {"query": "telescope", "workbench": "red"})
-    spawn = ToolCall("delegate", "proc_spawn", {"workbench": "red", "brief": "telescope"})
-    model = _ScriptedLLM([LLMResponse("", (call, spawn), USAGE), LLMResponse("telescope", (), USAGE)])
+    egress = ToolCall("search", "web_search", {"workbench": "red", "query": "telescope"})
+    local_read = ToolCall("read", "fs_read", {"workbench": "red", "path": "AGENTS.md"})
+    model = _ScriptedLLM([LLMResponse("", (call, egress, local_read), USAGE), LLMResponse("telescope", (), USAGE)])
     with KernelRuntime.open(ready, llm=model) as rt:
         # The fixture mounted two workbenches after starting its previous epoch.
         rt.mmu.authorize(f"{rt.mmu.epoch_id}:{rt.route}")
+        assert "web_search" in {t.name for t in rt.active_tools()}
         ledger = Ledger(rt.config, rt.db)
         ledger.episode("red", episode(1))
         ledger.focus("red")
@@ -103,18 +113,24 @@ def test_recall_in_zone_c_only_and_no_brief_leak(ready: Path) -> None:
         assert frozen == (rt.mmu.zone_a, rt.mmu.zone_b)
         results = model.requests[1].messages[-1].tool_results
         assert "telescope" in results[0].output and not results[0].is_error
-        assert results[1].is_error and not rt.db.running_process_summaries()
+        assert results[1].is_error and "web_search" in results[1].output
+        assert not results[2].is_error and "red navigation" in results[2].output
+        assert "web_search" not in {t.name for t in rt.active_tools()}
+        assert "fs_read" in {t.name for t in rt.active_tools()}
         uid = rt.db.recent_ui_log(1)[0].id
         with pytest.raises(ValueError, match="transfer"):
             ledger.episode("global", episode(uid))
         assert ledger.episode("red", episode(uid, "second"))["exposed"]
     with KernelRuntime.open(ready) as rt:
-        result, _ = rt._execute_syscall(spawn, reply_channel="cli", closing_text="")
-        assert result.is_error
+        result, _ = rt._execute_syscall(egress, reply_channel="cli", closing_text="")
+        assert result.is_error and "web_search" in result.output
+        read_res, _ = rt._execute_syscall(local_read, reply_channel="cli", closing_text="")
+        assert not read_res.is_error and "red navigation" in read_res.output
         rotate = ToolCall("rotate", "session_rotate", {"new_global_state_md": "telescope"})
         rt._execute_syscall(rotate, reply_channel="cli", closing_text="telescope")
         assert "telescope" not in rt.mmu.zone_b
         assert "telescope" not in (ready / "global/state.md").read_text()
+        assert "web_search" in {t.name for t in rt.active_tools()}
 
 
 def test_broker_cannot_select_another_scope_or_self_memory(ready: Path, tmp_path: Path) -> None:

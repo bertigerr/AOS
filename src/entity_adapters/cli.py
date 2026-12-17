@@ -193,6 +193,40 @@ def build_parser() -> argparse.ArgumentParser:
     ts_sync.add_argument("repo_id")
     ts_sync.add_argument("--no-push", action="store_true")
     ts_sync.add_argument("--actor", default="")
+
+    p_mem = sub.add_parser("memory", help="Rebuild or search the local cross-epoch memory index")
+    p_mem.add_argument("--home", default=None)
+    mem_sub = p_mem.add_subparsers(dest="memory_action", required=True)
+    mem_re = mem_sub.add_parser("reindex", help="Rebuild memory_chunks/memory_fts from local sources")
+    mem_re.add_argument("--home", default=argparse.SUPPRESS)
+    mem_find = mem_sub.add_parser("search", help="Search the local cross-epoch memory index")
+    mem_find.add_argument("query")
+    mem_find.add_argument("--workbench", default="global", help="Scope: 'global' (default) or mounted workbench ID")
+    mem_find.add_argument("--from", dest="date_from", default=None, help="Inclusive ISO start date/timestamp")
+    mem_find.add_argument("--to", dest="date_to", default=None, help="Inclusive ISO end date/timestamp")
+    mem_find.add_argument("--home", default=argparse.SUPPRESS)
+
+    p_ref = sub.add_parser("reflect", help="Run cold LLM reflection over --verbose traces and closed epochs")
+    p_ref.add_argument("--home", default=None)
+    p_ref.add_argument("--epochs", type=int, default=3, help="Number of recent closed epochs to inspect (default: 3)")
+    p_ref.add_argument("--events", action="append", default=[],
+                       help="Specific verbose event IDs (comma-separated or repeatable)")
+
+    p_diff = sub.add_parser("diff", help="Inspect, approve or reject pending reflection diffs")
+    p_diff.add_argument("--home", default=None)
+    diff_sub = p_diff.add_subparsers(dest="diff_action", required=True)
+    diff_ls = diff_sub.add_parser("list", help="List pending diffs in runtime/staging/diffs")
+    diff_ls.add_argument("--home", default=argparse.SUPPRESS)
+    diff_sh = diff_sub.add_parser("show", help="Show a pending diff and its unified patch")
+    diff_sh.add_argument("diff_id")
+    diff_sh.add_argument("--home", default=argparse.SUPPRESS)
+    diff_ok = diff_sub.add_parser("approve", help="Verify base hash and atomically apply a pending diff")
+    diff_ok.add_argument("diff_id")
+    diff_ok.add_argument("--home", default=argparse.SUPPRESS)
+    diff_no = diff_sub.add_parser("reject", help="Discard a pending diff")
+    diff_no.add_argument("diff_id")
+    diff_no.add_argument("--home", default=argparse.SUPPRESS)
+
     for command, help_text in COMMANDS.items():
         client = sub.add_parser(command, help=help_text)
         client.add_argument("--home")
@@ -783,6 +817,12 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return _cmd_log(args, stdout=sys.stdout)
     if args.command == "tasks":
         return _cmd_tasks(args, stdout=sys.stdout)
+    if args.command == "memory":
+        return _cmd_memory(args, stdout=sys.stdout)
+    if args.command == "reflect":
+        return _cmd_reflect(args, stdout=sys.stdout)
+    if args.command == "diff":
+        return _cmd_diff(args, stdout=sys.stdout)
     parser.error(f"Unknown command: {args.command}")
 
 
@@ -890,6 +930,70 @@ def _cmd_tasks(args: argparse.Namespace, *, stdout: TextIO) -> int:
         raise ValueError(f"Unknown tasks action: {action}")
     stdout.write(json.dumps(workspace_bridge.dispatch(home, req), ensure_ascii=False, indent=2) + "\n")
     return 0
+
+
+def _cmd_memory(args: argparse.Namespace, *, stdout: TextIO) -> int:
+    from entity_adapters import memory
+    from entity_adapters.operator import node_scrubber
+
+    cfg = KernelConfig.load(args.home)
+    scrubber = node_scrubber(cfg)
+    with KernelDB(cfg.home / "runtime/kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+        if args.memory_action == "reindex":
+            count = memory.reindex(cfg, db, scrubber)
+            stdout.write(json.dumps({"reindexed_chunks": count}, ensure_ascii=False) + "\n")
+            return 0
+        if args.memory_action == "search":
+            if not db.get_meta("memory_build") and memory.has_indexable_sources(cfg):
+                memory.reindex(cfg, db, scrubber)
+            query_args: dict[str, Any] = {"query": args.query, "workbench": args.workbench}
+            if args.date_from is not None:
+                query_args["from"] = args.date_from
+            if args.date_to is not None:
+                query_args["to"] = args.date_to
+            result = memory.search(db, cfg, query_args, scrubber=scrubber, record_exposure=False)
+            stdout.write(json.dumps(json.loads(result), ensure_ascii=False, indent=2) + "\n")
+            return 0
+    raise ValueError(f"Unknown memory action: {args.memory_action}")
+
+
+def _parse_event_ids(raw_items: Sequence[str]) -> tuple[int, ...]:
+    parsed: list[int] = []
+    for item in raw_items:
+        for part in item.replace(",", " ").split():
+            if not part.isdigit():
+                raise ValueError(f"Invalid event ID: {part!r}")
+            parsed.append(int(part))
+    return tuple(parsed)
+
+
+def _cmd_reflect(args: argparse.Namespace, *, stdout: TextIO) -> int:
+    from entity_adapters import reflect
+
+    cfg = KernelConfig.load(args.home)
+    report = reflect.run_reflection(cfg, epochs=args.epochs, events=_parse_event_ids(args.events))
+    stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    return 0
+
+
+def _cmd_diff(args: argparse.Namespace, *, stdout: TextIO) -> int:
+    from entity_adapters import reflect
+
+    cfg = KernelConfig.load(args.home)
+    action = args.diff_action
+    if action == "list":
+        stdout.write(json.dumps({"diffs": reflect.list_diffs(cfg)}, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    if action == "show":
+        stdout.write(json.dumps(reflect.show_diff(cfg, args.diff_id), ensure_ascii=False, indent=2) + "\n")
+        return 0
+    if action == "approve":
+        stdout.write(json.dumps(reflect.approve_diff(cfg, args.diff_id), ensure_ascii=False, indent=2) + "\n")
+        return 0
+    if action == "reject":
+        stdout.write(json.dumps(reflect.reject_diff(cfg, args.diff_id), ensure_ascii=False, indent=2) + "\n")
+        return 0
+    raise ValueError(f"Unknown diff action: {action}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

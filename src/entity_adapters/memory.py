@@ -20,6 +20,45 @@ from entity.sandbox import SecretScrubber, safe_read_file
 type Row = dict[str, Any]
 type Chunk = tuple[str, str, int, int, str, bytes, str]
 PUBLIC = ("AGENTS.md", "state.md")
+_EPOCH_FILE_RE = re.compile(r"^epoch_\d+\.jsonl$")
+_DAY_FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
+_KERNEL_FOOTER_RE = re.compile(r"\n*\[kernel:[^\]]*\]\s*$")
+_PILOT_META_RE = re.compile(r"^<!--\s*aos-pilot-log:.*-->$")
+
+
+def is_auto_global(source_path: str) -> bool:
+    """Auto-indexed node-local global sources readable by ROOT without manual focus."""
+    if source_path == "global/state.md":
+        return True
+    if source_path.startswith("logs/epochs/"):
+        return bool(_EPOCH_FILE_RE.fullmatch(source_path.removeprefix("logs/epochs/")))
+    if source_path.startswith("pilot-log/"):
+        return bool(_DAY_FILE_RE.fullmatch(source_path.removeprefix("pilot-log/")))
+    return False
+
+
+def is_public_or_auto(source_path: str) -> bool:
+    return source_path in PUBLIC or is_auto_global(source_path)
+
+
+def egress_blocked(home: Path, db: KernelDB, epoch: int) -> bool:
+    """True when this epoch has recalled private ledger or personal history."""
+    return seen(home, epoch).exists() or db.get_meta(f"recall_egress:{epoch}") == "1"
+
+
+def has_indexable_sources(cfg: KernelConfig) -> bool:
+    if (cfg.home / "global/state.md").is_file() or journal_path(cfg.home).is_file():
+        return True
+    epochs_dir = cfg.home / "logs/epochs"
+    if epochs_dir.is_dir() and any(_EPOCH_FILE_RE.fullmatch(p.name) for p in epochs_dir.iterdir() if p.is_file()):
+        return True
+    pilot_dir = cfg.home / "pilot-log"
+    if pilot_dir.is_dir() and any(_DAY_FILE_RE.fullmatch(p.name) for p in pilot_dir.iterdir() if p.is_file()):
+        return True
+    for root in cfg.mounts.values():
+        if root.is_dir() and any((root / rel).is_file() and not (root / rel).is_symlink() for rel in PUBLIC):
+            return True
+    return False
 
 
 def recovered(home: Path) -> bool:
@@ -93,7 +132,14 @@ def documents(cfg: KernelConfig, scrubber: SecretScrubber, *, only: str | None =
     for name, root in cfg.mounts.items():
         if only is not None and name != only:
             continue
+        if not root.is_dir() or root.resolve() != root:
+            continue
+        manifest_path = root / "workbench.toml"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            continue
         wb = WorkbenchManifest.load(root)
+        if wb.id != name:
+            continue
         binding = scope(cfg, name)
         for rel in PUBLIC:
             path = root / rel
@@ -102,6 +148,132 @@ def documents(cfg: KernelConfig, scrubber: SecretScrubber, *, only: str | None =
             stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
             text = safe_read_file(root, rel, excluded_dirs=[root / wb.secrets_dir], scrubber=scrubber, whole=True)
             yield from chunks(binding, rel, text, stamp)
+
+
+def _format_epoch_archive(path: Path, scrubber: SecretScrubber) -> tuple[str, str]:
+    """Extract meaningful scrubbed turns and confirmed tool outcomes from a closed epoch archive."""
+    stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
+    epoch_label = path.stem
+    lines: list[str] = []
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not raw_line.strip():
+            continue
+        try:
+            row = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") == "epoch_meta":
+            if isinstance(row.get("closed_at"), str) and row["closed_at"].strip():
+                stamp = row["closed_at"].strip()
+            eid = row.get("epoch_id")
+            if isinstance(eid, int):
+                epoch_label = f"epoch {eid}"
+            note = str(row.get("note") or "").strip()
+            reason = str(row.get("reason") or "").strip()
+            if note or reason:
+                lines.append(f"[{epoch_label} closed ({reason})]: {note}".strip())
+        elif row.get("type") == "turn":
+            msg = row.get("message")
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "")
+            content = str(msg.get("content") or "").strip()
+            if role == "user":
+                clean = _KERNEL_FOOTER_RE.sub("", content).strip()
+                if clean:
+                    lines.append(f"[{epoch_label}] user: {clean}")
+            elif role == "assistant":
+                if content:
+                    lines.append(f"[{epoch_label}] assistant: {content}")
+            elif role == "tool":
+                for tr in msg.get("tool_results") or ():
+                    if not isinstance(tr, dict) or tr.get("is_error"):
+                        continue
+                    tname = str(tr.get("name") or "")
+                    if tname == "mem_search":
+                        continue
+                    out = str(tr.get("output") or "").strip()
+                    if out:
+                        excerpt = out[:600] + ("..." if len(out) > 600 else "")
+                        lines.append(f"[{epoch_label}] tool({tname}): {excerpt}")
+    return scrubber.scrub("\n".join(lines)), stamp
+
+
+def global_documents(cfg: KernelConfig, scrubber: SecretScrubber) -> Iterable[Chunk]:
+    """Collect scrubbed node-local global memory: global/state.md, closed epochs, and PILOT LOG."""
+    state_path = cfg.home / "global/state.md"
+    if state_path.is_file() and not state_path.is_symlink():
+        stamp = datetime.fromtimestamp(state_path.stat().st_mtime, UTC).isoformat(timespec="seconds")
+        text = scrubber.scrub(state_path.read_text(encoding="utf-8", errors="replace"))
+        if text.strip():
+            yield from chunks("global", "global/state.md", text, stamp)
+
+    epochs_dir = cfg.home / "logs/epochs"
+    if epochs_dir.is_dir() and not epochs_dir.is_symlink():
+        for path in sorted(epochs_dir.iterdir()):
+            if not path.is_file() or path.is_symlink() or not _EPOCH_FILE_RE.fullmatch(path.name):
+                continue
+            body, stamp = _format_epoch_archive(path, scrubber)
+            if body.strip():
+                yield from chunks("global", f"logs/epochs/{path.name}", body, stamp)
+
+    pilot_dir = cfg.home / "pilot-log"
+    if pilot_dir.is_dir() and not pilot_dir.is_symlink():
+        for path in sorted(pilot_dir.iterdir()):
+            if not path.is_file() or path.is_symlink() or not _DAY_FILE_RE.fullmatch(path.name):
+                continue
+            raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            visible = "\n".join(line for line in raw_lines if not _PILOT_META_RE.match(line.strip()))
+            clean = scrubber.scrub(visible)
+            if clean.strip():
+                stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
+                yield from chunks("global", f"pilot-log/{path.name}", clean, stamp)
+
+
+def _current_versions(rows: list[Row]) -> list[Row]:
+    versions = {(r["scope"], r["layer"], r["topic"]): r for r in rows if r["kind"] == "version"}
+    return [v for v in versions.values() if v["status"] in ("active", "weakened")]
+
+
+def history_documents(cfg: KernelConfig, db: KernelDB, scrubber: SecretScrubber) -> Iterable[Chunk]:
+    """Collect chunks from memory/history-v1.jsonl when present (never creates home/memory)."""
+    if not journal_path(cfg.home).exists():
+        return
+    rows = read_history(cfg.home, db.conn)
+    allowed = {"global"}
+    for name, root in cfg.mounts.items():
+        manifest = root / "workbench.toml"
+        if (
+            root.is_dir()
+            and manifest.is_file()
+            and not manifest.is_symlink()
+            and WorkbenchManifest.load(root).id == name
+        ):
+            allowed.add(scope(cfg, name))
+    model = cfg.root.provider + "/" + cfg.root.model
+    for row in [r for r in rows if r["kind"] == "episode"] + _current_versions(rows):
+        if row["scope"] not in allowed:
+            continue
+        if row["kind"] == "version":
+            if row["model"] != model:
+                continue
+            body = f'{row["layer"]} ({row["status"]}): {row["claim"]}'
+        else:
+            body = f'{row["case"]}: {row["context"]}\n{row["outcome"]} [ui_log: {row["events"]}]'
+        yield from chunks(row["scope"], row["id"], scrubber.scrub(body), row["at"])
+
+
+def reindex(cfg: KernelConfig, db: KernelDB, scrubber: SecretScrubber | None = None) -> int:
+    """Rebuild memory_chunks/memory_fts from workbench docs, global state, closed epochs, PILOT LOG, and ledger."""
+    active_scrubber = scrubber or SecretScrubber.from_environment_and_mounts(cfg.mounts)
+    items: list[Chunk] = []
+    items.extend(documents(cfg, active_scrubber))
+    items.extend(global_documents(cfg, active_scrubber))
+    items.extend(history_documents(cfg, db, active_scrubber))
+    rebuild(db, items, build_key(cfg))
+    return len(items)
 
 
 def grams(text: str) -> set[str]:
@@ -127,8 +299,8 @@ def rebuild(db: KernelDB, items: Iterable[Chunk], version: str) -> None:
         db.conn.executemany("INSERT INTO memory_chunks(workbench,source_path,line_start,line_end,content,"
                             "embedding,valid_from) VALUES(?,?,?,?,?,?,?)", data)
         db.conn.execute("DELETE FROM memory_grams")
-        postings = ((scope, gram, int(path not in PUBLIC), uid)
-                    for uid, scope, path, text in db.conn.execute(
+        postings = ((scope_val, gram, int(not is_public_or_auto(path)), uid)
+                    for uid, scope_val, path, text in db.conn.execute(
                         "SELECT chunk_id,workbench,source_path,content FROM memory_chunks")
                     for gram in grams(text))
         db.conn.executemany("INSERT INTO memory_grams VALUES(?,?,?,?)", postings)
@@ -149,17 +321,19 @@ def boundary(value: object, upper: bool) -> str:
 
 
 def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = None,
-           scrubber: SecretScrubber | None = None) -> str:
-    if cfg.security.bash_mode == "host_unsandboxed" or cfg.security.trusted_local_workers:
-        raise ValueError("Memory requires isolated workers")
+           scrubber: SecretScrubber | None = None, record_exposure: bool = True) -> str:
     name = worker if worker is not None else args.get("workbench", "global")
     if not isinstance(name, str) or args.get("workbench", name) != name or (worker and name == "global"):
         raise ValueError("Scope mismatch")
     binding = scope(cfg, name)
     epoch = db.current_epoch_id()
     private = worker is None and db.get_meta(f"focus:{epoch}") == binding
+    if (private or journal_path(cfg.home).exists()) and (
+        cfg.security.bash_mode == "host_unsandboxed" or cfg.security.trusted_local_workers
+    ):
+        raise ValueError("Memory requires isolated workers")
     log = seen(cfg.home, epoch)
-    previous = json.loads(log.read_bytes()) if worker is None and log.exists() else None
+    previous = json.loads(log.read_bytes()) if worker is None and record_exposure and log.exists() else None
     if previous and previous["scope"] != binding:
         raise ValueError("Rotate before changing private scope")
     query = args.get("query")
@@ -172,7 +346,8 @@ def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = N
     if lo > hi:
         raise ValueError("Invalid time range")
     version = db.get_meta("memory_build")
-    params = binding, lo, hi, int(private), *PUBLIC
+    allow_auto = int(worker is None and binding == "global")
+    params = binding, lo, hi, int(private), *PUBLIC, allow_auto
     match = " OR ".join(f'"{w}"' for w in words[:24])
     q = vector(query)
     ranked: list[tuple[float, Row]] = []
@@ -182,19 +357,25 @@ def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = N
         exact = dict(db.conn.execute(
             "SELECT f.rowid,f.rank FROM memory_fts f JOIN memory_chunks a ON a.chunk_id=f.rowid "
             "WHERE memory_fts MATCH ? AND a.workbench=? AND a.valid_until IS NULL "
-            "AND valid_from BETWEEN ? AND ? AND (? OR source_path IN (?,?)) ORDER BY f.rank LIMIT 128",
+            "AND valid_from BETWEEN ? AND ? AND (? OR source_path IN (?,?) OR (? AND ("
+            "source_path='global/state.md' OR source_path LIKE 'logs/epochs/%.jsonl' "
+            "OR source_path LIKE 'pilot-log/%.md'))) ORDER BY f.rank LIMIT 128",
             (match, *params)))
         candidates = set(exact)
         if len(exact) < 6:
             candidates.update(rare(db, binding, query, private))
             candidates.update(r[0] for r in db.conn.execute(
                 "SELECT chunk_id FROM memory_chunks WHERE workbench=? AND valid_until IS NULL "
-                "AND valid_from BETWEEN ? AND ? AND (? OR source_path IN (?,?)) "
+                "AND valid_from BETWEEN ? AND ? AND (? OR source_path IN (?,?) OR (? AND ("
+                "source_path='global/state.md' OR source_path LIKE 'logs/epochs/%.jsonl' "
+                "OR source_path LIKE 'pilot-log/%.md'))) "
                 "ORDER BY valid_from DESC,chunk_id DESC LIMIT 64", params))
         rows = db.conn.execute(
             "SELECT * FROM memory_chunks WHERE chunk_id IN (SELECT value FROM json_each(?)) "
             "AND workbench=? AND valid_until IS NULL AND valid_from BETWEEN ? AND ? "
-            "AND (? OR source_path IN (?,?))", (json.dumps(sorted(candidates)), *params))
+            "AND (? OR source_path IN (?,?) OR (? AND ("
+            "source_path='global/state.md' OR source_path LIKE 'logs/epochs/%.jsonl' "
+            "OR source_path LIKE 'pilot-log/%.md')))", (json.dumps(sorted(candidates)), *params))
         for row in rows:
             if native:
                 similarity = 1.0 - db.conn.execute(
@@ -218,14 +399,18 @@ def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = N
         ranked = [(score, r) for score, r in ranked if r["source"] not in PUBLIC
                   or (r["source"], *r["lines"], r["text"]) in fresh]
     selected = [r for _, r in sorted(ranked, key=lambda x: -x[0])[:6]]
-    sources = [r["source"] for r in selected if r["source"] not in PUBLIC]
-    if sources:
+    ledger_sources = [r["source"] for r in selected if not is_public_or_auto(r["source"])]
+    auto_personal = [r["source"] for r in selected if is_auto_global(r["source"]) and r["source"] != "global/state.md"]
+    if ledger_sources:
         if not private or version != build_key(cfg) or version != db.get_meta("memory_build"):
             raise ValueError("Refresh the private index")
-        uid = db.conn.execute("SELECT COALESCE(MAX(id),0) FROM ui_log").fetchone()[0]
-        record = previous or {"scope": binding, "reads": []}
-        record["reads"].append({"after": uid, "sources": sources})
-        atomic_write_text(log, json.dumps(record))
+        if record_exposure:
+            uid = db.conn.execute("SELECT COALESCE(MAX(id),0) FROM ui_log").fetchone()[0]
+            record = previous or {"scope": binding, "reads": []}
+            record["reads"].append({"after": uid, "sources": ledger_sources})
+            atomic_write_text(log, json.dumps(record))
+    if worker is None and record_exposure and (ledger_sources or auto_personal):
+        db.set_meta(f"recall_egress:{epoch}", "1")
     return json.dumps(selected, ensure_ascii=False)
 
 

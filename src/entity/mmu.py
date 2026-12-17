@@ -14,6 +14,8 @@ from typing import Any
 from entity.config import KernelConfig, atomic_write_text, render_index_md
 from entity.db import KernelDB, utc_now_iso
 from entity.llm import ChatMessage, LLMRequest, ToolCall, ToolResult, ToolSpec, UsageStats
+from entity.sandbox import SecretScrubber
+from entity_adapters.memory import reindex as reindex_memory
 from entity_adapters.memory import seen
 
 MAX_GLOBAL_STATE_LINES = 120
@@ -65,8 +67,10 @@ class EpochMMU:
     def __init__(
         self, config: KernelConfig, db: KernelDB, *,
         idle_tail_token_threshold: int = DEFAULT_IDLE_TAIL_TOKENS, now_fn: Any = time.time,
+        scrubber: SecretScrubber | None = None,
     ) -> None:
         self.config, self.db = config, db
+        self._scrubber = scrubber
         self.idle_tail_token_threshold, self._now_fn = idle_tail_token_threshold, now_fn
         self._active_snapshot_path = self.config.home / "runtime" / "active_epoch.json"
         self.epoch_id = self.db.current_epoch_id()
@@ -298,6 +302,7 @@ class EpochMMU:
         archive_path = self._archive_closed_epoch(closed_id, reason=reason, note=note)
         self._boot_fresh_epoch(closed_id + 1, now_ts=now_ts)
         self.db.set_meta("rotation_in_progress", "")
+        reindex_memory(self.config, self.db, self._scrubber)
         return RotationRecord(closed_id, closed_id + 1, archive_path, reason, note)
 
     def _telemetry_snapshot(self) -> dict[str, float | None]:

@@ -137,15 +137,22 @@ def test_pilot_log_root_tools_kv_immutability_and_private_recall_lock(tmp_path: 
         assert rt.mmu.zone_a == zone_a_before
         assert rt.mmu.zone_b == zone_b_before
 
-        # Private recall read-only lock hides and blocks PILOT LOG tools
+        # Private recall blocks only public web_search egress, keeping local PILOT LOG tools available.
         seen_file = memory.seen(home, rt.mmu.epoch_id)
         seen_file.parent.mkdir(parents=True, exist_ok=True)
-        seen_file.write_text("locked", encoding="utf-8")
+        seen_file.write_text('{"scope": "global", "reads": []}', encoding="utf-8")
         locked_tools = {t.name for t in rt.active_tools()}
-        assert "pilot_log_append" not in locked_tools
-        assert "pilot_log_search" not in locked_tools
-        blocked, _ = rt._execute_syscall(append_call, reply_channel="cli", closing_text="")
-        assert blocked.is_error and "Private recall" in blocked.output
+        assert "pilot_log_append" in locked_tools
+        assert "pilot_log_search" in locked_tools
+        assert "web_search" not in locked_tools
+        still_ok, _ = rt._execute_syscall(search_call, reply_channel="cli", closing_text="")
+        assert not still_ok.is_error
+        web_blocked, _ = rt._execute_syscall(
+            ToolCall("ws-1", "web_search", {"workbench": "demo", "query": "public"}),
+            reply_channel="cli",
+            closing_text="",
+        )
+        assert web_blocked.is_error and "Private recall" in web_blocked.output
 
 
 def test_pilot_log_cli_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

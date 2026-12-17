@@ -390,8 +390,8 @@ def mount_workbench(home: Path | str | None, workbench_path: Path | str) -> Work
 
 def init_agentos_home(home: Path | str | None = None) -> InitReport:
     root = resolve_agentos_home(home)
-    for rel in ("", "identity", "global", "runtime", "runtime/sockets", "runtime/staging/skills", "runtime/tasks",
-                "logs", "logs/epochs"):
+    for rel in ("", "identity", "global", "runtime", "runtime/sockets", "runtime/staging/skills",
+                "runtime/staging/diffs", "runtime/tasks", "logs", "logs/epochs"):
         d = root / rel if rel else root
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(d, 0o700)

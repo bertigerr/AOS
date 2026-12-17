@@ -13,7 +13,7 @@ cat > "$dir/esquadra.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Esquadra
-Exec=env "ESQUADRA_PYTHON=$python" "$app"
+Exec=env "ESQUADRA_PYTHON=$python" "ESQUADRA_AUTOSTART_SERVICE=1" "$app"
 Icon=$PWD/src-tauri/icons/icon.png
 Terminal=false
 Categories=Utility;

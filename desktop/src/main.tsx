@@ -25,6 +25,23 @@ function shortTime(ts?: string): string {
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'});
 }
 
+function snapshotSig(snap: {name: string; messages: Message[]; telemetry?: Telemetry}): string {
+  const last = snap.messages[snap.messages.length - 1];
+  const t = snap.telemetry;
+  return JSON.stringify([
+    snap.name,
+    snap.messages.length,
+    last?.id ?? '',
+    last?.text.length ?? 0,
+    t?.connection ?? '',
+    t?.epoch_id ?? 0,
+    t?.ctx_pct ?? 0,
+    t?.kv_hit_pct ?? null,
+    t?.workers.map(w => `${w.pid}:${w.state}`) ?? [],
+    t?.cards.map(c => `${c.task}:${c.status}`) ?? [],
+  ]);
+}
+
 function App() {
   const [config] = useState(readConfig);
   const [mode, setMode] = useState(config.mode);
@@ -51,6 +68,8 @@ function App() {
 
   const log = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const sigRef = useRef<string>('');
+  const stickBottomRef = useRef<boolean>(true);
   const size = new TextEncoder().encode(draft).length;
   const canSend = phase === 'ready' && draft.trim().length > 0 && size <= 65536;
 
@@ -109,6 +128,8 @@ function App() {
     setPhase('loading');
     try {
       const snap = await fetchHistory();
+      sigRef.current = snapshotSig(snap);
+      stickBottomRef.current = true;
       setMessages(snap.messages);
       setName(snap.name);
       if (snap.telemetry) setTelemetry(snap.telemetry);
@@ -118,9 +139,37 @@ function App() {
 
   useEffect(() => { void load(); }, [load]);
 
+  // Live background sync when attached to the shared Entity service (pulls Telegram turns & worker updates)
+  useEffect(() => {
+    if (telemetry?.connection !== 'service' || phase !== 'ready' || admin) return;
+    let alive = true;
+    let inflight = false;
+    const id = window.setInterval(async () => {
+      if (!alive || inflight || document.visibilityState !== 'visible') return;
+      inflight = true;
+      try {
+        const snap = await fetchHistory();
+        if (!alive) return;
+        const sig = snapshotSig(snap);
+        if (sig !== sigRef.current) {
+          const el = log.current;
+          stickBottomRef.current = !el || (el.scrollHeight - el.scrollTop - el.clientHeight < 120);
+          sigRef.current = sig;
+          setMessages(snap.messages);
+          setName(snap.name);
+          if (snap.telemetry) setTelemetry(snap.telemetry);
+        }
+      } catch { /* transient poll failure — keep current view until next tick or manual action */ }
+      finally { inflight = false; }
+    }, 2500);
+    return () => { alive = false; window.clearInterval(id); };
+  }, [telemetry?.connection, phase, admin]);
+
   useEffect(() => {
     if (highlightIdx !== null) return;
-    if (log.current) log.current.scrollTop = log.current.scrollHeight;
+    if (log.current && stickBottomRef.current) {
+      log.current.scrollTop = log.current.scrollHeight;
+    }
     if (phase === 'ready' && zone === 0 && !hudModalOpen && !paletteOpen) {
       input.current?.focus();
     }
@@ -130,12 +179,18 @@ function App() {
     if (!canSend) return;
     const text = draft.trim();
     const nowIso = new Date().toISOString();
+    stickBottomRef.current = true;
     setMessages(prev => [...prev, {role: 'user', text, ts: nowIso, channel: 'cli'}]);
     setPhase('sending');
     setDraft('');
     try {
       const res = await sendMessage(text);
-      setMessages(prev => [...prev, {role: 'assistant', text: res.reply, ts: new Date().toISOString(), channel: 'cli'}]);
+      stickBottomRef.current = true;
+      setMessages(prev => {
+        const next: Message[] = [...prev, {role: 'assistant', text: res.reply, ts: new Date().toISOString(), channel: 'cli'}];
+        sigRef.current = snapshotSig({name, messages: next, telemetry: res.telemetry ?? telemetry});
+        return next;
+      });
       if (res.telemetry) setTelemetry(res.telemetry);
       setPhase('ready');
     } catch (e) {
@@ -149,6 +204,8 @@ function App() {
     setPhase('loading');
     try {
       const snap = await rotateEpoch();
+      sigRef.current = snapshotSig(snap);
+      stickBottomRef.current = true;
       setMessages(snap.messages);
       setName(snap.name);
       if (snap.telemetry) setTelemetry(snap.telemetry);

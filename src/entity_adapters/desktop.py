@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import subprocess
 import sys
+import time
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -16,6 +20,57 @@ from entity.mmu import snapshot_kv_hit_pct
 from entity_adapters.onboarding import SOUL, preferences
 from entity_adapters.operator import request as service_request
 from entity_adapters.operator import service_owner
+
+
+def _normalize_channel(channel: str) -> str | None:
+    if channel == "cli":
+        return "cli"
+    if channel == "telegram" or channel.startswith("telegram:"):
+        return "telegram"
+    return None
+
+
+def _lock_held(home: Path) -> bool:
+    path = home / "runtime" / "kernel.lock"
+    try:
+        with path.open("rb") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+def _service_live(cfg: KernelConfig) -> bool:
+    return _lock_held(cfg.home) and service_owner(cfg)
+
+
+def _start_background_service(cfg: KernelConfig, *, timeout_sec: float = 6.0) -> bool:
+    log_dir = cfg.home / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_path = log_dir / "service.log"
+    fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-u", "-m", "entity_adapters.cli", "up", "--home", str(cfg.home)],
+            stdin=subprocess.DEVNULL,
+            stdout=fd,
+            stderr=fd,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        os.close(fd)
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if _service_live(cfg):
+            return True
+        if proc.poll() is not None:
+            return False
+        time.sleep(0.12)
+    return _service_live(cfg)
 
 
 def _active_epoch_meta(home: Path) -> dict[str, object]:
@@ -75,18 +130,20 @@ def _snapshot(
     hard_oom: bool,
 ) -> dict[str, object]:
     profile = preferences(cfg.home / "identity/SOUL.md", SOUL)
-    messages = [
-        {
-            "id": m.id,
-            "role": m.sender,
-            "text": m.content,
-            "ts": m.ts,
-            "channel": m.channel,
-            "epoch": m.epoch_id,
-        }
-        for m in db.recent_ui_log(120)
-        if m.channel in {"cli", "telegram"} and m.sender in {"user", "assistant"}
-    ]
+    messages: list[dict[str, object]] = []
+    for m in db.recent_ui_log(120):
+        chan = _normalize_channel(m.channel)
+        if chan is not None and m.sender in {"user", "assistant"}:
+            messages.append(
+                {
+                    "id": m.id,
+                    "role": m.sender,
+                    "text": m.content,
+                    "ts": m.ts,
+                    "channel": chan,
+                    "epoch": m.epoch_id,
+                }
+            )
     return {
         "name": profile.get("name") or "Entity",
         "messages": messages,
@@ -165,7 +222,7 @@ def dispatch(rt: KernelRuntime, request: dict[str, str]) -> dict[str, object]:
 
 
 def dispatch_service(cfg: KernelConfig, request: dict[str, str]) -> dict[str, object]:
-    if not service_owner(cfg):
+    if not _service_live(cfg):
         raise RuntimeBusyError("Service offline")
     op = request.get("op")
     if op == "history":
@@ -193,6 +250,7 @@ def dispatch_service(cfg: KernelConfig, request: dict[str, str]) -> dict[str, ob
 
 
 def serve(source: TextIO, output: TextIO) -> None:
+    autostart = os.environ.get("ESQUADRA_AUTOSTART_SERVICE", "").strip() == "1"
     with ExitStack() as stack, redirect_stdout(sys.stderr):
         rt: KernelRuntime | None = None
         attached: KernelConfig | None = None
@@ -202,15 +260,20 @@ def serve(source: TextIO, output: TextIO) -> None:
                 if not isinstance(payload, dict):
                     result: dict[str, object] = {"error": "invalid"}
                 else:
-                    if rt is None and (attached is None or not service_owner(attached)):
+                    if rt is None and (attached is None or not _service_live(attached)):
                         attached = None
-                        try:
-                            rt = stack.enter_context(KernelRuntime.open(owner="cli:chat"))
-                        except RuntimeBusyError:
-                            cfg = KernelConfig.load()
-                            if not service_owner(cfg):
-                                raise
+                        cfg = KernelConfig.load()
+                        if _service_live(cfg) or (
+                            autostart and not _lock_held(cfg.home) and _start_background_service(cfg)
+                        ):
                             attached = cfg
+                        else:
+                            try:
+                                rt = stack.enter_context(KernelRuntime.open(owner="cli:chat"))
+                            except RuntimeBusyError:
+                                if not _service_live(cfg):
+                                    raise
+                                attached = cfg
                     if rt is not None:
                         result = dispatch(rt, payload)
                     elif attached is not None:

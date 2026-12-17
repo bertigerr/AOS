@@ -17,12 +17,13 @@ def test_desktop_history_telemetry_turn_and_rotate(tmp_path: Path) -> None:
     home = init_agentos_home(tmp_path / 'home').home
     model = _ScriptedLLM([LLMResponse('hello', (), USAGE)])
     with KernelRuntime.open(home, llm=model) as rt:
-        rt.db.append_ui_log(sender='user', channel='telegram', epoch_id=1, content='from tg')
+        rt.db.append_ui_log(sender='user', channel='telegram:332432688', epoch_id=1, content='from tg')
         for text in ('  ', 'я' * 32769):
             assert dispatch(rt, {'op': 'send', 'text': text}) == {'error': 'invalid'}
         snap = dispatch(rt, {'op': 'history'})
         assert [m['text'] for m in snap['messages']] == ['from tg']  # type: ignore[index]
         assert snap['messages'][0]['channel'] == 'telegram'  # type: ignore[index]
+        assert '332432688' not in json.dumps(snap)
         telemetry = snap['telemetry']
         assert isinstance(telemetry, dict)
         assert telemetry['connection'] == 'local'
@@ -97,7 +98,9 @@ def test_desktop_pipe_single_owner_and_service_attach(tmp_path: Path, monkeypatc
     assert rot['telemetry']['epoch_id'] == 2
     assert 'auth_token' not in json.dumps(hist)
 
-    # Once service stops, desktop can open locally again and releases lock on exit
+    # Stale service lock file left by a dead process must not fool service detection
+    (home / 'runtime').mkdir(parents=True, exist_ok=True)
+    (home / 'runtime' / 'kernel.lock').write_text('{"pid": 999999, "owner": "service"}\n', encoding='utf-8')
     output = StringIO()
     serve(StringIO('{"op":"history"}\n{"op":"unknown"}\n'), output)
     history, error = map(json.loads, output.getvalue().splitlines())

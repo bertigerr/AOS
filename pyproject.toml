@@ -34,7 +34,7 @@ packages = ["src/entity", "src/entity_adapters"]
 [tool.hatch.build.targets.sdist]
 only-include = [
     "src", "templates", "tests", "scripts", "toolbox", "pyproject.toml",
-    ".github/workflows/ci.yml", "uv.lock", "README.md", "LICENSE", "AGENTS.md", "ARCHITECTURE.md",
+    ".github/workflows/ci.yml", "uv.lock", "README.md", "LICENSE", "AGENTS.md",
 ]
 
 [tool.mypy]

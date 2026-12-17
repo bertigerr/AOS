@@ -1,25 +1,25 @@
 # AgentOS (`entity`) — 0.2.0rc1
 
-[Quick start](#quick-start) · [Desktop Studio](desktop/README.md) · [Mission Control](toolbox/README.md) · [Telegram (optional)](#telegram)
+[Quick start](#quick-start) · [Desktop Studio (frozen chat UI)](desktop/README.md) · [Tools & Skills](toolbox/TOOLS.md) · [Mission Control](toolbox/README.md) · [Telegram (optional)](#telegram)
 
-**Your personal AI assistant, running locally on your computer — Desktop Studio + Terminal, your local files, personal `PILOT LOG`, and Solo/Team tasks in one shared workspace.**
+**Your personal AI partner (`1 Pilot ↔ 1 Entity`), running locally on your computer — CLI + frozen Desktop Studio, continuous local cross-epoch memory, and deterministic skill compilation.**
 
-Keep your conversation, notes, tasks and workbenches on your own machine (`~/.agentos`) while connecting to your **ChatGPT plan** (no API key required) or OpenAI, Anthropic and Gemini APIs.
+Keep your conversation, memory, identity, workbenches and compiled skills on your own machine (`~/.agentos`) while connecting to your **ChatGPT plan** (no API key required) or OpenAI, Anthropic and Gemini APIs.
 
-### Why AgentOS instead of a browser chat?
+### Why Esquadra (AgentOS) instead of a browser chat?
 
-- **Terminal + native Desktop Studio:** chat right in the terminal (`entity`) or open **[Esquadra Desktop Studio](desktop/README.md)** — a native Tauri 2 panoramic HUD with live `CHAT`, `TASKS` and `PILOT LOG` panels synced through one local runtime (`entity up`). Optional [Telegram](#telegram) bridge included if you ever want mobile access.
-- **Built-in personal journal & task flow:** ask Entity to capture ideas, problems and decisions in your local Markdown + FTS5 **`PILOT LOG`** (`entity log`), and turn them into Solo or conflict-free Git team tasks (`entity tasks`).
-- **Works directly with your local folders & in the background:** read-only workbench inspection without copy-pasting files, opt-in web search, **[file watchers](#return-to-a-decision)** that alert you when a decision file changes, and **isolated Linux `bwrap` workers** with verifiers.
-- **Fast KV-cache epochs & zero lock-in:** Python 3.12 stdlib-only kernel (`dependencies = []`), prompt-cache-first epochs (`/rotate`), local SQLite WAL history and encrypted offline recovery capsules.
+- **1 Pilot ↔ 1 long-lived Entity (CLI + frozen Desktop Studio):** chat in the terminal (`entity` / `entity up --verbose`) or open the frozen **[Esquadra Desktop Studio](desktop/README.md)** chat window on the same local runtime. Optional [Telegram](#telegram) bridge included for mobile access.
+- **Continuous local cross-epoch memory & cold reflection:** rotating epochs (`/rotate`) automatically indexes closed conversations, state, workbench docs and your personal **`PILOT LOG`** (`entity log`) for local FTS5 recall (`mem_search` / `entity memory search`). Run `entity reflect` over `--verbose` traces and closed epochs to review proposed improvements as explicit diffs (`entity diff approve`).
+- **Compile recurring tasks into deterministic skills (~0 tokens):** explore a new workflow with read-only inspection or isolated Linux `bwrap` workers, distill recurring patterns into local Python skills (`entity skill distill` → `test` → `approve`), and let Entity execute them directly via `skill_run` with ~0 LLM tokens and isolated credentials.
+- **Fast KV-cache epochs & zero lock-in:** Python 3.12 stdlib-only kernel (`dependencies = []`), immutable prompt-cache-first epochs (`/rotate`), local SQLite WAL history, file watchers and provider-independent local identity (`SOUL.md` / `USER.md`).
 
 ```text
-  Terminal (entity)  ──┐
-  Desktop HUD (Tauri) ─┼──▶  Local Entity Runtime (~/.agentos, SQLite WAL)  ──▶  ChatGPT / Claude / OpenAI / Gemini
-  (optional Telegram) ─┘        ├── Local Workbenches (read-only fs + bwrap workers)
-                                ├── PILOT LOG (personal Markdown + FTS5)
-                                ├── aos/tasks (Solo + Git team co-working)
-                                └── File Watchers & Cron Triggers
+  Terminal (entity) ───┐
+  Desktop Studio    ───┼──▶  Local Entity Runtime (~/.agentos, SQLite WAL)  ──▶  ChatGPT / Claude / OpenAI / Gemini
+  (optional Telegram) ─┘        ├── Cross-Epoch Memory (auto-indexed FTS5 + PILOT LOG)
+                                ├── Cold Reflection (--verbose traces → entity reflect → entity diff)
+                                ├── Deterministic Skills (skill_run in bwrap/broker, ~0 tokens)
+                                └── Local Workbenches (read-only fs, bwrap workers, watchers)
 ```
 
 > **Note:** Your data lives locally on your computer, while messages and assistant context are sent to your chosen AI provider (this is not an offline model). Experimental pre-MVP — start with non-sensitive data. Do not run `pip install agentos` or `pip install entity` (unrelated PyPI packages).
@@ -46,11 +46,11 @@ entity
 - **2–4 — OpenAI, Anthropic or Gemini API:** press Enter to pick the recommended default model (or choose a number / enter any custom model ID) and paste your API key at the hidden prompt. Keys are saved locally in a `0600` file. Prefer an environment variable? See [manual API setup](#api-key-setup).
 - **1-minute onboarding wizard:** choose gender, a name (e.g. `Eva-Lyn`, or leave blank for a suggestion), and an optional 5-question brief. Confirm **Save and greet me** — Entity immediately introduces itself tailored to your goals. Change anytime with `/settings`.
 
-**4. Try your first 3 “aha” workflows right away:**
+**4. Try your first 3 core workflows right away:**
 
-1. **Personal memory in `PILOT LOG`:** *“Log an idea in my PILOT LOG: automate weekly project summaries with a local file watcher.”* — then inspect it locally with `entity log list` or ask Entity to search your log later.
-2. **Turn thoughts into tasks:** run `entity tasks create "..."` or `entity tasks from-log <id>` to manage Solo or shared Git (`aos/tasks`) tasks.
-3. **Mount a local folder & open Desktop Studio:** connect a folder via `entity workbench mount <dir>` so Entity can inspect your files directly, run `entity up` for background watchers/workers, or launch **[Esquadra Desktop Studio](desktop/README.md)** for the floating HUD with `CHAT`, `TASKS` and `PILOT LOG` tabs.
+1. **Continuous memory across epochs:** ask Entity to record decisions in your **`PILOT LOG`** (`entity log list`), rotate epochs with `/rotate`, and search prior epochs and state locally via `entity memory search <query>` (or let Entity call `mem_search` while keeping local tools active).
+2. **Cold reflection over `--verbose` traces:** run your session with `entity up --verbose`, then execute `entity reflect` to inspect forgotten state updates, recurring patterns and proposed profile/rule diffs via `entity diff list` / `show` / `approve`.
+3. **Compile recurring routines into deterministic skills:** mount a folder with `entity workbench mount <dir>`, distill a repeated workflow via `entity skill distill`, verify it offline with `entity skill test`, approve it with `entity skill approve`, and let Entity invoke it directly via `skill_run` (~0 tokens). Launch the frozen **[Esquadra Desktop Studio](desktop/README.md)** chat window anytime alongside the CLI.
 
 Type `/quit` to exit. Run `entity setup` to switch providers or `entity diagnose` to troubleshoot.
 

@@ -21,7 +21,7 @@ All architectural direction and core invariants live in [VISION.md](VISION.md). 
 6. **Current Threat Model & Hardening Scope (`0.2.x`):**
    - **Target:** Single trusted operator on a local Linux/WSL2 node (`127.0.0.1` / Tailscale / private Telegram bot).
    - **Enforce:** The 4 security invariants above (stdlib, parameterized SQL, `shell=False` / `argv`, out-of-process secrets, `bwrap` for CLI workers).
-   - **Out of Scope (Do Not Add Unprompted):** Multi-tenant auth/RBAC, new stateful infra (Redis/Vault/KMS), custom crypto/capsules, compliance/audit pipelines, or expanding frozen post-pilot tooling (`scripts/forge/`, `scripts/capsule.py`, `scripts/continuity.py`).
+   - **Out of Scope (Do Not Add Unprompted):** Multi-tenant auth/RBAC, new stateful infra (Redis/Vault/KMS), custom crypto/capsules, compliance/audit pipelines, or expanding frozen post-pilot tooling (`scripts/forge/`, `scripts/capsule.py`, `scripts/continuity.py`, `desktop/` UI extensions, and team `aos/tasks` / `src/entity_adapters/workspace_tasks.py`).
 
 ## 3. Issue Tracking (`beads` / `bd`)
 This repository uses **bd (`beads` v1.4+)** for dependency-aware issue tracking (`.beads/`).

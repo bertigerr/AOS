@@ -25,6 +25,7 @@ from entity_adapters.http import HttpLLMClient
 from entity_adapters.onboarding import SOUL, preferences
 from entity_adapters.operator import node_scrubber, service_owner
 from entity_adapters.operator import request as service_request
+from entity_adapters.setup_flow import dispatch_setup
 from entity_adapters.telegram import TelegramError, TelegramPoller
 
 MirrorFn = Callable[[KernelConfig, str, str, str], bool]
@@ -490,28 +491,36 @@ def serve(source: TextIO, output: TextIO) -> None:
                             result = {"ok": True}
                     else:
                         op_name = str(payload.get("op") or "unknown")[:24]
-                        if rt is None and (attached is None or not _service_live(attached)):
-                            attached = None
-                            cfg = KernelConfig.load(home)
-                            if _service_live(cfg) or (
-                                autostart and not _lock_held(cfg.home) and _start_background_service(cfg)
-                            ):
-                                attached = cfg
-                            else:
-                                try:
-                                    rt = stack.enter_context(KernelRuntime.open(home, owner="cli:chat"))
-                                except RuntimeBusyError:
-                                    if not _service_live(cfg):
-                                        raise
-                                    attached = cfg
-                        if rt is not None:
-                            conn_mode = "local"
-                            result = dispatch(rt, payload)
-                        elif attached is not None:
-                            conn_mode = "service"
-                            result = dispatch_service(attached, payload)
+                        if op_name.startswith("setup_"):
+                            if rt is not None:
+                                # Setup rewrites [root]: release the node first so the lock is free.
+                                stack.close()
+                                rt = None
+                            conn_mode = "setup"
+                            result = dispatch_setup(home, payload)
                         else:
-                            result = {"error": "busy"}
+                            if rt is None and (attached is None or not _service_live(attached)):
+                                attached = None
+                                cfg = KernelConfig.load(home)
+                                if _service_live(cfg) or (
+                                    autostart and not _lock_held(cfg.home) and _start_background_service(cfg)
+                                ):
+                                    attached = cfg
+                                else:
+                                    try:
+                                        rt = stack.enter_context(KernelRuntime.open(home, owner="cli:chat"))
+                                    except RuntimeBusyError:
+                                        if not _service_live(cfg):
+                                            raise
+                                        attached = cfg
+                            if rt is not None:
+                                conn_mode = "local"
+                                result = dispatch(rt, payload)
+                            elif attached is not None:
+                                conn_mode = "service"
+                                result = dispatch_service(attached, payload)
+                            else:
+                                result = {"error": "busy"}
                 except ContextDenied:
                     result = {"error": "context"}
                 except RuntimeBusyError:

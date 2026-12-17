@@ -106,3 +106,83 @@ export function rotateEpoch(): Promise<StudioSnapshot> {
 export function probeLlm(): Promise<StudioSnapshot> {
   return call<StudioSnapshot>('probe_llm');
 }
+
+export type SetupModel = {id: string; label: string};
+
+export type SetupState = {
+  connected: boolean;
+  provider: string;
+  provider_kind: 'api' | 'chatgpt';
+  model: string;
+  base_url: string;
+  context_held: boolean;
+  proof?: string;
+  error?: string;
+};
+
+export type SetupModelsResult = {protocol?: string; models?: SetupModel[]; error?: string};
+
+export type SetupChatgptPoll = {
+  status: 'idle' | 'pending' | 'models' | 'failed';
+  url?: string;
+  models?: SetupModel[];
+  error?: string;
+};
+
+export const SETUP_ERRORS: Record<string, string> = {
+  auth: 'The provider rejected this API key.',
+  network: 'Could not reach the endpoint. Check the URL and your connection.',
+  not_found: 'No supported API route answered at this URL.',
+  empty: 'The endpoint answered but returned no models.',
+  provider: 'The endpoint returned an unexpected response.',
+  invalid: 'Check the fields: a valid URL, key and model are required.',
+  busy: 'The node is busy: stop the running service and try again.',
+  stale: 'Context approval expired. Reopen setup and try again.',
+  changed: 'Configuration changed during setup. Try again.',
+  runtime: 'Cannot reach the Entity bridge. Verify the installation.',
+};
+
+export function setupErrorText(code: string): string {
+  return SETUP_ERRORS[code] ?? SETUP_ERRORS.runtime;
+}
+
+export function setupState(): Promise<SetupState> {
+  return call<SetupState>('setup_state');
+}
+
+export function setupModels(
+  provider: string,
+  baseUrl: string,
+  apiKey: string,
+): Promise<SetupModelsResult> {
+  return call<SetupModelsResult>('setup_models', {provider, baseUrl, apiKey});
+}
+
+export function setupSave(args: {
+  provider: string;
+  model: string;
+  baseUrl: string;
+  apiKey: string;
+}): Promise<SetupState> {
+  return call<SetupState>('setup_save', args);
+}
+
+export function setupAuthorize(proof: string): Promise<SetupState> {
+  return call<SetupState>('setup_authorize', {proof});
+}
+
+export function setupChatgptStart(): Promise<{url?: string; error?: string}> {
+  return call<{url?: string; error?: string}>('setup_chatgpt_start');
+}
+
+export function setupChatgptPoll(): Promise<SetupChatgptPoll> {
+  return call<SetupChatgptPoll>('setup_chatgpt_poll');
+}
+
+export function setupChatgptFinish(model: string): Promise<SetupState> {
+  return call<SetupState>('setup_chatgpt_finish', {model});
+}
+
+export async function openExternal(url: string): Promise<void> {
+  await invoke('open_url', {url});
+}

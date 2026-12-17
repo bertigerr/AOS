@@ -204,13 +204,94 @@ async fn probe_llm() -> Result<Value, &'static str> {
     call_session(json!({"op":"probe_llm"})).await
 }
 
+#[tauri::command]
+async fn setup_state() -> Result<Value, &'static str> {
+    call_session(json!({"op":"setup_state"})).await
+}
+
+#[tauri::command]
+async fn setup_models(provider: String, base_url: String, api_key: String) -> Result<Value, &'static str> {
+    if api_key.len() > 4096 || provider.len() > 32 {
+        return Err("invalid");
+    }
+    call_session(json!({"op":"setup_models", "provider":provider, "base_url":base_url, "api_key":api_key})).await
+}
+
+#[tauri::command]
+async fn setup_save(
+    provider: String,
+    model: String,
+    base_url: String,
+    api_key: String,
+) -> Result<Value, &'static str> {
+    if model.len() > 200 || api_key.len() > 4096 || provider.len() > 32 {
+        return Err("invalid");
+    }
+    call_session(json!({
+        "op":"setup_save", "provider":provider, "model":model, "base_url":base_url, "api_key":api_key
+    }))
+    .await
+}
+
+#[tauri::command]
+async fn setup_authorize(proof: String) -> Result<Value, &'static str> {
+    call_session(json!({"op":"setup_authorize", "proof":proof})).await
+}
+
+#[tauri::command]
+async fn setup_chatgpt_start() -> Result<Value, &'static str> {
+    call_session(json!({"op":"setup_chatgpt_start"})).await
+}
+
+#[tauri::command]
+async fn setup_chatgpt_poll() -> Result<Value, &'static str> {
+    call_session(json!({"op":"setup_chatgpt_poll"})).await
+}
+
+#[tauri::command]
+async fn setup_chatgpt_finish(model: String) -> Result<Value, &'static str> {
+    if model.len() > 200 {
+        return Err("invalid");
+    }
+    call_session(json!({"op":"setup_chatgpt_finish", "model":model})).await
+}
+
+/// Open the one-time local ChatGPT sign-in launch URL in the system browser.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), &'static str> {
+    if !url.starts_with("http://127.0.0.1:") || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("invalid");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|_| "runtime")?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("xdg-open").arg(&url).spawn().map_err(|_| "runtime")?;
+    }
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             history,
             send_message,
             rotate_epoch,
-            probe_llm
+            probe_llm,
+            setup_state,
+            setup_models,
+            setup_save,
+            setup_authorize,
+            setup_chatgpt_start,
+            setup_chatgpt_poll,
+            setup_chatgpt_finish,
+            open_url
         ])
         .run(tauri::generate_context!())
         .expect("Cannot launch Esquadra");

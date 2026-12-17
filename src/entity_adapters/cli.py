@@ -483,7 +483,8 @@ def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) 
         return 1
     return 1
 
-def _authorize(host: str, previous: dict[str, Any]) -> tuple[str, str, dict[str, str]]:
+def _authorize(host: str, previous: dict[str, Any], *, on_url: Callable[[str], None] | None = None,
+               ) -> tuple[str, str, dict[str, str]]:
     """Use a one-time local launch URL so the terminal never receives a returning ID token."""
     state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
@@ -534,7 +535,11 @@ def _authorize(host: str, previous: dict[str, Any]) -> tuple[str, str, dict[str,
         elif previous.get("id_token"):
             params["id_token_hint"] = previous["id_token"]
         url = http.ISSUER + "/api/accounts/authorize?" + urlencode(params)
-        print(f"Continue with ChatGPT in your browser: http://{authority}{start}", flush=True)
+        launch = f"http://{authority}{start}"
+        if on_url is not None:
+            on_url(launch)
+        else:
+            print(f"Continue with ChatGPT in your browser: {launch}", flush=True)
         deadline = time.monotonic() + 180
         server.timeout = 1
         while not callback and time.monotonic() < deadline:
@@ -560,13 +565,18 @@ _API_PROVIDERS: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
 }
 
 
-def _choose_model(path: Path, desired: str) -> str:
+def _chatgpt_catalog(path: Path) -> dict[str, str]:
+    """Slug -> display name for the models this ChatGPT account may pick."""
     headers = {"Authorization": "Bearer " + http.bearer(path, http.stdlib_http_transport)}
     status, raw = http.stdlib_http_transport("GET", http.RESOURCE + "/models", headers, b"", 20)
     if status != 200:
         raise ValueError(f"ChatGPT model list unavailable (HTTP {status}). Check plan and workspace access.")
-    models = {m["slug"]: m.get("display_name", m["slug"]) for m in http.json_object(raw).get("models", [])
-              if isinstance(m, dict) and m.get("visibility") == "list" and isinstance(m.get("slug"), str)}
+    return {m["slug"]: m.get("display_name", m["slug"]) for m in http.json_object(raw).get("models", [])
+            if isinstance(m, dict) and m.get("visibility") == "list" and isinstance(m.get("slug"), str)}
+
+
+def _choose_model(path: Path, desired: str) -> str:
+    models = _chatgpt_catalog(path)
     if not models:
         raise ValueError("No ChatGPT models available to this account")
     if not desired:

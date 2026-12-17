@@ -4,6 +4,7 @@ import {createRoot} from 'react-dom/client';
 import {
   ArrowUp,
   FolderOpen,
+  KeyRound,
   PanelRight,
   Radio,
   RefreshCw,
@@ -26,7 +27,9 @@ import {
   rotateEpoch,
   saveMirrorPreference,
   sendMessage,
+  setupState,
 } from './bridge';
+import {Onboarding} from './Onboarding';
 import './desktop.css';
 
 setGlassTempo('quick');
@@ -165,6 +168,43 @@ function ContextGauge({
   );
 }
 
+function Backdrop() {
+  return (
+    <div className="lg-backdrop" aria-hidden="true">
+      <svg className="lg-backdrop-svg" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <radialGradient id="lg-orb-sky" cx="22%" cy="22%" r="42%">
+            <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.30" />
+            <stop offset="55%" stopColor="#2563eb" stopOpacity="0.12" />
+            <stop offset="100%" stopColor="#060811" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id="lg-orb-indigo" cx="78%" cy="26%" r="44%">
+            <stop offset="0%" stopColor="#818cf8" stopOpacity="0.28" />
+            <stop offset="55%" stopColor="#6d28d9" stopOpacity="0.12" />
+            <stop offset="100%" stopColor="#060811" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id="lg-orb-rose" cx="52%" cy="86%" r="46%">
+            <stop offset="0%" stopColor="#0ea5e9" stopOpacity="0.22" />
+            <stop offset="48%" stopColor="#7c3aed" stopOpacity="0.12" />
+            <stop offset="100%" stopColor="#060811" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id="lg-orb-teal" cx="14%" cy="82%" r="36%">
+            <stop offset="0%" stopColor="#2dd4bf" stopOpacity="0.18" />
+            <stop offset="100%" stopColor="#060811" stopOpacity="0" />
+          </radialGradient>
+        </defs>
+        <rect width="1600" height="900" fill="#060811" />
+        <rect width="1600" height="900" fill="url(#lg-orb-sky)" />
+        <rect width="1600" height="900" fill="url(#lg-orb-indigo)" />
+        <rect width="1600" height="900" fill="url(#lg-orb-rose)" />
+        <rect width="1600" height="900" fill="url(#lg-orb-teal)" />
+        <circle cx="800" cy="450" r="340" fill="none" stroke="rgba(148,163,184,0.05)" strokeWidth="1" />
+        <circle cx="800" cy="450" r="540" fill="none" stroke="rgba(56,189,248,0.04)" strokeWidth="1" />
+      </svg>
+    </div>
+  );
+}
+
 export function App() {
   const [name, setName] = useState('Entity');
   const [messages, setMessages] = useState<Message[]>([]);
@@ -178,6 +218,9 @@ export function App() {
   const [rotating, setRotating] = useState(false);
   const [mirrorToTelegram, setMirrorToTelegram] = useState<boolean>(readMirrorPreference);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [setupChecked, setSetupChecked] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [setupSkipped, setSetupSkipped] = useState(false);
 
   const feedRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -211,18 +254,43 @@ export function App() {
     [applySnapshot],
   );
 
+  // A node without a provider credential opens on the setup wizard instead of an empty chat.
   useEffect(() => {
+    void (async () => {
+      try {
+        const state = await setupState();
+        setNeedsSetup(!state.connected);
+      } catch {
+        setNeedsSetup(false);
+      } finally {
+        setSetupChecked(true);
+      }
+    })();
+  }, []);
+
+  const onboardingOpen = setupChecked && needsSetup && !setupSkipped;
+
+  // Opening the history holds the node lock, so it waits for the setup decision.
+  useEffect(() => {
+    if (!setupChecked || onboardingOpen) return;
+    void load(false);
+  }, [setupChecked, onboardingOpen, load]);
+
+  const finishSetup = useCallback(() => {
+    setNeedsSetup(false);
+    setSetupSkipped(false);
     void load(false);
   }, [load]);
 
   // Background polling for live Telegram sync and status updates
   useEffect(() => {
+    if (!setupChecked || onboardingOpen) return;
     const id = window.setInterval(() => {
       if (sessionBusyRef.current || document.hidden) return;
       void load(true);
     }, 3500);
     return () => window.clearInterval(id);
-  }, [load]);
+  }, [load, setupChecked, onboardingOpen]);
 
   // Scroll chat feed to the latest message
   useEffect(() => {
@@ -355,41 +423,20 @@ export function App() {
   const tgSynced = Boolean(telemetry?.telegram);
   const epTone = telemetry?.hard_oom ? 'danger' : telemetry?.soft_rotate_due ? 'warn' : '';
 
+  if (onboardingOpen) {
+    return (
+      <div className="lg-shell">
+        <Backdrop />
+        <Onboarding onDone={finishSetup} onSkip={() => setSetupSkipped(true)} />
+        <GlassToaster gather={false} title="Esquadra" />
+      </div>
+    );
+  }
+
   return (
     <div className="lg-shell">
       {/* Dark aurora canvas behind translucent panels and Liquid Glass controls */}
-      <div className="lg-backdrop" aria-hidden="true">
-        <svg className="lg-backdrop-svg" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">
-          <defs>
-            <radialGradient id="lg-orb-sky" cx="22%" cy="22%" r="42%">
-              <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.30" />
-              <stop offset="55%" stopColor="#2563eb" stopOpacity="0.12" />
-              <stop offset="100%" stopColor="#060811" stopOpacity="0" />
-            </radialGradient>
-            <radialGradient id="lg-orb-indigo" cx="78%" cy="26%" r="44%">
-              <stop offset="0%" stopColor="#818cf8" stopOpacity="0.28" />
-              <stop offset="55%" stopColor="#6d28d9" stopOpacity="0.12" />
-              <stop offset="100%" stopColor="#060811" stopOpacity="0" />
-            </radialGradient>
-            <radialGradient id="lg-orb-rose" cx="52%" cy="86%" r="46%">
-              <stop offset="0%" stopColor="#0ea5e9" stopOpacity="0.22" />
-              <stop offset="48%" stopColor="#7c3aed" stopOpacity="0.12" />
-              <stop offset="100%" stopColor="#060811" stopOpacity="0" />
-            </radialGradient>
-            <radialGradient id="lg-orb-teal" cx="14%" cy="82%" r="36%">
-              <stop offset="0%" stopColor="#2dd4bf" stopOpacity="0.18" />
-              <stop offset="100%" stopColor="#060811" stopOpacity="0" />
-            </radialGradient>
-          </defs>
-          <rect width="1600" height="900" fill="#060811" />
-          <rect width="1600" height="900" fill="url(#lg-orb-sky)" />
-          <rect width="1600" height="900" fill="url(#lg-orb-indigo)" />
-          <rect width="1600" height="900" fill="url(#lg-orb-rose)" />
-          <rect width="1600" height="900" fill="url(#lg-orb-teal)" />
-          <circle cx="800" cy="450" r="340" fill="none" stroke="rgba(148,163,184,0.05)" strokeWidth="1" />
-          <circle cx="800" cy="450" r="540" fill="none" stroke="rgba(56,189,248,0.04)" strokeWidth="1" />
-        </svg>
-      </div>
+      <Backdrop />
 
       {/* Compact Top Header */}
       <header className="lg-topbar">
@@ -413,6 +460,19 @@ export function App() {
               EP #{telemetry.epoch_id} · Context {ctxPct}% · KV {kvPct !== null ? `${kvPct}%` : 'N/A'}
             </span>
           )}
+          <GlassButton
+            size="sm"
+            material="clear"
+            icon={<KeyRound size={13} />}
+            className="w-8 !px-0"
+            onClick={() => {
+              setSetupSkipped(false);
+              setNeedsSetup(true);
+            }}
+            disabled={sessionBusy}
+            aria-label="Open provider setup"
+            title="Provider setup"
+          />
           <GlassButton
             size="sm"
             material="clear"

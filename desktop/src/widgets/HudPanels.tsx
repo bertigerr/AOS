@@ -1,8 +1,10 @@
 import {useEffect, useMemo, useState} from 'react';
 import {
-  Activity, Cpu, Folder, Plus, Radio, RotateCcw, Search, StickyNote, Trash2, X,
+  Activity, ArrowRight, BookOpen, Cpu, Folder, Plus, Radio, RotateCcw, Search, Users, X,
 } from 'lucide-react';
-import {HudSettings, Message, SessionTask, Telemetry} from '../bridge';
+import {
+  HudSettings, Message, PilotLogEntry, PilotLogKind, Telemetry, WorkspaceTask,
+} from '../bridge';
 
 function formatShortTime(ts?: string): string {
   if (!ts) return '';
@@ -34,18 +36,22 @@ type LeftWingProps = {
   mode: string;
   messages: Message[];
   telemetry?: Telemetry;
-  note: string;
-  noteSaved: boolean;
-  onNoteChange: (val: string) => void;
+  logEntries: PilotLogEntry[];
+  onQuickLog: (kind: PilotLogKind, text: string) => Promise<void>;
+  onOpenPilotLog: () => void;
   onJumpToMessage: (index: number) => void;
   onFocusWing: () => void;
   active: boolean;
 };
 
 export function LeftWing({
-  hud, mode, messages, telemetry, note, noteSaved, onNoteChange, onJumpToMessage, onFocusWing, active,
+  hud, mode, messages, telemetry, logEntries, onQuickLog, onOpenPilotLog, onJumpToMessage, onFocusWing, active,
 }: LeftWingProps) {
   const [query, setQuery] = useState('');
+  const [draftKind, setDraftKind] = useState<PilotLogKind>('idea');
+  const [draftLog, setDraftLog] = useState('');
+  const [savingLog, setSavingLog] = useState(false);
+
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
     const indexed = messages.map((m, index) => ({m, index}));
@@ -55,7 +61,8 @@ export function LeftWing({
     return list.slice(-18).reverse();
   }, [messages, query]);
 
-  const showNoteFirst = mode === 'Personal';
+  const showLogFirst = mode === 'Personal';
+
   const searchBlock = hud.widgets.search && (
     <section className="hud-card search-card" key="search">
       <div className="card-head">
@@ -88,19 +95,62 @@ export function LeftWing({
     </section>
   );
 
-  const noteBlock = hud.widgets.note && (
-    <section className="hud-card note-card" key="note">
+  const pilotLogBlock = hud.widgets.note && (
+    <section className="hud-card note-card pilot-log-mini" key="note">
       <div className="card-head">
-        <h2><i>02</i> <StickyNote size={14}/> Заметка</h2>
-        <span className="count-tag">{noteSaved ? 'SAVED' : 'LOCAL'}</span>
+        <h2><i>02</i> <BookOpen size={14}/> PILOT LOG</h2>
+        <button type="button" className="wing-open-btn" onClick={e => { e.stopPropagation(); onOpenPilotLog(); }}>
+          {logEntries.length} <ArrowRight size={12}/>
+        </button>
       </div>
-      <textarea
-        aria-label="Личная заметка"
-        value={note}
-        onChange={e => onNoteChange(e.target.value)}
-        placeholder="Мысли, черновики, планы… Хранится локально и не отправляется Entity."
-      />
-      <small>{noteSaved ? 'Сохраняется локально в окне · не передаётся Entity' : 'Не удалось сохранить заметку.'}</small>
+      <form
+        className="quick-log-form"
+        onSubmit={async e => {
+          e.preventDefault();
+          const text = draftLog.trim();
+          if (!text || savingLog) return;
+          setSavingLog(true);
+          try {
+            await onQuickLog(draftKind, text);
+            setDraftLog('');
+          } finally {
+            setSavingLog(false);
+          }
+        }}
+      >
+        <select aria-label="Тип записи PILOT LOG" value={draftKind} onChange={e => setDraftKind(e.target.value as PilotLogKind)}>
+          <option value="idea">IDEA</option>
+          <option value="problem">PROBLEM</option>
+          <option value="decision">DECISION</option>
+          <option value="note">NOTE</option>
+          <option value="summary">SUMMARY</option>
+        </select>
+        <input
+          aria-label="Быстрая запись в PILOT LOG"
+          placeholder="Идея, проблема или решение…"
+          value={draftLog}
+          onChange={e => setDraftLog(e.target.value)}
+        />
+        <button type="submit" disabled={savingLog || !draftLog.trim()} aria-label="Записать в PILOT LOG">
+          <Plus size={14}/>
+        </button>
+      </form>
+      <div className="mini-log-list">
+        {logEntries.slice(0, 4).map(item => (
+          <button
+            type="button"
+            className="mini-log-row"
+            key={item.id}
+            onClick={e => { e.stopPropagation(); onOpenPilotLog(); }}
+          >
+            <span className={`kind-badge ${item.kind}`}>{item.kind.toUpperCase()}</span>
+            <span className="mini-log-title">{item.title}</span>
+          </button>
+        ))}
+        {!logEntries.length && (
+          <small>Попросите Entity: «Запиши в pilot log…» или добавьте строку выше.</small>
+        )}
+      </div>
     </section>
   );
 
@@ -123,15 +173,15 @@ export function LeftWing({
   return (
     <aside
       className={`hud-wing wing-left ${active ? 'wing-active' : 'wing-peek'}`}
-      aria-label="Левая панель: память и поиск"
+      aria-label="Левая панель: память и PILOT LOG"
       onClick={() => { if (!active) onFocusWing(); }}
     >
       <div className="wing-banner">
-        <span>SECTOR 01 // MEMORY &amp; NAV</span>
+        <span>SECTOR 01 // MEMORY &amp; LOG</span>
         {!active && <small>НАЖМИТЕ ИЛИ КРАЙ ◀</small>}
       </div>
       {hud.widgets.clock && <ClockCard connection={telemetry?.connection}/>}
-      {showNoteFirst ? [noteBlock, searchBlock, mountsBlock] : [searchBlock, noteBlock, mountsBlock]}
+      {showLogFirst ? [pilotLogBlock, searchBlock, mountsBlock] : [searchBlock, pilotLogBlock, mountsBlock]}
       <small className="shared">Общая история для Work, Personal, Focus и Telegram</small>
     </aside>
   );
@@ -140,10 +190,10 @@ export function LeftWing({
 type RightWingProps = {
   hud: HudSettings;
   telemetry?: Telemetry;
-  tasks: SessionTask[];
-  onAddTask: (text: string) => void;
-  onToggleTask: (id: string) => void;
-  onDeleteTask: (id: string) => void;
+  tasks: WorkspaceTask[];
+  onQuickAddTask: (title: string) => Promise<void>;
+  onToggleTaskDone: (task: WorkspaceTask) => Promise<void>;
+  onOpenTask: (taskId?: string) => void;
   onRotate: () => void;
   busy: boolean;
   onFocusWing: () => void;
@@ -151,11 +201,13 @@ type RightWingProps = {
 };
 
 export function RightWing({
-  hud, telemetry, tasks, onAddTask, onToggleTask, onDeleteTask, onRotate, busy, onFocusWing, active,
+  hud, telemetry, tasks, onQuickAddTask, onToggleTaskDone, onOpenTask, onRotate, busy, onFocusWing, active,
 }: RightWingProps) {
   const [draftTask, setDraftTask] = useState('');
+  const [adding, setAdding] = useState(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
-  const done = tasks.filter(t => t.done).length;
+  const openTasks = useMemo(() => tasks.filter(t => t.status !== 'done' && t.status !== 'cancelled'), [tasks]);
+  const doneCount = tasks.filter(t => t.status === 'done').length;
   const ctxPct = Math.max(0, Math.min(100, telemetry?.ctx_pct ?? 0));
   const ctxWarn = Boolean(telemetry?.hard_oom || telemetry?.soft_rotate_due || ctxPct >= 75);
 
@@ -191,10 +243,7 @@ export function RightWing({
             </div>
             <div className="meta-pairs">
               <span><em>MODEL</em> {telemetry.provider} / {telemetry.model}</span>
-              <span>
-                <em>TELEGRAM</em> <Radio size={12}/>{' '}
-                {telemetry.telegram ? (hud.mirrorToTelegram ? 'ENABLED · MIRROR ON' : 'ENABLED · SYNC ONLY') : 'OFF'}
-              </span>
+              <span><em>TELEGRAM</em> <Radio size={12}/> {telemetry.telegram ? 'ENABLED' : 'OFF'}</span>
             </div>
             <div className="vitals-actions">
               {!confirmRotate ? (
@@ -256,11 +305,13 @@ export function RightWing({
         <section className="hud-card tasks-card">
           <div className="card-head">
             <h2><i>05</i> Задачи</h2>
-            <span className="count-tag">{done}/{tasks.length}</span>
+            <button type="button" className="wing-open-btn" onClick={e => { e.stopPropagation(); onOpenTask(); }}>
+              {doneCount}/{tasks.length} <ArrowRight size={12}/>
+            </button>
           </div>
           <div className="seg-bar compact">
             {Array.from({length: 14}, (_, i) => (
-              <i key={i} className={tasks.length > 0 && i * tasks.length < 14 * done ? 'filled' : ''}/>
+              <i key={i} className={tasks.length > 0 && i * tasks.length < 14 * doneCount ? 'filled' : ''}/>
             ))}
           </div>
           {telemetry?.cards.length ? (
@@ -274,31 +325,55 @@ export function RightWing({
               ))}
             </div>
           ) : null}
-          <form className="task-form" onSubmit={e => {
-            e.preventDefault();
-            if (draftTask.trim()) { onAddTask(draftTask.trim()); setDraftTask(''); }
-          }}>
+          <form
+            className="task-form"
+            onSubmit={async e => {
+              e.preventDefault();
+              if (!draftTask.trim() || adding) return;
+              setAdding(true);
+              try {
+                await onQuickAddTask(draftTask.trim());
+                setDraftTask('');
+              } finally {
+                setAdding(false);
+              }
+            }}
+          >
             <input
               aria-label="Новая задача"
-              placeholder="Добавить задачу…"
+              placeholder="Быстрая задача (Solo)…"
               value={draftTask}
               onChange={e => setDraftTask(e.target.value)}
             />
-            <button type="submit" disabled={!draftTask.trim()} aria-label="Добавить задачу"><Plus size={15}/></button>
+            <button type="submit" disabled={adding || !draftTask.trim()} aria-label="Добавить задачу"><Plus size={15}/></button>
           </form>
           <div className="task-list">
-            {tasks.map(t => (
-              <div className="task-item" key={t.id}>
-                <label>
-                  <input type="checkbox" checked={t.done} onChange={() => onToggleTask(t.id)}/>
-                  <span>{t.text}</span>
-                </label>
-                <button type="button" className="task-del" aria-label={`Удалить ${t.text}`} onClick={() => onDeleteTask(t.id)}>
-                  <Trash2 size={13}/>
-                </button>
-              </div>
-            ))}
-            {!tasks.length && <small>Личный список задач (сохраняется локально).</small>}
+            {openTasks.slice(0, 7).map(t => {
+              const subDone = t.subtasks.filter(s => s.status === 'done').length;
+              return (
+                <div className="task-item ws-mini-task" key={t.id}>
+                  <input
+                    type="checkbox"
+                    aria-label={`Отметить ${t.title}`}
+                    checked={t.status === 'done'}
+                    onChange={() => void onToggleTaskDone(t)}
+                  />
+                  <button
+                    type="button"
+                    className="ws-mini-task-btn"
+                    onClick={e => { e.stopPropagation(); onOpenTask(t.id); }}
+                  >
+                    <span>{t.title}</span>
+                    <small>
+                      {t.space.startsWith('team:') && <><Users size={10}/> {t.space.slice(5)} · </>}
+                      {t.subtasks.length ? `куски ${subDone}/${t.subtasks.length}` : t.priority}
+                      {t.unread_count > 0 ? ` · +${t.unread_count}` : ''}
+                    </small>
+                  </button>
+                </div>
+              );
+            })}
+            {!openTasks.length && <small>Нет открытых задач. Откройте вкладку TASKS для командного репо.</small>}
           </div>
         </section>
       )}

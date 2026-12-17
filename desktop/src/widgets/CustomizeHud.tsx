@@ -4,11 +4,11 @@ import {DEFAULT_HUD, HudSettings, HudWidgetKey} from '../bridge';
 const WIDGET_LABELS: [HudWidgetKey, string, string][] = [
   ['clock', 'Локальные часы и статус связи', 'Левый сектор'],
   ['search', 'Поиск и навигация по истории', 'Левый сектор'],
-  ['note', 'Личная заметка (локально)', 'Левый сектор'],
+  ['note', 'PILOT LOG (быстрый журнал)', 'Левый сектор'],
   ['mounts', 'Смонтированные Workbenches', 'Левый сектор'],
   ['vitals', 'Телеметрия ядра (Epoch, Context, KV Hit)', 'Правый сектор'],
   ['workers', 'Активные воркеры (proc_table)', 'Правый сектор'],
-  ['tasks', 'Задачи и Task Cards ядра', 'Правый сектор'],
+  ['tasks', 'Задачи (Solo / Team) и Task Cards ядра', 'Правый сектор'],
 ];
 
 type Props = {

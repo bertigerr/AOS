@@ -1,22 +1,22 @@
-# Как подключить инструмент к AOS
+# Connecting Custom Tools, Agent Skills and MCP to AOS
 
-Начните с того, **где должен исполняться код**. Для скрипта, которому достаточно файлов задачи, не нужны ни MCP, ни доступ к хосту.
+Start with **where the code should execute**. A script that only needs task files requires neither MCP nor host access.
 
-| Задача | Как подключить | Где выполняется |
+| Goal | How to connect | Where it runs |
 | --- | --- | --- |
-| Детерминированная команда над копией проекта | `harnesses` + `profiles` в `kernel.toml` | Воркер, по умолчанию `bwrap` без сети |
-| Инструкция для CLI-агента (Agent Skill) | `skills/<имя>/SKILL.md` и указатель в `AGENTS.md` верстака | Читает совместимый CLI или сам агент по указанию |
-| Скрипт с доступом к данным хоста, сети или ключам | Разрешение `broker_skills` + `entity-ctl run-skill` | Отдельный процесс **на хосте** |
-| Общий инструмент из `toolbox/` | То же + `toolbox.allow` верстака | Брокер на хосте, состояние раздельно |
-| Уже есть MCP-сервер | MCP-клиент вашего воркера либо узкий адаптер в одном skill | Там, где запущен клиент; [рабочий пример](#mcp) ниже |
+| Deterministic command over a project copy | `harnesses` + `profiles` in `kernel.toml` | Worker, `bwrap` without network by default |
+| Instructions for a CLI agent (Agent Skill) | `skills/<name>/SKILL.md` and a pointer in workbench `AGENTS.md` | Read by a compatible CLI or the agent on request |
+| Script needing host data, network or credentials | `broker_skills` grant + `entity-ctl run-skill` | Separate process **on the host** |
+| Shared tool from `toolbox/` | Same + workbench `toolbox.allow` | Host broker, isolated state |
+| Existing MCP server | Your worker's MCP client or a narrow adapter inside one skill | Wherever the client runs; [working example](#mcp) below |
 
-**Граница версии 0.2.0rc1.** ROOT не импортирует плагины, `SKILL.md` или схемы MCP автоматически. У него нет `run_skill` и реестра `mcpServers`. ROOT может прочитать инструкцию через `fs_read` и при работающем `entity up` выбрать профиль через `proc_spawn`. Оператор может обойтись без модели: `entity submit`. Профиль `text_only` (`native_lite`) не запускает команды и не видит файлов.
+**Boundary in 0.2.0rc1.** ROOT does not automatically import plugins, `SKILL.md`, or MCP schemas. It has no `run_skill` tool and no `mcpServers` registry. ROOT can read instructions via `fs_read` and, while `entity up` is running, select a profile via `proc_spawn`. Operators can also bypass the model with `entity submit`. The `text_only` (`native_lite`) profile cannot run commands or see files.
 
-**Когда действительно менять ядро?** Только если нужен новый системный вызов ROOT, а не инструмент конкретного проекта. В `src/entity/daemon.py` у такого вызова есть схема `ToolSpec`, условия доступности в `KernelRuntime.active_tools()` и обработчик `_execute_syscall()`. Схема не заменяет проверку разрешений при исполнении. Потребуются тесты разрешения и отказа, учёт возможных эффектов и лимитов. Для скриптов, Skills и MCP ниже менять Python-код AOS не нужно.
+**When should you actually modify the kernel?** Only when you need a new ROOT syscall rather than a project-specific tool. In `src/entity/daemon.py`, such a syscall needs a `ToolSpec` schema, availability checks in `KernelRuntime.active_tools()`, and a handler in `_execute_syscall()`. A schema never replaces runtime permission checks; add allow/deny tests and account for side effects and limits. For scripts, Skills and MCP below, you do not need to change AOS Python code.
 
-## 1. Самописный инструмент и Skill: проверка без модели
+## 1. Custom Tool and Skill: Offline Check Without a Model
 
-Нужны Linux с работающими user namespaces, `bwrap`, `/usr/bin/python3` 3.12+ и установленный `agentos` в `PATH`. Откройте **новый терминал**. Все изменения ниже — в новой временной ноде. Блоки выполняются один раз и по порядку. Не подставляйте рабочую ноду.
+Requires Linux with working user namespaces, `bwrap`, `/usr/bin/python3` 3.12+ and `entity` in `PATH`. Open a **new terminal**. Everything below runs inside a fresh disposable node — do not point at a live home. Run the blocks once in order.
 
 ```bash
 umask 077
@@ -63,24 +63,24 @@ printf 'Home for the client terminal: %s\n' "$AGENTOS_HOME"
 entity up
 ```
 
-Во **втором терминале** с тем же `entity` задайте `export AGENTOS_HOME=...` с напечатанным путём. Для этой проверки не нужен ключ модели. `diagnose` без ключа сообщит о блокировке ROOT-чата, что не мешает офлайн-воркеру.
+In a **second terminal** with the same `entity`, export the printed `AGENTOS_HOME`. No model API key is needed for this check (`diagnose` will note the ROOT chat blocker, which does not affect offline workers).
 
 ```bash
 entity submit tools-demo 'check direct worker'
 entity ps
-# Подставьте pid из submit; дождитесь DONE.
+# Use the pid from submit; wait for DONE.
 entity result task_0001
 ```
 
-Ожидается `words=2`. Без `verifier_cmd` это **unverified**: AOS проверила код выхода и наличие текста, а не его смысл. `submit` подтверждает запуск, не успех. `result` читает сохранённый результат. Рабочая копия — `$AGENTOS_HOME/runtime/tasks/<pid>/work/`, она не сливается в исходник.
+Expect `words=2`. Without `verifier_cmd` the result is **unverified**: AOS verified the exit code and non-empty text, not its meaning. `submit` confirms launch, not success. `result` reads the recorded output. The working copy lives in `$AGENTOS_HOME/runtime/tasks/<pid>/work/` and is never merged back into the source automatically.
 
-**Как заменить пример своим инструментом:** задайте собственный `cmd` как массив argv. Рабочий каталог — корень копии проекта. В примере вход фиксирован для сравнения трёх способов вызова. Текст `submit` не подставляется автоматически. Для реальных данных читайте известный файл из копии или передавайте отдельным аргументом `"{prompt}"` — это **весь** бриф с инструкциями и служебными полями, а не чистая строка пользователя. Не подставляйте его в shell. Печатайте текст или NDJSON с полем `result` (строка); ошибки — ненулевым кодом. Сырые JSON-события стороннего CLI могут требовать нормализатора. Для повторяемой проверки добавьте [верификатор](../README.md#worker-configuration-and-approval).
+**Replacing the example with your own tool:** define `cmd` as an explicit argv array. The working directory is the root of the task copy. The input here is hardcoded so all three invocation styles are comparable; `submit` text is not interpolated automatically. For real inputs, read a known file from the copy or pass `"{prompt}"` as a separate argument — note that `"{prompt}"` is the **entire** brief including instructions and metadata, not a raw user string. Never pass it to a shell. Print plain text or NDJSON containing a string `result` field; signal failure with a nonzero exit code. Raw JSON streams from third-party CLIs may require a normalizer. For repeatable checks, add a [verifier](../README.md#worker-configuration-and-approval).
 
-**Если вы скачали Agent Skill:** проверьте лицензию, `SKILL.md`, все скрипты и требуемые программы. Сохраните каталог с его `scripts/`, `references/` и `assets/`. Укажите относительный путь в `AGENTS.md`, если клиент ищет навыки в другом месте. Манифест с `name` и `description` — [инструкция для клиента](https://agentskills.io/specification), не разрешение на выполнение. Правила автопоиска зависят от клиента. Для чисто текстового навыка ни скрипт, ни брокер не нужны.
+**If you downloaded an Agent Skill:** audit its license, `SKILL.md`, all scripts and required binaries. Keep the directory intact with its `scripts/`, `references/` and `assets/`. Point to its relative path in `AGENTS.md` if your CLI searches elsewhere. A manifest with `name` and `description` is an [agent instruction](https://agentskills.io/specification), not an execution grant. Discovery rules depend on the client. Purely textual skills need neither scripts nor broker grants.
 
-## 2. Вызов через брокер
+## 2. Invoking Through the Broker
 
-Только если коду нужен хост. В первом терминале остановите **демон примера** через Ctrl+C. Сохраните переменные `demo`, `wb` и `AGENTOS_HOME`. В примере проверим тот же скрипт с тем же входом, не выдавая настоящих ключей.
+Use this only when the code needs host access. In the first terminal, stop the **demo service** with Ctrl+C while keeping `demo`, `wb` and `AGENTOS_HOME`. This checks the same script with the same input without exposing real credentials.
 
 ```bash
 python3 - "$AGENTOS_HOME/kernel.toml" <<'PY'
@@ -102,26 +102,26 @@ TOML
 entity up
 ```
 
-Во втором терминале: `entity submit tools-demo 'check broker' --profile broker_count`, затем `entity ps` и `entity result task_0002` с фактическим ID. Результат снова `words=2`. `entity-ctl` работает **внутри CLI-воркера**, не из обычной консоли. Сокет и временную авторизацию передаёт AOS. Вызов идёт в брокер, а не в модель.
+In the second terminal: `entity submit tools-demo 'check broker' --profile broker_count`, then `entity ps` and `entity result task_0002` with the actual ID. Expect `words=2` again. `entity-ctl` runs **inside a CLI worker**, not from a normal shell; AOS injects the broker socket and temporary token. The call goes straight to the broker, not to a model.
 
-### Контракт и разрешения
+### Contract and Permissions
 
-- В существующем `kernel.toml` дополняйте массив `broker_skills` в секции `[security]`, не создавайте дубликат таблицы. Запись `"tools-demo/word-count"` разрешает вызов **любому CLI-воркеру этого верстака**, а не одному профилю.
-- Источник кода — оригинал `<верстак>/skills/word-count/`, не копия задачи. Брокер ищет по порядку `scripts/word-count.py`, `scripts/word_count.py`, `scripts/run.py`, `run.py`, `scripts/run.sh`, `run.sh`, затем единственный `.py` или `.sh` в `scripts/`. Для предсказуемости оставьте одну точку входа. `SKILL.md` не требуется для поиска скрипта. Рабочий каталог — каталог точки входа. Python запускается интерпретатором AOS, `.sh` — Bash.
-- Для общего кода в **исходной установке** положите каталог в `toolbox/word-count/` в корне checkout. В `workbench.toml` дополнительно нужны `[toolbox]` и `allow = ["word-count"]`. Одноимённый локальный каталог **имеет приоритет**: уберите совпадение перед проверкой общего навыка. В wheel общий `toolbox/` не входит. При пересборке индекса `toolbox/*/SKILL.md` даёт ROOT список **имён**, а не инструкции или право запуска. В репозитории допустимы только Apache-2.0, MIT и BSD зависимости.
-- У скрипта на хосте `WORKBENCH_RUNTIME` указывает на `<верстак>/.runtime/`. В песочнице воркера это временный `/scratch`. Не храните ключи в этих каталогах. Если нужно, положите `NAME=value` в приватный файл `<верстак>/.creds/` вне Git. Брокер передаёт скрипту переменные **всего** каталога учётных данных верстака. Для разных уровней доверия разделяйте верстаки. Не передавайте ключи в брифе, argv или ответе. Очистка известных значений не защищает от вредоносного кода.
-- Брокер принимает до 64 аргументов, по умолчанию ждёт до 60 с и ограничивает объединённый stdout/stderr до 16 000 символов плюс отметка об обрезке. Возвращайте короткий результат. Проверяйте вход, фиксируйте допустимые операции и адреса в коде. Не давайте модели произвольный URL, команду или путь к файлу хоста. Не помещайте необратимые действия в автоматически повторяемую задачу.
+- In an existing `kernel.toml`, append to the `broker_skills` array inside `[security]`; do not create a duplicate table. Adding `"tools-demo/word-count"` authorizes **any CLI worker on that workbench**, not just one profile.
+- Code runs from the original `<workbench>/skills/word-count/`, not the task copy. The broker searches in order: `scripts/word-count.py`, `scripts/word_count.py`, `scripts/run.py`, `run.py`, `scripts/run.sh`, `run.sh`, then a single `.py` or `.sh` inside `scripts/`. Keep a single entry point for predictability. `SKILL.md` is not required for script resolution. The working directory is the entry point's directory. Python scripts run under the AOS interpreter; `.sh` scripts run under Bash.
+- For shared tools in a **source checkout**, place the directory under `toolbox/word-count/` at the repo root, and add `[toolbox]` with `allow = ["word-count"]` in `workbench.toml`. A same-named workbench-local directory **takes precedence**: remove any collision before testing a shared skill. Shared `toolbox/` is excluded from the compact wheel. Rebuilding the index gives ROOT only the list of skill **names** from `toolbox/*/SKILL.md`, never instructions or execution rights. Only Apache-2.0, MIT and BSD dependencies are permitted in the repository.
+- On the host, `WORKBENCH_RUNTIME` points to `<workbench>/.runtime/` (inside a worker sandbox it is temporary `/scratch`). Never store credentials there. If needed, put `NAME=value` pairs in a private `<workbench>/.creds/` file outside Git. The broker injects **all** variables from that workbench's credential directory into the skill process — separate workbenches for separate trust domains. Never pass keys in briefs, argv or output. Scrubbing known values cannot contain malicious code.
+- The broker accepts up to 64 arguments, defaults to a 60s timeout, and caps combined stdout/stderr at 16,000 characters plus a truncation marker. Return short results, validate inputs, and pin allowed operations and endpoints in code. Never let a model supply arbitrary URLs, shell commands or host file paths. Keep irreversible side effects out of retryable tasks.
 
 ## MCP
 
-[Model Context Protocol](https://modelcontextprotocol.io/specification) описывает общение клиента и сервера, а не формат `SKILL.md`. Выберите один путь:
+[Model Context Protocol](https://modelcontextprotocol.io/specification) defines client–server communication, not the `SKILL.md` format. Choose one approach:
 
-1. **CLI уже умеет MCP.** Зарегистрируйте сервер в конфигурации именно этого клиента, доступной в его среде запуска. Для stdio укажите программу и массив аргументов, для Streamable HTTP — URL и способ авторизации. Убедитесь, что клиент видит нужный метод через `tools/list`, затем вызовите его на известном входе через `tools/call`. Не путайте MCP JSON-RPC с NDJSON результата AOS. `bwrap` не наследует домашний каталог с настройками, бинарники из `~/.local` или сеть хоста. Локальный stdio-сервер должен быть доступен **внутри** песочницы. Для сетевого сервера или ключей используйте следующий путь, а не отключение изоляции.
-2. **Одна повторяемая операция.** Превратите её в брокерный skill: `воркер → entity-ctl → проверенный адаптер на хосте → MCP-сервер → короткий результат`. Клиент, его SDK и конфигурация живут отдельно от AOS. Ни весь каталог методов, ни секреты в контекст ROOT не добавляются.
+1. **Your CLI already speaks MCP.** Register the server in that CLI's own configuration inside its runtime environment (program + argv array for stdio, URL + auth for Streamable HTTP). Confirm the method via `tools/list`, then invoke it with a known input via `tools/call`. Do not confuse MCP JSON-RPC with AOS worker NDJSON. `bwrap` does not inherit your home directory, `~/.local` binaries or host networking, so a local stdio server must be accessible **inside** the sandbox. For networked servers or credentials, use approach 2 instead of disabling isolation.
+2. **One repeatable operation.** Wrap it as a broker skill: `worker → entity-ctl → audited host adapter → MCP server → short result`. The client, its SDK and config stay outside AOS, and neither the full method catalog nor secrets enter ROOT context.
 
-### Пример: реальный локальный MCP по stdio
+### Example: Local Stdio MCP Server
 
-Остановите демон примера. Этот **необязательный** блок использует официальный Python SDK `mcp==2.0.0` в отдельном окружении. Установка SDK требует локального кэша пакетов или доступа к реестру. Не устанавливайте SDK в `.venv` AOS. Сам вызов работает без сети и модели. Здесь нужен `uv`; для полностью локальной установки из прогретого кэша задайте `UV_OFFLINE=1` в окружении.
+Stop the demo service. This **optional** section installs the official Python SDK `mcp==2.0.0` in a separate environment (requires a local package cache or registry access; never install it into AOS's `.venv`). The call itself runs without network or model access. Uses `uv` (set `UV_OFFLINE=1` to install purely from a warm cache).
 
 ```bash
 uv venv --no-project "$demo/sdk"
@@ -166,7 +166,7 @@ PY
 "$demo/sdk/bin/python" -I "$demo/client.py" 'hello pilot'
 ```
 
-Сначала убедитесь, что напечатано `words=2`. Теперь свяжите этот клиент с AOS. В демонстрационной структуре каталог скрипта — `$demo/bench/skills/mcp-count/`. В реальной установке используйте фиксированные пути к проверенному интерпретатору и адаптеру вне верстака.
+First verify that `words=2` is printed, then wire this client into AOS. In this demo layout the skill directory is `$demo/bench/skills/mcp-count/`; in a real deployment use fixed paths to an audited interpreter and adapter outside the workbench.
 
 ```bash
 mkdir -p "$wb/skills/mcp-count"
@@ -192,18 +192,18 @@ TOML
 entity up
 ```
 
-Во втором терминале: `entity submit tools-demo 'check MCP' --profile mcp_count` → `entity ps` → `entity result task_0003` с фактическим ID. Ожидается `words=2`. Остановите демон примера и закройте временные терминалы. Для своего сервера замените фиксированный запуск в `StdioServerParameters`, имя метода, схему аргументов и проверку ответа. Для HTTP нужен соответствующий транспорт SDK вместо `stdio_client`. Не передавайте серверу всё окружение брокера.
+In the second terminal: `entity submit tools-demo 'check MCP' --profile mcp_count` → `entity ps` → `entity result task_0003` with the actual ID. Expect `words=2`. Stop the demo service and close the temporary terminals. For your own server, replace the fixed `StdioServerParameters` command, method name, argument schema and response validation (use the matching SDK transport for HTTP instead of `stdio_client`). Do not pass the entire broker environment to the server.
 
-## Что проверить перед пилотом
+## Pre-Pilot Checklist
 
-| Симптом | Проверка |
+| Symptom | Check |
 | --- | --- |
-| ROOT не знает о новом верстаке | Повторите `entity workbench mount <путь>` для пересборки `index.md`, перезапустите владельца после изменения конфигурации и выполните `/rotate` в чате. Сам перезапуск не меняет замороженный префикс. Приватные навыки не перечисляются автоматически — укажите путь и профиль в `AGENTS.md` или брифе. |
-| `missing or disabled` / `not found` | Проверьте имя профиля, `enabled`, `cmd[0]` и путь **в песочнице**. `agentos diagnose` видит только хост. Наличие `bwrap` ещё не означает, что разрешены user namespaces. |
-| `skill not authorized by node` / `not permitted by toolbox.allow` | Проверьте пару `id/имя` в настройках ноды, разрешение общего навыка в манифесте и приоритет локального каталога. Перезапустите владельца после правок. |
-| `No enforceable maximum` | Строгий бюджет блокирует внешние CLI и брокерные вызовы без гарантированной верхней границы. Не объявляйте их бесплатными для обхода политики. |
-| Нет полезного ответа | Посмотрите `entity result <pid>`, код выхода, текстовый `result` и проверку контракта. `runtime/tasks/<pid>/trace.jsonl` хранит метаданные CLI, а не полный stdout. `--verbose` описывает ход ROOT, не внутренности MCP. |
+| ROOT does not know about a new workbench | Re-run `entity workbench mount <path>` to rebuild `index.md`, restart the owner after config changes, and run `/rotate` in chat. Restarting alone does not rewrite a frozen prefix. Private skills are not auto-listed — document the path and profile in `AGENTS.md` or the brief. |
+| `missing or disabled` / `not found` | Check profile name, `enabled`, `cmd[0]` and the path **inside the sandbox**. `entity diagnose` only inspects the host. Having `bwrap` installed does not guarantee user namespaces are enabled. |
+| `skill not authorized by node` / `not permitted by toolbox.allow` | Verify the `id/name` entry in node config, the shared grant in the manifest and local-directory precedence. Restart the owner after edits. |
+| `No enforceable maximum` | Strict budget blocks external CLIs and broker calls without a guaranteed upper bound. Do not mark them free to bypass policy. |
+| No useful output | Inspect `entity result <pid>`, exit code, string `result` field and contract validation. `runtime/tasks/<pid>/trace.jsonl` logs CLI metadata, not full stdout. `--verbose` traces ROOT turns, not MCP internals. |
 
-**Отключение:** остановите новые запуски, дождитесь завершения активных задач, остановите владельца, отзовите `id/имя` в `broker_skills`, уберите `allow` и отключите соответствующий harness (`enabled = false`). Отзыв брокера не запрещает чтение и запуск обычного кода в рабочей копии. При необходимости уберите сам каталог и отзовите доступ у внешнего сервера. Обновите индекс при изменении манифеста, затем перезапустите и проверьте отказ на безопасном входе.
+**Revoking a tool:** stop new launches, wait for active tasks to finish, stop the owner, remove `id/name` from `broker_skills`, remove `allow` and disable the harness (`enabled = false`). Revoking a broker grant does not block reading or running normal code inside the task copy. Remove the directory and revoke external server access if needed, rebuild the index if the manifest changed, restart and verify denial on a safe input.
 
-**Из реальной рутины в skill:** после 2–3 повторов сохраните ID задач, входы без секретов и ожидаемые результаты. Подготовьте `SKILL.md` и скрипт в `$AGENTOS_HOME/runtime/staging/skills/<имя>/`, проверьте на этих примерах и просмотрите diff. Перенос в `skills/` верстака и выдача разрешений пока ручные. При новом сбое сохраните кейс и передайте его диагностическому воркеру, а не повторяйте внешний эффект вслепую.
+**Promoting a routine into a skill:** after 2–3 runs, save task IDs, secret-free inputs and expected outputs. Stage `SKILL.md` and the script under `$AGENTOS_HOME/runtime/staging/skills/<name>/`, test against those examples and review the diff. Moving to workbench `skills/` and granting permissions remains manual. On a new failure, save the case and hand it to a diagnostic worker rather than blindly retrying an external effect.

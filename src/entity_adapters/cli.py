@@ -256,8 +256,8 @@ def _cmd_init(home: str | None, *, stdout: TextIO) -> int:
     stdout.write(f"Return to this assistant after setup: entity chat --home {shlex.quote(str(report.home))}\n")
     return 0
 
-def _chat_input(reader: Callable[[str], str], *, ru: bool = False) -> tuple[str, str]:
-    raw = reader("Вы> " if ru else "pilot> ")
+def _chat_input(reader: Callable[[str], str]) -> tuple[str, str]:
+    raw = reader("pilot> ")
     text = raw.strip()
     # A multiline paste is one message, even if its first line looks like a local command.
     return text, "" if "\n" in raw or "\r" in raw else text
@@ -286,9 +286,9 @@ def run_chat_cli(
             if "GNU readline" in (readline.__doc__ or ""):
                 readline.parse_and_bind("set enable-bracketed-paste on")
 
-    def read_turn(*, ru: bool = False) -> tuple[str, str]:
+    def read_turn() -> tuple[str, str]:
         while True:
-            line, command = _chat_input(reader, ru=ru)
+            line, command = _chat_input(reader)
             if command.split(maxsplit=1)[:1] != ["/bug"]:
                 return line, command
             try:
@@ -298,7 +298,7 @@ def run_chat_cli(
                     flag, *rest = description.split(maxsplit=1)
                     flags.add(flag)
                     description = rest[0] if rest else ""
-                save_report(home, description, stdout, logs="--logs" in flags, local="--local" in flags, ru=ru)
+                save_report(home, description, stdout, logs="--logs" in flags, local="--local" in flags)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 stderr.write(f"Cannot save bug report: {exc}\n")
 
@@ -344,26 +344,30 @@ def run_chat_cli(
             stderr.write(f"{rt.mmu.format_telemetry_footer()}\n")
             return int(turn.status == "stopped")
         interactive_ui = stdin.isatty() and stdout.isatty() and input_fn is None
-        ru, greeting = False, ""
+        greeting = ""
         if interactive_ui:
             try:
-                ru, greeting = onboarding.terminal(rt, stdin, stdout)
+                greeting = onboarding.terminal(rt, stdin, stdout)
             except (EOFError, KeyboardInterrupt):
                 return 0
         if rt.config.root.chatgpt_session:
-            label = "Тариф ChatGPT · Расход" if ru else "Using ChatGPT plan · Manage usage"
-            stdout.write(f"{label}: https://chatgpt.com/settings/usage\n")
-        label = "Чат Entity · модель" if ru else "AgentOS ROOT REPL · model"
-        stdout.write(f"{label}={rt.config.root.model} — /settings, /status, /bug, /rotate, /quit\n")
+            stdout.write("Using ChatGPT plan · Manage usage: https://chatgpt.com/settings/usage\n")
+        stdout.write(f"AgentOS ROOT REPL · model={rt.config.root.model} — /settings, /status, /bug, /rotate, /quit\n")
         while True:
             try:
                 if greeting:
                     line, command, greeting = greeting, "", ""
+                    if interactive_ui:
+                        entity_name = onboarding.preferences(rt.config.home / "identity/SOUL.md", onboarding.SOUL).get(
+                            "name", "Entity"
+                        )
+                        stdout.write(f"\n◆ {entity_name}...\n")
+                        stdout.flush()
                 else:
-                    line, command = read_turn(ru=ru)
+                    line, command = read_turn()
                 if command == "/settings":
                     if interactive_ui:
-                        ru, _ = onboarding.terminal(rt, stdin, stdout, settings=True)
+                        onboarding.terminal(rt, stdin, stdout, settings=True)
                     else:
                         stderr.write("/settings requires an interactive terminal.\n")
                     continue
@@ -481,6 +485,18 @@ def _authorize(host: str, previous: dict[str, Any]) -> tuple[str, str, dict[str,
                                redirect_uri=redirect)
 
 
+_API_PROVIDERS: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
+    "2": ("openai_compat", "OpenAI", "https://platform.openai.com/api-keys", ("gpt-5", "gpt-5-mini", "gpt-4.1")),
+    "3": (
+        "anthropic",
+        "Anthropic (Claude)",
+        "https://platform.claude.com/settings/keys",
+        ("claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"),
+    ),
+    "4": ("gemini", "Google Gemini", "https://aistudio.google.com/api-keys", ("gemini-2.5-pro", "gemini-2.5-flash")),
+}
+
+
 def _choose_model(path: Path, desired: str) -> str:
     headers = {"Authorization": "Bearer " + http.bearer(path, http.stdlib_http_transport)}
     status, raw = http.stdlib_http_transport("GET", http.RESOURCE + "/models", headers, b"", 20)
@@ -491,20 +507,24 @@ def _choose_model(path: Path, desired: str) -> str:
     if not models:
         raise ValueError("No ChatGPT models available to this account")
     if not desired:
+        ordered = list(models)
         for number, (slug, label) in enumerate(models.items(), 1):
-            print(f"  {number}. {label} ({slug})")
+            suffix = " (default)" if number == 1 else ""
+            print(f"  {number}. {label} ({slug}){suffix}")
         try:
-            choice = input("Choose a model number: ").strip()
+            choice = input(f"Choose a model number [Enter = 1 ({ordered[0]})]: ").strip()
         except EOFError:
             raise ValueError("Use --model SLUG when running without interactive input") from None
-        if choice in {str(n) for n in range(1, len(models) + 1)}:
-            desired = list(models)[int(choice) - 1]
+        if not choice:
+            desired = ordered[0]
+        elif choice in {str(n) for n in range(1, len(models) + 1)}:
+            desired = ordered[int(choice) - 1]
     if desired not in models:
         raise ValueError("Choose a model from this account's ChatGPT catalog")
     return desired
 
 
-def _chatgpt(cfg: KernelConfig, action: str, model: str, account: str) -> None:
+def _chatgpt(cfg: KernelConfig, action: str, model: str, account: str, *, in_setup: bool = False) -> None:
     """Mutating commands run under the node owner lock, never inside a SQLite transaction."""
     directory = cfg.home / "runtime/chatgpt"
     current = cfg.root.chatgpt_session
@@ -562,8 +582,26 @@ def _chatgpt(cfg: KernelConfig, action: str, model: str, account: str) -> None:
     if config.read_text() != original:
         raise ValueError("Configuration changed during sign-in. ROOT was not switched.")
     atomic_write_text(config, text)
-    print(f"Using ChatGPT plan: {choice} ({path.stem[:12]}). Manage usage: {http.USAGE}\n"
-          "No inference requested. Run entity diagnose; changed recipients need a fresh context grant.")
+    if in_setup:
+        print(f"✓ Connected with ChatGPT plan: {choice}. Manage usage: {http.USAGE}")
+    else:
+        print(f"Using ChatGPT plan: {choice} ({path.stem[:12]}). Manage usage: {http.USAGE}\n"
+              "No inference requested. Run entity diagnose; changed recipients need a fresh context grant.")
+
+
+def _choose_api_model(label: str, presets: tuple[str, ...]) -> str:
+    print(f"{label} models:")
+    for number, slug in enumerate(presets, 1):
+        suffix = " (default)" if number == 1 else ""
+        print(f"  {number}. {slug}{suffix}")
+    raw = input(f"Model [Enter = {presets[0]}, 1-{len(presets)}, or type model ID]: ").strip()
+    if not raw:
+        return presets[0]
+    if raw.isdigit() and 1 <= int(raw) <= len(presets):
+        return presets[int(raw) - 1]
+    if not raw.isprintable():
+        raise ValueError("A model ID is required")
+    return raw
 
 
 def _setup(home: Path) -> bool:
@@ -572,28 +610,27 @@ def _setup(home: Path) -> bool:
         if not (home / "kernel.toml").exists():
             init_agentos_home(home)
         cfg = KernelConfig.load(home)
-        print(f"Welcome to Entity · {home}\n"
+        print(f"◆ Welcome to Entity · {home}\n"
               "Messages and assistant context go to the provider you choose.\n"
-              "  1. Sign in with ChatGPT (eligible plans)\n"
-              "  2. OpenAI API key\n  3. Anthropic API key\n  4. Google Gemini API key\n"
+              "  1. Sign in with ChatGPT (eligible plans, no API key)\n"
+              "  2. OpenAI API key\n  3. Anthropic (Claude) API key\n  4. Google Gemini API key\n"
               "API keys use separate billing. Press Enter to quit without connecting.")
         choice = input("Choose [1-4]: ").strip()
         if not choice:
             return False
         if choice == "1":
-            _chatgpt(cfg, "login", "", "")
+            _chatgpt(cfg, "login", "", "", in_setup=True)
         else:
-            providers = {"2": "openai_compat", "3": "anthropic", "4": "gemini"}
-            if choice not in providers:
+            if choice not in _API_PROVIDERS:
                 raise ValueError("Run entity setup and choose a number from 1 to 4")
+            provider, label, key_url, presets = _API_PROVIDERS[choice]
             config = home / "kernel.toml"
             original = config.read_text()
-            model = input("Model ID from your provider: ").strip()
-            if not model or not model.isprintable():
-                raise ValueError("A model ID is required")
+            model = _choose_api_model(label, presets)
             path = home / "runtime" / (secrets.token_hex(16) + ".key")
-            text = edit_root_settings(home, original, dict(provider=providers[choice], model=model,
+            text = edit_root_settings(home, original, dict(provider=provider, model=model,
                                       base_url="", chatgpt_account="", api_key_ref="file://" + str(path)))
+            print(f"Get a key here: {key_url}")
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
                 try:
@@ -606,6 +643,7 @@ def _setup(home: Path) -> bool:
                 raise ValueError("Configuration changed during setup; try again")
             atomic_write_text(path, key)
             atomic_write_text(config, text)
+            print(f"✓ Connected: {label} ({model})")
         print(f"Next time: entity chat --home {shlex.quote(str(home))}" if home != resolve_agentos_home(None)
               else "Next time: entity")
         return True

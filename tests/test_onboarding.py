@@ -33,9 +33,11 @@ def test_name(raw: str, expected: str) -> None:
 def test_real_terminal_first_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     init_agentos_home(tmp_path)
     llm = EchoLLM()
-    monkeypatch.setenv('LC_ALL', 'C')
     master, slave = os.openpty()
-    keys = iter(['\x1b[C', '\t', '\x1b[C', '\t', *'aI-rA', '\n', '\n', *'Аня', '\n', '\x1b[B', '\n',
+    # Gender -> Male (right), Tab -> Name 'aI-rA', Enter -> Start brief, Enter -> nickname 'Anya',
+    # Formal (down, enter), Employee (enter), Work + Everyday tasks (space, down, space, enter),
+    # Friendly (enter), Crash reports Off (enter), Save and greet me (enter).
+    keys = iter(['\x1b[C', '\t', *'aI-rA', '\n', '\n', *'Anya', '\n', '\x1b[B', '\n',
                  '\n', ' ', '\x1b[B', ' ', '\n', '\n', '\n', '\n'])
     read_key = ui.read_key
 
@@ -51,11 +53,11 @@ def test_real_terminal_first_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
         def chat(prompt: str) -> str:
             nonlocal keys
-            assert prompt == 'Вы> '
+            assert prompt == 'pilot> '
             assert termios.tcgetattr(slave) == before
             assert len(llm.requests) == 1
             monkeypatch.setattr(ui, 'read_key', lambda fd: next(keys))
-            keys = iter(['enter', 'down', 'down', 'back', 'x', 'enter', 'enter'])
+            keys = iter(['enter', 'down', 'back', 'x', 'enter', 'enter'])
             return next(commands)
 
         monkeypatch.setattr('builtins.input', chat)
@@ -63,40 +65,50 @@ def test_real_terminal_first_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                             stderr=io.StringIO(), llm=llm) == 0
     assert not crash_enabled(tmp_path)
     first = llm.requests[0]
-    assert all(value in first.zone_a for value in ('Ai-Ra', 'Male', 'RU', 'Аня', 'Formal', 'Work, Everyday tasks'))
-    assert 'по-русски' in first.messages[-1].content
+    assert all(value in first.zone_a for value in ('Ai-Ra', 'Male', 'EN', 'Anya', 'Formal', 'Work, Everyday tasks'))
+    assert 'senior systems peer' not in first.zone_a
+    assert 'Configure `kernel.toml`' not in first.zone_a
+    assert 'English' in first.messages[-1].content
+    assert 'PILOT LOG' in first.messages[-1].content
     with KernelRuntime.open(tmp_path, llm=llm) as rt:
         assert rt.mmu.epoch_id == 3
         assert 'Ai-Rx' in rt.mmu.zone_a
-        assert ui.configure(rt, lambda _: pytest.fail('unexpected onboarding'), settings=False) == (True, '')
+        assert ui.configure(rt, lambda _: pytest.fail('unexpected onboarding'), settings=False) == ''
 
 
-def test_skip_brief_review_and_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_skip_brief_review_and_cancel(tmp_path: Path) -> None:
     init_agentos_home(tmp_path)
-    monkeypatch.setenv('LC_ALL', 'en_US.UTF-8')
     llm = EchoLLM()
     with KernelRuntime.open(tmp_path, llm=llm) as rt:
         screens: list[str] = []
-        keys = iter(['enter', 'enter', 'a', '-', 'enter', 'b', 'enter', 'down', 'enter', 'esc'])
+        # Identity (A-B) -> Skip brief -> Crash reports (On) -> Cancel on review: zero side effects.
+        keys = iter(['enter', 'a', '-', 'enter', 'b', 'enter', 'down', 'enter', 'down', 'enter', 'esc'])
 
         def choose(screen: str) -> str:
             screens.append(screen)
             return next(keys)
 
-        assert ui.configure(rt, choose, settings=False) == (False, '')
-        assert 'A-B · EN · Female' in screens[-1]
+        assert ui.configure(rt, choose, settings=False) == ''
+        assert 'Automatically send crash reports?' in screens[-2]
+        assert 'A-B · Female' in screens[-1]
+        assert 'Crash reports: On' in screens[-1]
         assert 'A-B' not in rt.mmu.zone_a
+        assert not crash_enabled(tmp_path)
         assert not ui.preferences(tmp_path / 'identity/SOUL.md', ui.SOUL)
-        keys = iter(['enter', 'enter', 'enter', 'down', 'enter', 'enter', 'down', 'enter'])
-        ru, greeting = ui.configure(rt, choose, settings=False)
-        assert not ru and 'English' in greeting
-        assert 'Automatically send crash reports?' in screens[-1]
+        # Complete setup with Crash reports = On -> Save and greet me is the very last screen.
+        keys = iter(['enter', 'enter', 'down', 'enter', 'down', 'enter', 'enter'])
+        greeting = ui.configure(rt, choose, settings=False)
+        assert 'English' in greeting and 'PILOT LOG' in greeting
+        assert 'Automatically send crash reports?' in screens[-2]
+        assert 'Save and greet me' in screens[-1]
         assert crash_enabled(tmp_path)
         epoch = rt.mmu.epoch_id
         keys = iter(['down', 'down', 'enter', 'up', 'enter'])
         ui.configure(rt, choose, settings=True)
         assert not crash_enabled(tmp_path) and rt.mmu.epoch_id == epoch
         assert 'Systems & AI Engineer' not in rt.mmu.zone_a
+        assert 'senior systems peer' not in rt.mmu.zone_a
+        assert 'Configure `kernel.toml`' not in rt.mmu.zone_a
         assert not llm.requests
 
 
@@ -113,13 +125,13 @@ def test_existing_profile_skip_cancel_and_repeat(tmp_path: Path) -> None:
 
         def run(*keys: str, settings: bool = True) -> str:
             inputs = iter(keys)
-            return ui.configure(rt, lambda _: next(inputs), settings=settings)[1]
+            return ui.configure(rt, lambda _: next(inputs), settings=settings)
 
         assert not run('esc', settings=False)
         assert not run(settings=False)
-        assert not run('enter', 'enter', 'enter', 'enter', 'esc')
+        assert not run('enter', 'enter', 'enter', 'esc')
         assert rt.mmu.zone_a == old and rt.mmu.epoch_id == 1
-        assert not run('enter', 'enter', 'enter', 'enter', 'enter')
+        assert not run('enter', 'enter', 'enter', 'enter')
         assert ui.preferences(soul, ui.SOUL)['name']
         assert not run('down', 'enter', *'Alex', 'enter', *(['esc'] * 4), 'enter')
         assert 'Alex' in rt.mmu.zone_a

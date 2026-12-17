@@ -1,85 +1,64 @@
-# AgentOS 0.2.0rc1
+# AgentOS (`entity`) — 0.2.0rc1
 
-**[По-русски: как установить и начать чат](#первый-запуск)** · [Quick start](#quick-start) · [Telegram](#telegram) · [Architecture](ARCHITECTURE.md)
+[Quick start](#quick-start) · [Desktop Studio](desktop/README.md) · [Mission Control](toolbox/README.md) · [Telegram (optional)](#telegram)
 
-AgentOS is a personal AI assistant you run from a terminal. Chat with it, give it background tasks or ask it to watch a file for changes. The command is called `entity`.
+**Your personal AI assistant, running locally on your computer — Desktop Studio + Terminal, your local files, personal `PILOT LOG`, and Solo/Team tasks in one shared workspace.**
 
-Your conversation and settings live on your computer. The AI model runs at your chosen provider, which receives your messages and assistant context. This is not an offline chatbot.
+Keep your conversation, notes, tasks and workbenches on your own machine (`~/.agentos`) while connecting to your **ChatGPT plan** (no API key required) or OpenAI, Anthropic and Gemini APIs.
 
-> **Experimental / Pre-MVP.** Start with test data. Commands, configuration and storage formats may change. Do not run `pip install agentos` or `pip install entity`: both PyPI packages are unrelated.
+### Why AgentOS instead of a browser chat?
 
-## Quick start
+- **Terminal + native Desktop Studio:** chat right in the terminal (`entity`) or open **[Esquadra Desktop Studio](desktop/README.md)** — a native Tauri 2 panoramic HUD with live `CHAT`, `TASKS` and `PILOT LOG` panels synced through one local runtime (`entity up`). Optional [Telegram](#telegram) bridge included if you ever want mobile access.
+- **Built-in personal journal & task flow:** ask Entity to capture ideas, problems and decisions in your local Markdown + FTS5 **`PILOT LOG`** (`entity log`), and turn them into Solo or conflict-free Git team tasks (`entity tasks`).
+- **Works directly with your local folders & in the background:** read-only workbench inspection without copy-pasting files, opt-in web search, **[file watchers](#return-to-a-decision)** that alert you when a decision file changes, and **isolated Linux `bwrap` workers** with verifiers.
+- **Fast KV-cache epochs & zero lock-in:** Python 3.12 stdlib-only kernel (`dependencies = []`), prompt-cache-first epochs (`/rotate`), local SQLite WAL history and encrypted offline recovery capsules.
 
-**1. Install once** in a Linux terminal or Ubuntu on Windows via [WSL2](https://learn.microsoft.com/windows/wsl/install), not PowerShell:
+```text
+  Terminal (entity)  ──┐
+  Desktop HUD (Tauri) ─┼──▶  Local Entity Runtime (~/.agentos, SQLite WAL)  ──▶  ChatGPT / Claude / OpenAI / Gemini
+  (optional Telegram) ─┘        ├── Local Workbenches (read-only fs + bwrap workers)
+                                ├── PILOT LOG (personal Markdown + FTS5)
+                                ├── aos/tasks (Solo + Git team co-working)
+                                └── File Watchers & Cron Triggers
+```
+
+> **Note:** Your data lives locally on your computer, while messages and assistant context are sent to your chosen AI provider (this is not an offline model). Experimental pre-MVP — start with non-sensitive data. Do not run `pip install agentos` or `pip install entity` (unrelated PyPI packages).
+
+## Quick start (2 minutes)
+
+**1. Install once** in a Linux terminal or Ubuntu on Windows via [WSL2](https://learn.microsoft.com/windows/wsl/install) (not PowerShell):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bertigerr/AOS/main/install.sh | sh
 ```
 
-The [installer](install.sh) installs [uv](https://docs.astral.sh/uv/) if missing, uses Python 3.12 and installs the CLI from GitHub `main` for your user. It may add the tools directory to your shell's `PATH`. No Git, checkout or `sudo` required.
+The [installer](install.sh) sets up [uv](https://docs.astral.sh/uv/) and Python 3.12 if needed and installs the `entity` CLI for your user. No Git, checkout or `sudo` required.
 
-**2. Open a new terminal** and run this command, both now and next time:
+**2. Open a new terminal** and launch Entity:
 
 ```bash
 entity
 ```
 
-**3. Choose how to connect** on the first launch:
+**3. Connect a model & personalize Entity:**
 
-- **1 — ChatGPT:** open the displayed link on this computer, confirm **AgentOS** and choose a model number in the terminal. Requires OpenSSL 3 and an eligible account. Uses your [plan limits](https://chatgpt.com/settings/usage), not your ChatGPT history.
-- **2–4 — OpenAI, Anthropic or Gemini API:** enter a model ID and your API key at the hidden prompt. The key is saved locally in a private file. API calls are billed separately. Prefer an environment variable? See [manual API setup](#api-key-setup).
+- **1 — Continue with ChatGPT (no API key):** open the local link in your browser, confirm **AgentOS**, and press Enter for the default model (or pick a number). Requires OpenSSL 3 and an eligible account; uses your [ChatGPT plan limits](https://chatgpt.com/settings/usage), not your ChatGPT history.
+- **2–4 — OpenAI, Anthropic or Gemini API:** press Enter to pick the recommended default model (or choose a number / enter any custom model ID) and paste your API key at the hidden prompt. Keys are saved locally in a `0600` file. Prefer an environment variable? See [manual API setup](#api-key-setup).
+- **1-minute onboarding wizard:** choose gender, a name (e.g. `Eva-Lyn`, or leave blank for a suggestion), and an optional 5-question brief. Confirm **Save and greet me** — Entity immediately introduces itself tailored to your goals. Change anytime with `/settings`.
 
-**Personalize Entity.** On the first standalone terminal chat (also after upgrading an existing profile), use ↑/↓ or Tab to move, ←/→ to choose EN/RU and gender, then enter a name (up to 8 Latin letters including optional hyphens, e.g. `Eva-Lyn`). Leave it blank for a local suggestion. Esc on this screen skips setup. The optional five-question brief accepts a nickname in any language. Press Space to mark multiple goals, Enter to continue or Esc to skip a question.
+**4. Try your first 3 “aha” workflows right away:**
 
-Confirm to save and request a greeting. The wizard itself makes no model calls. Your preferences in `identity/SOUL.md` and `identity/USER.md` are part of the context sent to your model. Use `/settings` in standalone chat to change them or repeat the brief. Changes start a new epoch without deleting the chat archive.
+1. **Personal memory in `PILOT LOG`:** *“Log an idea in my PILOT LOG: automate weekly project summaries with a local file watcher.”* — then inspect it locally with `entity log list` or ask Entity to search your log later.
+2. **Turn thoughts into tasks:** run `entity tasks create "..."` or `entity tasks from-log <id>` to manage Solo or shared Git (`aos/tasks`) tasks.
+3. **Mount a local folder & open Desktop Studio:** connect a folder via `entity workbench mount <dir>` so Entity can inspect your files directly, run `entity up` for background watchers/workers, or launch **[Esquadra Desktop Studio](desktop/README.md)** for the floating HUD with `CHAT`, `TASKS` and `PILOT LOG` tabs.
 
-Try **“Help me plan three dinners for two.”** Type `/quit` to exit. Run `entity setup` to reconnect or `entity diagnose` to troubleshoot. Your data lives in `~/.agentos` by default.
+Type `/quit` to exit. Run `entity setup` to switch providers or `entity diagnose` to troubleshoot.
 
-**Update:** run `entity update --check`, stop Entity, then run `entity update` for the latest stable release. See [updates and rollback](#updates-and-rollback). **Uninstall the CLI** without deleting your assistant data:
+**Update:** run `entity update --check`, stop Entity, then `entity update`. See [updates and rollback](#updates-and-rollback). **Uninstall the CLI** without deleting `~/.agentos`:
 
 ```bash
 UV_TOOL_DIR="$HOME/.local/share/entity/tools" uv tool uninstall agentos
 ```
-
-## Первый запуск
-
-<details>
-<summary><strong>Открыть инструкцию на русском: от скачивания до первого ответа</strong></summary>
-
-AgentOS — персональный ИИ-ассистент. Пока это программа для терминала, а не приложение с иконкой. Для первого разговора не нужны Telegram, сервер или аккаунт GitHub.
-
-**Где вводить команды:** в терминале Linux. На Windows сначала [установите WSL2 с Ubuntu](https://learn.microsoft.com/ru-ru/windows/wsl/install), затем откройте **Ubuntu** через меню «Пуск». Команды ниже выполняйте в Ubuntu, не в PowerShell.
-
-**1. Установите программу.** Скопируйте команду в терминал и нажмите Enter:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/bertigerr/AOS/main/install.sh | sh
-```
-
-[Установщик](install.sh) скачает программу с GitHub и при необходимости установит `uv` и Python. Если Ubuntu пишет `curl: command not found`, выполните `sudo apt update && sudo apt install curl openssl`, затем повторите команду установки.
-
-**2. Откройте новый терминал** и введите:
-
-```bash
-entity
-```
-
-**3. Выберите способ входа.** Введите номер и нажмите Enter:
-
-- **1 — ChatGPT.** Откройте ссылку из терминала в браузере на этом же компьютере. Проверьте название **AgentOS**, подтвердите доступ, вернитесь в терминал и введите номер модели. Нужны OpenSSL 3 и подходящий аккаунт ChatGPT.
-- **2, 3 или 4 — API OpenAI, Anthropic или Gemini.** Укажите идентификатор модели и ключ провайдера. При вводе ключ не отображается. Он сохранится в закрытом файле на вашем компьютере. Запросы оплачиваются отдельно от подписки ChatGPT.
-
-**4. Настройте Entity.** При первом запуске чата в отдельном терминале, в том числе после обновления, выберите язык и пол стрелками ←/→. Переключайтесь между полями через ↑/↓ или Tab. Введите имя латиницей (до 8 символов вместе с дефисами, например `Eva-Lyn`) или оставьте поле пустым для автоматического выбора. Esc на первом экране пропустит настройку.
-
-Дальше — необязательный бриф из пяти вопросов. Своё имя можно написать по-русски. Пробел отмечает несколько целей, Enter подтверждает выбор, Esc пропускает вопрос. До подтверждения сохранения мастер не обращается к модели. При подтверждении Entity запросит приветствие. Настройки из `identity/SOUL.md` и `identity/USER.md` передаются модели вместе с контекстом чата.
-
-В локальном чате без запущенного сервиса команда `/settings` позволяет изменить настройки или пройти бриф заново. Изменения начинают новую сессию с сохранением архива.
-
-**5. Напишите в чате:** «Предложи три простых ужина на двоих и составь список покупок». Для выхода введите `/quit`. **Завтра просто запустите `entity`** из любой папки. Для повторной настройки есть `entity setup`.
-
-Настройки и история хранятся в `~/.agentos`. Сообщения и контекст ассистента передаются провайдеру модели. История из ChatGPT не импортируется. Версия экспериментальная — начните без личных документов и паролей.
-
-</details>
 
 ## Updates and rollback
 
@@ -94,8 +73,6 @@ entity update --rollback        # previous installation, keep current history
 ```
 
 Stop all Entity processes first and restart them afterwards. The installation is shared by your profiles. Only the selected home (`--home` or `AGENTOS_HOME`) is locked, backed up and migrated. Entity keeps one private copy of the previous tool and that home's SQLite database in `~/.local/share/entity/previous`. Failed installation or migration triggers recovery. Settings, secrets and workbenches stay in place. If the previous version cannot read the new schema, `entity update --rollback --restore-db` **replaces the database with its pre-update snapshot**, discarding newer history from the active profile. It cannot undo external actions. Keep independent backups.
-
-**Обновление:** `entity update --check` только проверяет версию. Закройте все процессы Entity, выполните `entity update` и запустите Entity снова. Если стабильного релиза ещё нет, переход на `main` возможен только явно: `entity update --channel dev`. Команда `entity update --rollback` сохраняет текущую историю. Флаг `--restore-db` дополнительно возвращает БД к снимку до обновления — более поздние записи исчезнут из активного профиля.
 
 ## API key setup
 
@@ -208,25 +185,21 @@ Use the actual task ID returned by `submit`. The service prints background notic
 
 Without a running service, `entity chat` supports standalone messages, piped input and an interactive REPL. Worker launches and resumptions require a long-lived owner. Standalone REPL commands include `/status`, `/rotate [note]` and `/quit`. With GNU Readline and a terminal supporting bracketed paste, review a multiline paste before pressing Enter; embedded slash commands are message text. Otherwise pipe multiline text to `entity chat` to send it as one turn. Restart the service after changing mounts or configuration. Rotate the epoch to refresh its identity and index. Local workbench state is read on demand.
 
-## Bug reports / Сообщить об ошибке
+## Bug reports
 
 Type `/bug Chat freezes after /rotate` on **one line** in the interactive terminal chat or run `entity bug "Chat freezes after /rotate"`. This sends your description and basic diagnostics through Cloudflare to the project's private GitHub inbox by default and prints the issue number. No GitHub account required. Omit secrets. Use `/bug --local description` to skip delivery. A copy remains in `$AGENTOS_HOME/reports/` even if delivery is unconfirmed; there are no automatic retries.
 
-В чате терминала напишите одной строкой `/bug Чат завис после /rotate`. Описание и базовая диагностика сразу отправятся через Cloudflare в приватный репозиторий проекта на GitHub. В ответ получите номер отчёта. Не указывайте секреты. Для черновика без отправки: `/bug --local описание`.
+Set `AGENTOS_BUG_URL` to your own endpoint or to an **empty string** to disable delivery. Unsetting it restores the project inbox. The optional GitHub link shown with `--local` contains the draft in the URL and targets a public issue form. Review before opening.
 
-Set `AGENTOS_BUG_URL` to your own endpoint or to an **empty string** to disable delivery. Unsetting it restores the project inbox. The optional GitHub link shown with `--local` contains the draft in the URL and targets a public issue form. Review before opening. Для отключения отправки задайте `export AGENTOS_BUG_URL=''`. Ссылка в режиме `--local` содержит текст отчёта и ведёт на публичную форму GitHub.
+**Optional logs:** `/bug --logs Chat freezes` or `entity bug --logs "Chat freezes"`. Only times, IDs and statuses of up to 10 recent runs are added; conversation history and `verbose.jsonl` are never attached.
 
-**Optional logs / Если попросили логи:** `/bug --logs Чат завис` или `entity bug --logs "Чат завис"`. Only times, IDs and statuses of up to 10 recent runs are added. Добавятся только время, идентификаторы и статусы последних 10 запусков. Переписка и `verbose.jsonl` не прикладываются.
-
-### Crash reports / Отчёты о сбоях
+### Crash reports
 
 Off by default. Opt in during first-run setup or in standalone `/settings → Crash reports`. This is separate from `/bug`. Only unexpected programming errors escaping a CLI command are eligible. Entity sends the exception class, Entity module/function/line, version, OS family and Python version. No exception message, traceback, file path, chat, logs or stable user ID. Network services still see connection metadata. Changing the inbox requires fresh consent for that destination. Failed reports are not retried. Repeated failures are grouped by version and code location in open private issues; simultaneous requests can race, so counts are approximate.
 
-Автоотчёты по умолчанию выключены. Включение и отключение — при первом запуске или в локальном чате через `/settings → Отчёты о сбоях`. Отправляются только тип необработанной ошибки, модуль, функция, номер строки, версии Entity и Python и тип ОС. Переписка, файлы, пути, логи и текст ошибки не отправляются. Обычные ошибки доступа, сети и конфигурации не считаются сбоями. После смены адреса нужно отдельно разрешить отправку на новый адрес.
-
 ### Operator: serverless inbox (Cloudflare Workers → private GitHub Issues)
 
-[Deployment guide / Инструкция по запуску](deploy/bug-inbox/README.md). No VPS or custom domain required. The Worker returns the private issue number, not a public link. The GitHub token belongs only in Worker secrets, never in the client.
+[Deployment guide](deploy/bug-inbox/README.md). No VPS or custom domain required. The Worker returns the private issue number, not a public link. The GitHub token belongs only in Worker secrets, never in the client.
 
 ### Alternative: run a local bug inbox
 
@@ -306,7 +279,7 @@ Telegram jobs return to their owner. CLI jobs stay local. The outbox remembers s
 
 ## Worker configuration and approval
 
-See the [hands-on guide to custom tools, Agent Skills and MCP (Russian)](toolbox/TOOLS.md) for a disposable workbench, broker permissions, a local MCP stdio example and removal steps. MCP clients run outside the kernel; there is no automatic MCP or Skill registration in ROOT.
+See the [hands-on guide to custom tools, Agent Skills and MCP](toolbox/TOOLS.md) for a disposable workbench, broker permissions, a local MCP stdio example and removal steps. MCP clients run outside the kernel; there is no automatic MCP or Skill registration in ROOT.
 
 External CLI examples in the generated config are disabled. Enable a harness only after testing its installed version, authentication and JSON output. A minimal offline worker profile in `kernel.toml` looks like this.
 

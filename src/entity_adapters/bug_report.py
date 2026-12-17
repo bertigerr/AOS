@@ -58,7 +58,7 @@ def report_crash(home: str | None, exc: Exception) -> None:
     draft = (f"## What happened\nCrash: {__version__} {type(exc).__name__} {location}\n\n"
              f"## Diagnostics\n- Platform: {sys.platform}, Python {platform.python_version()}\n")
     receipt = _submit(inbox_url(), draft)
-    print(f"Crash report / Отчёт о сбое: {receipt}", file=sys.stderr)
+    print(f"Crash report: {receipt}", file=sys.stderr)
 
 
 def _recent_runs(home: Path) -> str:
@@ -100,7 +100,7 @@ def _submit(endpoint: str, draft: str) -> str:
 
 
 def save_report(home: str | None, description: str, stdout: TextIO, *, logs: bool = False,
-                local: bool = False, ru: bool = False) -> int:
+                local: bool = False) -> int:
     root = resolve_agentos_home(home)
     directory = root / "reports"
     info = diagnose(home)
@@ -130,22 +130,16 @@ def save_report(home: str | None, description: str, stdout: TextIO, *, logs: boo
         try:
             receipt = _submit(endpoint, draft)
         except (ValueError, OSError, http.client.HTTPException):
-            label = "Доставка не подтверждена. Черновик" if ru else "Delivery unconfirmed. Local draft"
-            stdout.write(f"{label}: {report.name}\n")
+            stdout.write(f"Delivery unconfirmed. Local draft: {report.name}\n")
             return 1
-        label = "Отчёт получен" if ru else "Report received"
-        stdout.write(f"{label}: {receipt}\n{report.name}\n")
+        stdout.write(f"Report received: {receipt}\n{report.name}\n")
         return 0
     title = description.splitlines()[0][:100] if description else "Bug report"
     url = ISSUE_URL + "?" + urlencode({"title": title, "body": draft})
-    if ru:
-        stdout.write(f"Черновик: {report.name}\nНичего не отправлено. Проверьте текст перед публикацией.\n")
-        label = "Открыть заполненную форму GitHub (ссылка содержит текст отчёта)"
-    else:
-        stdout.write(f"Local draft: {report.name}\nNothing sent. Review before publishing.\n")
-        label = "Review on GitHub (link contains report text)"
+    stdout.write(f"Local draft: {report.name}\nNothing sent. Review before publishing.\n")
+    label = "Review on GitHub (link contains report text)"
     if len(url) > 8000:
-        label = "Скопируйте текст из файла в форму" if ru else "Copy the long draft into the form"
+        label = "Copy the long draft into the form"
         url = ISSUE_URL
     stdout.write(f"{label}:\n{url}\n")
     return 0

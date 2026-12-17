@@ -24,6 +24,7 @@ html:is([data-theme="iris-light"], [data-theme="iris-dark"]) {
   --font-primary: Inter, sans-serif;
   --display: Syne, Inter, sans-serif;
   --teal: var(--accent);
+  --detail: light-dark(#4b007c, #ae91ff);
   font-family: var(--font-primary);
   background: var(--canvas);
   color: var(--ink);
@@ -95,7 +96,8 @@ html:is([data-theme="iris-light"], [data-theme="iris-dark"]) {
   & .studio aside .shared { border-color: var(--line) }
   & .studio small { color: var(--muted) }
   & .studio aside h2 { color: var(--ink); font-weight: 650; letter-spacing: 0; margin-top: 8px }
-  & .studio aside h2 i { border: 0; border-radius: 50%; color: var(--accent); background: var(--tint); font-size: 11px }
+  & .studio aside h2 i { border: 0; border-radius: 50%; color: #4b007c; background: #ae91ff; font-size: 11px }
+  & .studio .workspace-top b span { color: var(--detail) }
   & .studio aside form { gap: 6px }
   & .studio :is(.local-time, .meter) {
     height: 98px; border: 0; border-radius: 18px; clip-path: none; background: var(--clock); color: var(--clock-ink);

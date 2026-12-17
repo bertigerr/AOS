@@ -245,3 +245,18 @@ def test_release_candidate_agrees_with_lock_metadata_and_console() -> None:
     assert __version__ == project["version"]
     assert [p["version"] for p in packages if p["name"] == "agentos"] == [__version__]
     assert (root / "README.md").read_text().splitlines()[0] == f"# AgentOS {__version__}"
+
+
+def test_malformed_escalate_returns_tool_error_to_the_model(tmp_path: Path) -> None:
+    home = init_agentos_home(tmp_path / 'home').home
+    broken = ToolCall('e1', 'escalate', {'kind': 'question', 'message': '   '})
+    model = _ScriptedLLM([LLMResponse('', (broken,), USAGE), LLMResponse('fixed answer', (), USAGE)])
+    with KernelRuntime.open(home, llm=model) as rt:
+        turn = rt.handle_user_message('создай верстак')
+    assert turn.status == 'completed'
+    assert turn.reply_text == 'fixed answer'
+    assert len(model.requests) == 2
+    tool_results = [m.tool_results for m in model.requests[1].messages if getattr(m, 'tool_results', ())]
+    assert any('escalate requires kind' in tr.output for trs in tool_results for tr in trs)
+    with KernelRuntime.open(home, llm=Offline()) as rt:
+        assert all('escalate requires' not in m.content for m in rt.db.recent_ui_log(10))

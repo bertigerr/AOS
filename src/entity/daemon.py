@@ -635,6 +635,9 @@ class KernelRuntime:
                         trace.record("tool", result=result, executed=result is tr)
                     self.mmu.append_tool_results(step_results)
                     total_tools += 1
+                    if tr.is_error:
+                        # A malformed escalate is a tool error: give it back so the model can retry.
+                        continue
                     status, final_reply = "paused", tr.output
                     break
                 for tc in calls:

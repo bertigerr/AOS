@@ -64,11 +64,11 @@ async fn history() -> Result<Value, &'static str> {
 }
 
 #[tauri::command]
-async fn send_message(text: String) -> Result<Value, &'static str> {
+async fn send_message(text: String, mirror: Option<bool>) -> Result<Value, &'static str> {
     if text.trim().is_empty() || text.len() > 65536 {
         return Err("invalid");
     }
-    call(json!({"op":"send", "text":text})).await
+    call(json!({"op":"send", "text":text, "mirror": mirror.unwrap_or(false)})).await
 }
 
 #[tauri::command]

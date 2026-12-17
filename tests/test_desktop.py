@@ -7,10 +7,11 @@ import pytest
 from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 
-from entity.config import init_agentos_home
+from entity.config import KernelConfig, init_agentos_home
 from entity.daemon import KernelRuntime
 from entity.llm import LLMResponse
-from entity_adapters.desktop import dispatch, serve
+from entity_adapters.desktop import _mirror_to_telegram, dispatch, serve
+from entity_adapters.telegram import TelegramError, TelegramPoller
 
 
 def test_desktop_history_telemetry_turn_and_rotate(tmp_path: Path) -> None:
@@ -108,3 +109,47 @@ def test_desktop_pipe_single_owner_and_service_attach(tmp_path: Path, monkeypatc
     assert error == {'error': 'invalid'}
     with KernelRuntime.open(home):
         pass
+
+
+def test_desktop_mirror_to_telegram_scrubs_and_fails_soft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = init_agentos_home(tmp_path / 'home').home
+    toml_path = home / 'kernel.toml'
+    toml_path.write_text(
+        toml_path.read_text(encoding='utf-8')
+        .replace('enabled = false', 'enabled = true')
+        .replace('allowed_user_id = 0', 'allowed_user_id = 4242'),
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('AGENTOS_ROOT_API_KEY', 'test-root-secret-value-9999')
+    monkeypatch.setenv('AGENTOS_TG_TOKEN', 'test-telegram-token-9999')
+
+    sent_payloads: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        TelegramPoller,
+        'send_message',
+        lambda self, chat_id, text: sent_payloads.append((chat_id, text)),
+    )
+    cfg = KernelConfig.load(home)
+    assert _mirror_to_telegram(cfg, 'Entity', 'key test-root-secret-value-9999', 'ok') is True
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0][0] == 4242
+    assert '[Desktop]' in sent_payloads[0][1]
+    assert 'test-root-secret-value-9999' not in sent_payloads[0][1]
+
+    # Mirror off -> no Telegram call; mirror on + TelegramError -> reply still succeeds with mirrored=False
+    model = _ScriptedLLM([LLMResponse('first', (), USAGE), LLMResponse('second', (), USAGE)])
+    with KernelRuntime.open(home, llm=model) as rt:
+        res_off = dispatch(rt, {'op': 'send', 'text': 'quiet', 'mirror': False})
+        assert res_off['reply'] == 'first'
+        assert 'mirrored' not in res_off
+        assert len(sent_payloads) == 1
+
+        def boom(self: TelegramPoller, chat_id: int, text: str) -> None:
+            raise TelegramError('network down')
+
+        monkeypatch.setattr(TelegramPoller, 'send_message', boom)
+        res_fail = dispatch(rt, {'op': 'send', 'text': 'echo me', 'mirror': True})
+        assert res_fail['reply'] == 'second'
+        assert res_fail['mirrored'] is False

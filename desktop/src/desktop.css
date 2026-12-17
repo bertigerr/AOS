@@ -612,6 +612,29 @@
   color:#ffb8c0;
 }
 .studio .pill-stat.hot {border-color:var(--hot); color:#fff; background:#ff374a44}
+.studio .workspace-top button.pill-mirror {
+  width:auto;
+  height:24px;
+  padding:0 8px;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  font:10px var(--font-primary);
+  letter-spacing:1px;
+  clip-path:none;
+  border:1px solid #58ecff44;
+  background:#081622;
+  color:#8ec5d1;
+}
+.studio .workspace-top button.pill-mirror::after {content:none}
+.studio .workspace-top button.pill-mirror:hover {border-color:var(--edge); color:#fff; background:#0d2638}
+.studio .workspace-top button.pill-mirror.on {
+  border-color:#72f8b0aa;
+  background:#0a2a1f;
+  color:#72f8b0;
+  box-shadow:0 0 12px #72f8b033;
+}
+.studio .mirror-warn {margin:6px 4% 0; font:12px/1.4 var(--font-service); color:#ffbb85}
 
 .studio .messages {
   overflow-y:auto;

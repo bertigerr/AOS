@@ -38,7 +38,18 @@ export function CustomizeHud({open, settings, onChange, onClose}: Props) {
         </div>
 
         <div className="hud-modal-group">
-          <small>КАМЕРА ПРОСТРАНСТВА</small>
+          <small>КАМЕРА И КАНАЛЫ</small>
+          <label className="hud-switch-row">
+            <span>
+              <b>Mirror to TG (дублировать диалог в Telegram)</b>
+              <small>После каждого ответа на мониторе отправляет ваш вопрос и ответ Entity в ваш Telegram-чат (если Telegram включён в kernel.toml).</small>
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.mirrorToTelegram}
+              onChange={() => onChange({...settings, mirrorToTelegram: !settings.mirrorToTelegram})}
+            />
+          </label>
           <label className="hud-switch-row">
             <span>
               <b>Сдвиг камеры от краёв экрана</b>

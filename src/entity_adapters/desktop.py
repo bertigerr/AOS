@@ -8,18 +8,38 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from entity.config import KernelConfig
 from entity.daemon import ContextDenied, KernelRuntime, RuntimeBusyError
 from entity.db import KernelDB
 from entity.mmu import snapshot_kv_hit_pct
 from entity_adapters.onboarding import SOUL, preferences
+from entity_adapters.operator import node_scrubber, service_owner
 from entity_adapters.operator import request as service_request
-from entity_adapters.operator import service_owner
+from entity_adapters.telegram import TelegramError, TelegramPoller
+
+MirrorFn = Callable[[KernelConfig, str, str, str], bool]
+
+
+def _mirror_to_telegram(cfg: KernelConfig, entity_name: str, user_text: str, reply_text: str) -> bool:
+    if not cfg.telegram.enabled or cfg.telegram.allowed_user_id <= 0:
+        return False
+    scrubber = node_scrubber(cfg)
+    prompt = scrubber.scrub(user_text.strip())
+    reply = scrubber.scrub(reply_text.strip()) or "(empty reply)"
+    if len(prompt) > 600:
+        prompt = prompt[:597] + "..."
+    body = f"[Desktop]\nВы: {prompt}\n\n{entity_name}: {reply}"
+    try:
+        TelegramPoller(cfg.telegram).send_message(cfg.telegram.allowed_user_id, body)
+        return True
+    except (TelegramError, ValueError, OSError):
+        return False
 
 
 def _normalize_channel(channel: str) -> str | None:
@@ -202,7 +222,12 @@ def snapshot_service(cfg: KernelConfig) -> dict[str, object]:
         )
 
 
-def dispatch(rt: KernelRuntime, request: dict[str, str]) -> dict[str, object]:
+def dispatch(
+    rt: KernelRuntime,
+    request: dict[str, Any],
+    *,
+    mirror_fn: MirrorFn = _mirror_to_telegram,
+) -> dict[str, object]:
     op = request.get("op")
     if op == "history":
         return snapshot_local(rt)
@@ -218,10 +243,18 @@ def dispatch(rt: KernelRuntime, request: dict[str, str]) -> dict[str, object]:
     if turn.status == "stopped":
         return {"error": "stopped"}
     snap = snapshot_local(rt)
-    return {"reply": turn.reply_text, "telemetry": snap["telemetry"]}
+    out: dict[str, object] = {"reply": turn.reply_text, "telemetry": snap["telemetry"]}
+    if request.get("mirror") is True and rt.config.telegram.enabled:
+        out["mirrored"] = mirror_fn(rt.config, str(snap["name"]), text.strip(), turn.reply_text)
+    return out
 
 
-def dispatch_service(cfg: KernelConfig, request: dict[str, str]) -> dict[str, object]:
+def dispatch_service(
+    cfg: KernelConfig,
+    request: dict[str, Any],
+    *,
+    mirror_fn: MirrorFn = _mirror_to_telegram,
+) -> dict[str, object]:
     if not _service_live(cfg):
         raise RuntimeBusyError("Service offline")
     op = request.get("op")
@@ -246,7 +279,10 @@ def dispatch_service(cfg: KernelConfig, request: dict[str, str]) -> dict[str, ob
             return {"error": "stopped"}
         return {"error": "request"}
     snap = snapshot_service(cfg)
-    return {"reply": body, "telemetry": snap["telemetry"]}
+    out: dict[str, object] = {"reply": body, "telemetry": snap["telemetry"]}
+    if request.get("mirror") is True and cfg.telegram.enabled:
+        out["mirrored"] = mirror_fn(cfg, str(snap["name"]), text.strip(), body)
+    return out
 
 
 def serve(source: TextIO, output: TextIO) -> None:

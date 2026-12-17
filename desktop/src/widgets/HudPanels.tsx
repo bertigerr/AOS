@@ -191,7 +191,10 @@ export function RightWing({
             </div>
             <div className="meta-pairs">
               <span><em>MODEL</em> {telemetry.provider} / {telemetry.model}</span>
-              <span><em>TELEGRAM</em> <Radio size={12}/> {telemetry.telegram ? 'ENABLED' : 'OFF'}</span>
+              <span>
+                <em>TELEGRAM</em> <Radio size={12}/>{' '}
+                {telemetry.telegram ? (hud.mirrorToTelegram ? 'ENABLED · MIRROR ON' : 'ENABLED · SYNC ONLY') : 'OFF'}
+              </span>
             </div>
             <div className="vitals-actions">
               {!confirmRotate ? (

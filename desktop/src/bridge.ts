@@ -53,12 +53,14 @@ export type HudWidgetKey = 'clock' | 'search' | 'note' | 'mounts' | 'vitals' | '
 export type HudSettings = {
   edgePan: boolean;
   parallax: boolean;
+  mirrorToTelegram: boolean;
   widgets: Record<HudWidgetKey, boolean>;
 };
 
 export const DEFAULT_HUD: HudSettings = {
   edgePan: true,
   parallax: true,
+  mirrorToTelegram: false,
   widgets: {
     clock: true,
     search: true,
@@ -80,6 +82,7 @@ export function readHudSettings(): HudSettings {
       return {
         edgePan: typeof raw.edgePan === 'boolean' ? raw.edgePan : DEFAULT_HUD.edgePan,
         parallax: typeof raw.parallax === 'boolean' ? raw.parallax : DEFAULT_HUD.parallax,
+        mirrorToTelegram: typeof raw.mirrorToTelegram === 'boolean' ? raw.mirrorToTelegram : DEFAULT_HUD.mirrorToTelegram,
         widgets: {...DEFAULT_HUD.widgets, ...(raw.widgets && typeof raw.widgets === 'object' ? raw.widgets : {})},
       };
     }
@@ -116,7 +119,7 @@ export const ERRORS: Record<string, string> = {
   request: 'Не удалось получить ответ. Обновите историю перед повторной отправкой.',
 };
 
-async function call<T>(op: string, args?: Record<string, string>): Promise<T> {
+async function call<T>(op: string, args?: Record<string, unknown>): Promise<T> {
   const data = await invoke<T & {error?: string}>(op, args);
   if (data.error) throw data.error;
   return data;
@@ -126,8 +129,8 @@ export function fetchHistory(): Promise<StudioSnapshot> {
   return call<StudioSnapshot>('history');
 }
 
-export function sendMessage(text: string): Promise<{reply: string; telemetry?: Telemetry}> {
-  return call<{reply: string; telemetry?: Telemetry}>('send_message', {text});
+export function sendMessage(text: string, mirror = false): Promise<{reply: string; telemetry?: Telemetry; mirrored?: boolean}> {
+  return call<{reply: string; telemetry?: Telemetry; mirrored?: boolean}>('send_message', {text, mirror});
 }
 
 export function rotateEpoch(): Promise<StudioSnapshot> {

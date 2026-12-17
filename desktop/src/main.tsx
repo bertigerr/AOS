@@ -1,7 +1,7 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {
-  ArrowUp, ChevronLeft, ChevronRight, Circle, Compass, Focus, Layers, Lock, RefreshCw, Sliders, Unlock,
+  ArrowUp, ChevronLeft, ChevronRight, Circle, Compass, Focus, Layers, Lock, Radio, RefreshCw, Sliders, Unlock,
 } from 'lucide-react';
 import './style.css';
 import Admin, {readConfig} from './Admin';
@@ -64,6 +64,7 @@ function App() {
   const [noteSaved, setNoteSaved] = useState(true);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'sending' | 'error'>('loading');
   const [error, setError] = useState('');
+  const [mirrorWarn, setMirrorWarn] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState<number | null>(null);
 
   const log = useRef<HTMLDivElement>(null);
@@ -184,8 +185,9 @@ function App() {
     setPhase('sending');
     setDraft('');
     try {
-      const res = await sendMessage(text);
+      const res = await sendMessage(text, Boolean(telemetry?.telegram && hud.mirrorToTelegram));
       stickBottomRef.current = true;
+      setMirrorWarn(res.mirrored === false);
       setMessages(prev => {
         const next: Message[] = [...prev, {role: 'assistant', text: res.reply, ts: new Date().toISOString(), channel: 'cli'}];
         sigRef.current = snapshotSig({name, messages: next, telemetry: res.telemetry ?? telemetry});
@@ -316,6 +318,11 @@ function App() {
             </button>
           </>}
           {Object.keys(MODES).map(m => <button key={m} onClick={() => setMode(m)}>Режим: {m}</button>)}
+          {telemetry?.telegram && (
+            <button onClick={() => updateHud({...hud, mirrorToTelegram: !hud.mirrorToTelegram})}>
+              {hud.mirrorToTelegram ? 'Telegram: выключить Mirror to TG' : 'Telegram: включить Mirror to TG'}
+            </button>
+          )}
           <button onClick={() => setHudModalOpen(true)}>Настроить HUD и виджеты</button>
           <button onClick={() => void load()}>Обновить историю и телеметрию</button>
           <button onClick={() => { location.hash = 'admin'; }}>Administration</button>
@@ -382,6 +389,23 @@ function App() {
                   <span className={`pill-link ${telemetry.connection}`}>
                     <i/>{telemetry.connection === 'service' ? 'SERVICE' : 'LOCAL'}
                   </span>
+                  {telemetry.telegram && (
+                    <button
+                      type="button"
+                      className={`pill-mirror ${hud.mirrorToTelegram ? 'on' : ''}`}
+                      aria-pressed={hud.mirrorToTelegram}
+                      title={hud.mirrorToTelegram
+                        ? 'Mirror to TG включён: ответы из Desktop дублируются в Telegram'
+                        : 'Включить Mirror to TG: дублировать диалог Desktop в Telegram'}
+                      onClick={e => {
+                        e.stopPropagation();
+                        setMirrorWarn(false);
+                        updateHud({...hud, mirrorToTelegram: !hud.mirrorToTelegram});
+                      }}
+                    >
+                      <Radio size={12}/> TG {hud.mirrorToTelegram ? 'ON' : 'OFF'}
+                    </button>
+                  )}
                   <span className="pill-stat">EP #{telemetry.epoch_id}</span>
                   <span className={`pill-stat ${telemetry.ctx_pct >= 75 ? 'hot' : ''}`}>
                     CTX {telemetry.ctx_pct.toFixed(0)}%
@@ -428,6 +452,11 @@ function App() {
               <div role="alert">
                 {error}{' '}
                 <button type="button" onClick={() => void load()}>Обновить историю</button>
+              </div>
+            )}
+            {mirrorWarn && phase === 'ready' && (
+              <div className="mirror-warn" role="status">
+                Ответ получен, но не удалось продублировать в Telegram (проверьте сеть/токен).
               </div>
             )}
 

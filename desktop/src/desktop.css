@@ -1,0 +1,73 @@
+.studio {
+  --edge:#58ecff; --hot:#ff374a;
+  --chamfer:polygon(0 0,calc(100% - 9px) 0,100% 9px,100% 100%,5px 100%,5px 64%,0 calc(64% - 5px));
+  height:100vh; padding:0 3vw; overflow:hidden; position:relative; isolation:isolate;
+  background:radial-gradient(ellipse at 70% 50%,#09243280,transparent 58%),radial-gradient(ellipse at 20% 28%,#43112366,transparent 46%),#04070d;
+}
+.studio::before {content:''; position:absolute; inset:0; pointer-events:none; background:linear-gradient(#55eaff0b 1px,transparent 1px),linear-gradient(90deg,#55eaff0b 1px,transparent 1px); background-size:42px 42px; mask-image:linear-gradient(140deg,transparent,#000,transparent)}
+.studio header {position:relative; height:76px; gap:18px; display:flex; align-items:center; justify-content:space-between}
+.studio header strong {color:#ff5367; letter-spacing:2px; margin-right:auto}
+.studio header strong span, .studio .workspace-top span {color:var(--teal)}
+.studio .dashboard {height:calc(100vh - 76px); display:grid; grid-template-columns:minmax(150px,1fr) minmax(380px,3.2fr) minmax(150px,1fr); gap:2.5vw; align-items:stretch; padding:3vh 0 6vh}
+.studio.focus-mode .dashboard {grid-template-columns:minmax(0,840px); justify-content:center}
+.studio aside {display:flex; flex-direction:column; grid-column:auto; min-height:0; overflow:auto; gap:14px; padding:12px 6px; scrollbar-width:thin; scrollbar-color:#55edff44 transparent}
+.studio .local-time,.studio .meter {display:grid; gap:6px; align-content:center; height:84px; flex:none; padding:0 14px; border-top:2px solid var(--hot); border-left:1px solid #ff374a66; background:linear-gradient(115deg,#ff374a1f,#08121c88); clip-path:polygon(0 0,100% 0,100% calc(100% - 14px),calc(100% - 14px) 100%,0 100%)}
+.studio time,.studio .meter b {font:clamp(22px,2.4vw,36px)/1 var(--font-primary); color:var(--edge); text-shadow:0 0 15px #25e0ff55}
+.studio .meter {grid-template-columns:auto 1fr; align-items:end}
+.studio .meter div {grid-column:1/-1; display:flex; gap:3px}
+.studio .meter i {flex:1; height:9px; transform:skewX(-18deg); background:#ff374a44}
+.studio .meter i.filled {background:var(--edge); box-shadow:0 0 8px #25e0ff77}
+.studio aside h2 i {display:inline-grid; place-items:center; width:27px; height:25px; border:1px solid var(--edge); font-style:normal; margin-right:6px}
+.studio aside .shared {margin-top:auto; border-top:1px solid #55edff44; padding:12px 0}
+.studio aside h2 {margin:0; color:var(--teal); font:14px var(--font-primary); letter-spacing:1px}
+.studio aside button {color:#ff8290; text-align:left}
+.studio aside .jump {flex:none; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:9px; border-left:2px solid #ff344a; background:#ff344a0f}
+.studio aside button:hover {color:var(--teal)}
+.studio aside textarea {height:40%; resize:none}
+.studio aside form {display:flex; gap:3px}
+.studio aside label {overflow-wrap:anywhere; font-size:14px}
+.studio aside input[type=checkbox] {margin-right:8px; accent-color:var(--teal)}
+.studio aside label:has(:checked) {text-decoration:line-through; opacity:.65}
+.studio aside textarea, .studio aside input:not([type=checkbox]) {border:1px solid var(--line); background:#100b13; color:inherit; width:100%; min-width:0; padding:9px}
+.studio .dashboard .workspace {margin:0; min-height:0; min-width:0; overflow:hidden; display:flex; flex-direction:column; transform:translateZ(24px)}
+.studio.quiet .dashboard > * {transform:none; transition:none; box-shadow:none}
+.studio .workspace-top {display:flex; gap:16px; align-items:center; color:#ff6374; letter-spacing:2px; border-bottom:1px solid var(--line); transform:none}
+.studio .workspace-top b {margin-right:auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.studio .messages {overflow:auto; flex:1; padding:12px 5%; scrollbar-color:#ff344a55 transparent}
+.studio .messages article {display:block; font:15px/1.65 var(--font-service); white-space:pre-wrap; overflow-wrap:anywhere; margin-block:14px; padding:12px 16px}
+.studio .messages b {display:block; font:12px var(--font-primary); color:#ff6475; margin-bottom:6px}
+.studio .user-message b {color:var(--teal)}
+.studio .empty {height:100%; display:grid; place-content:center; text-align:center; font-size:22px; gap:18px}
+.studio .empty span {color:var(--teal); font-size:52px; text-shadow:0 0 40px #5ef4f866}
+.studio .composer {display:flex; align-items:center; gap:12px; margin:0 4%}
+.studio .composer textarea {height:56px; padding:4px; font:15px/1.5 var(--font-service)}
+.studio .composer button {display:grid; place-items:center; background:var(--teal); color:#090b10; padding:8px; clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px)}
+.studio small {color:#bbabb9; font:12px/1.5 var(--font-service)}
+.studio .workspace > small {padding:14px 4%}
+.studio [role=alert] {margin:12px 4%; font:14px/1.6 var(--font-service); color:#ffadb6}
+.studio [role=alert] button {color:var(--teal); text-decoration:underline}
+.studio dialog {background:#100b13; color:var(--teal); border:1px solid #ff344a; width:330px}
+.studio dialog::backdrop {background:#05060acc}
+.studio dialog button {display:block; text-align:left; width:100%; padding:12px}
+.studio .dashboard .workspace {clip-path:polygon(0 0,calc(100% - 22px) 0,100% 22px,100% 100%,16px 100%,0 calc(100% - 16px)); background:linear-gradient(140deg,#160d18ed,#060c13ef 55%); border-bottom:2px solid var(--hot)}
+.studio .workspace-top {background:linear-gradient(90deg,#ff374a1a,transparent); font-size:14px}
+.studio .workspace-top::after {content:''; position:absolute; top:0; right:0; width:32px; height:2px; background:var(--hot); transform-origin:right; transform:translateY(21px) rotate(45deg)}
+.studio .workspace-top {position:relative}
+.studio dialog {border:0; background:#060b12ee; width:min(460px,90vw); padding:28px; border-left:2px solid var(--hot)}
+.studio dialog h2 {font:17px var(--font-primary); letter-spacing:3px; margin:0 0 16px; color:var(--hot)}
+.studio dialog form {counter-reset:item; display:grid; gap:8px}
+.studio dialog button::before {counter-increment:item; content:counter(item,decimal-leading-zero); margin-right:14px; padding:2px 6px; border:1px solid currentColor; color:var(--edge)}
+.studio dialog button,.studio aside .jump,.studio .right-column label,.studio header > button,.studio .admin-entry,.studio .workspace-top button,.studio aside form button {
+  position:relative; isolation:isolate; clip-path:var(--chamfer); color:var(--edge); background:#46dfffa6; border:0; padding:10px 14px; border-radius:0; text-decoration:none; transition:background .12s,color .12s;
+}
+.studio :is(dialog button,aside .jump,.right-column label,header > button,.admin-entry,.workspace-top button,aside form button)::after {content:''; position:absolute; inset:1px; background:#08131c; clip-path:var(--chamfer); z-index:-1}
+.studio :is(dialog button,aside .jump,.right-column label,header > button,.admin-entry,.workspace-top button,aside form button):is(:hover,:focus-visible,:focus-within) {color:white; background:var(--edge)}
+.studio :is(dialog button,aside .jump,.right-column label,header > button,.admin-entry,.workspace-top button,aside form button):is(:hover,:focus-visible,:focus-within)::after {background:#103448; inset:2px}
+.studio aside form button,.studio .workspace-top button {display:grid; place-items:center; width:38px; height:38px; padding:0; flex:none}
+.studio .right-column label {cursor:pointer; font:13px/1.5 var(--font-service)}
+.studio .mode-switch button {font-size:12px; min-height:36px}
+.studio .mode-switch button:focus-visible {box-shadow:inset 0 0 0 2px var(--edge)}
+.studio .composer:focus-within {border-color:var(--edge); box-shadow:0 0 16px #25e0ff15}
+.studio .composer button:enabled:hover {background:white}
+.studio .quiet *, .studio.quiet * {transition:none}
+@media (max-width:970px) {.studio {padding:0 12px} .studio header strong span {display:none} .studio .dashboard {gap:12px} .studio .dashboard > * {transform:none}}

@@ -25,6 +25,25 @@ export type TaskCard = {
   due: string;
 };
 
+export type HostResources = {
+  cpu_pct: number | null;
+  cores: number;
+  load_1m: number | null;
+  mem_used_gb: number | null;
+  mem_total_gb: number | null;
+  mem_pct: number | null;
+  disk_pct: number | null;
+  disk_free_gb: number | null;
+};
+
+export type LlmLink = {
+  configured: boolean;
+  reachable: boolean | null;
+  latency_ms: number | null;
+  endpoint: string;
+  auth: string;
+};
+
 export type Telemetry = {
   connection: 'local' | 'service';
   provider: string;
@@ -38,6 +57,9 @@ export type Telemetry = {
   mounts: string[];
   workers: WorkerInfo[];
   cards: TaskCard[];
+  telemetry_log?: string;
+  resources?: HostResources;
+  llm_link?: LlmLink;
 };
 
 export type StudioSnapshot = {
@@ -175,61 +197,102 @@ export type HandoffDraft = {
   };
 };
 
-export type HudWidgetKey = 'clock' | 'search' | 'note' | 'mounts' | 'vitals' | 'workers' | 'tasks';
+export type WingSide = 'left' | 'right';
+export type PanelSize = 's' | 'm' | 'l';
 
-export type HudSettings = {
+export type PluginId =
+  | 'clock'
+  | 'search'
+  | 'note'
+  | 'mounts'
+  | 'llm_link'
+  | 'resources'
+  | 'launcher'
+  | 'workers'
+  | 'tasks'
+  | 'channels';
+
+export type PanelInstance = {
+  id: PluginId;
+  side: WingSide;
+  size: PanelSize;
+};
+
+export type CockpitSettings = {
   edgePan: boolean;
-  parallax: boolean;
+  tiltWings: boolean;
   mirrorToTelegram: boolean;
-  widgets: Record<HudWidgetKey, boolean>;
+  panels: PanelInstance[];
 };
 
-export const DEFAULT_HUD: HudSettings = {
+const VALID_IDS = new Set<PluginId>([
+  'clock', 'search', 'note', 'mounts', 'llm_link',
+  'resources', 'launcher', 'workers', 'tasks', 'channels',
+]);
+
+export const DEFAULT_PANELS: PanelInstance[] = [
+  {id: 'clock', side: 'left', size: 's'},
+  {id: 'note', side: 'left', size: 'm'},
+  {id: 'search', side: 'left', size: 'm'},
+  {id: 'resources', side: 'right', size: 'm'},
+  {id: 'llm_link', side: 'right', size: 'm'},
+  {id: 'tasks', side: 'right', size: 'm'},
+];
+
+export const DEFAULT_COCKPIT: CockpitSettings = {
   edgePan: true,
-  parallax: true,
+  tiltWings: true,
   mirrorToTelegram: false,
-  widgets: {
-    clock: true,
-    search: true,
-    note: true,
-    mounts: true,
-    vitals: true,
-    workers: true,
-    tasks: true,
-  },
+  panels: DEFAULT_PANELS,
 };
 
-const HUD_KEY = 'esquadra-hud-v1';
+const COCKPIT_KEY = 'esquadra-cockpit-v2';
+const LEGACY_COCKPIT_KEY = 'esquadra-cockpit-v1';
 const LEGACY_TASKS_KEY = 'esquadra-tasks-v1';
 const LEGACY_NOTE_KEY = 'evi-note';
 const MIGRATED_KEY = 'esquadra-workspace-migrated-v1';
 
-export function readHudSettings(): HudSettings {
+export function readCockpitSettings(): CockpitSettings {
   try {
-    const raw = JSON.parse(localStorage.getItem(HUD_KEY) || 'null');
+    const raw = JSON.parse(
+      localStorage.getItem(COCKPIT_KEY) || localStorage.getItem(LEGACY_COCKPIT_KEY) || 'null',
+    );
     if (raw && typeof raw === 'object') {
+      const seen = new Set<PluginId>();
+      const panels: PanelInstance[] = Array.isArray(raw.panels)
+        ? raw.panels.filter((p: unknown): p is PanelInstance => {
+            if (!p || typeof p !== 'object') return false;
+            const item = p as Record<string, unknown>;
+            if (typeof item.id !== 'string' || !VALID_IDS.has(item.id as PluginId)) return false;
+            if (seen.has(item.id as PluginId)) return false;
+            if (item.side !== 'left' && item.side !== 'right') return false;
+            if (item.size !== 's' && item.size !== 'm' && item.size !== 'l') return false;
+            seen.add(item.id as PluginId);
+            return true;
+          })
+        : structuredClone(DEFAULT_PANELS);
       return {
-        edgePan: typeof raw.edgePan === 'boolean' ? raw.edgePan : DEFAULT_HUD.edgePan,
-        parallax: typeof raw.parallax === 'boolean' ? raw.parallax : DEFAULT_HUD.parallax,
-        mirrorToTelegram: typeof raw.mirrorToTelegram === 'boolean' ? raw.mirrorToTelegram : DEFAULT_HUD.mirrorToTelegram,
-        widgets: {...DEFAULT_HUD.widgets, ...(raw.widgets && typeof raw.widgets === 'object' ? raw.widgets : {})},
+        edgePan: typeof raw.edgePan === 'boolean' ? raw.edgePan : DEFAULT_COCKPIT.edgePan,
+        tiltWings: typeof raw.tiltWings === 'boolean' ? raw.tiltWings : DEFAULT_COCKPIT.tiltWings,
+        mirrorToTelegram: typeof raw.mirrorToTelegram === 'boolean' ? raw.mirrorToTelegram : DEFAULT_COCKPIT.mirrorToTelegram,
+        panels,
       };
     }
   } catch { /* fallback to defaults */ }
-  return structuredClone(DEFAULT_HUD);
+  return structuredClone(DEFAULT_COCKPIT);
 }
 
-export function saveHudSettings(next: HudSettings): void {
-  try { localStorage.setItem(HUD_KEY, JSON.stringify(next)); } catch { /* ignore storage errors */ }
+export function saveCockpitSettings(next: CockpitSettings): void {
+  try { localStorage.setItem(COCKPIT_KEY, JSON.stringify(next)); } catch { /* ignore */ }
 }
 
 export const ERRORS: Record<string, string> = {
-  busy: 'Entity is busy in another terminal. Start the background service (entity up) or close the other session, then refresh.',
+  busy: 'Entity is in use by another terminal. Start the background service (entity up) or close the other session, then refresh.',
   setup: 'Could not open profile. Complete Entity setup and refresh history.',
-  context: 'Context is held. Close the app and review context access via entity context.',
-  runtime: 'Cannot reach Entity. Check your installation and refresh history.',
-  stopped: 'Execution stopped. Refresh history before sending again.',
-  request: 'Could not get a response. Refresh history before sending again.',
+  context: 'Context is locked. Close the app and inspect access rules with entity context.',
+  runtime: 'Cannot connect to Entity. Verify the installation and refresh history.',
+  stopped: 'Run stopped. Refresh history before sending again.',
+  request: 'Could not receive a reply. Refresh history before retrying.',
 };
 
 async function call<T>(op: string, args?: Record<string, unknown>): Promise<T> {
@@ -255,6 +318,27 @@ export function sendMessage(text: string, mirror = false): Promise<{reply: strin
 
 export function rotateEpoch(): Promise<StudioSnapshot> {
   return call<StudioSnapshot>('rotate_epoch');
+}
+
+export function probeLlm(): Promise<StudioSnapshot> {
+  return call<StudioSnapshot>('probe_llm');
+}
+
+export async function launchTool(tool: 'browser' | 'terminal'): Promise<boolean> {
+  try {
+    await invoke('launch_tool', {tool});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function emitTelemetry(event: Record<string, unknown>): Promise<void> {
+  try {
+    await invoke('log_telemetry', {event});
+  } catch {
+    /* Non-blocking telemetry drop */
+  }
 }
 
 // Non-blocking Userland PILOT LOG pipe

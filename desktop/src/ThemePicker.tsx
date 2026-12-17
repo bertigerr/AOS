@@ -1,31 +1,39 @@
 /// <reference types="vite/client" />
-const themes = ['cyberpunk', 'iris-light', 'iris-dark'] as const;
+const themes = ['dark', 'light'] as const;
 const preview = import.meta.env.MODE === 'private';
-const family = import.meta.env.VITE_THEME_FAMILY || 'iris';
 const key = 'esquadra-theme';
 const root = document.documentElement;
 
 function restoreTheme() {
   try {
     const saved = localStorage.getItem(key);
-    return themes.find(theme => theme === saved) ?? themes[0];
+    return themes.find(theme => theme === saved) ?? 'dark';
   } catch {
-    return themes[0];
+    return 'dark';
   }
 }
 
-root.dataset.theme = preview ? restoreTheme() : 'cyberpunk';
+root.dataset.theme = preview ? restoreTheme() : 'dark';
 
 export function ThemePicker({settings = false}: {settings?: boolean}) {
   if (!preview) return null;
-  return <label className="theme-picker">
-    {settings ? 'Theme · applies immediately' : <span>Interface theme</span>}
-    <select defaultValue={root.dataset.theme} onChange={event => {
-      const theme = event.currentTarget.value;
-      root.dataset.theme = theme;
-      try { localStorage.setItem(key, theme); } catch { /* Session-only if storage is unavailable. */ }
-    }}>
-      {themes.map(theme => <option key={theme} value={theme}>{theme.replace(/^iris-/, `${family}-`)}</option>)}
-    </select>
-  </label>;
+  return (
+    <label className="theme-picker">
+      {settings ? 'Theme · applies immediately' : <span>Interface theme</span>}
+      <select
+        defaultValue={root.dataset.theme}
+        onChange={event => {
+          const theme = event.currentTarget.value;
+          root.dataset.theme = theme;
+          try { localStorage.setItem(key, theme); } catch { /* ignore */ }
+        }}
+      >
+        {themes.map(theme => (
+          <option key={theme} value={theme}>
+            {theme === 'dark' ? 'Dark Liquid Glass' : 'Light Liquid Glass'}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
 }

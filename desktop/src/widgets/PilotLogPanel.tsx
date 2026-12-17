@@ -1,392 +1,409 @@
 import {FormEvent, useMemo, useState} from 'react';
 import {
-  ArrowRightCircle, BookOpen, Check, Edit3, Lightbulb, MessageSquare, Plus, RefreshCw, Search, Trash2, X,
+  ArrowUpRight,
+  BookOpen,
+  Check,
+  Edit3,
+  Lightbulb,
+  MessageSquare,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  Wrench,
+  X,
 } from 'lucide-react';
+import {GlassButton, GlassTabs} from '@/components/liquid-glass';
 import {
-  PilotLogEntry, PilotLogKind, RepoLink,
-  appendPilotLog, createTaskFromLog, deletePilotLog, searchPilotLog, updatePilotLog,
+  PilotLogEntry,
+  PilotLogKind,
+  appendPilotLog,
+  createTaskFromLog,
+  deletePilotLog,
+  searchPilotLog,
+  updatePilotLog,
 } from '../bridge';
-
-const KIND_META: Record<PilotLogKind, {label: string; short: string}> = {
-  idea: {label: 'Ideas', short: 'IDEA'},
-  problem: {label: 'Problems', short: 'PROBLEM'},
-  decision: {label: 'Decisions', short: 'DECISION'},
-  note: {label: 'Notes', short: 'NOTE'},
-  summary: {label: 'Summaries', short: 'SUMMARY'},
-};
-
-const ALL_KINDS: PilotLogKind[] = ['idea', 'problem', 'decision', 'note', 'summary'];
-
-function shortTime(ts: string): string {
-  const d = new Date(ts);
-  return Number.isNaN(d.getTime()) ? ts.slice(11, 16) : d.toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'});
-}
-
-function formatDay(day: string): string {
-  const d = new Date(`${day}T00:00:00`);
-  if (Number.isNaN(d.getTime())) return day;
-  return d.toLocaleDateString('en-US', {weekday: 'short', day: '2-digit', month: 'long', year: 'numeric'});
-}
 
 type Props = {
   entries: PilotLogEntry[];
-  repos: RepoLink[];
-  mounts: string[];
   onRefresh: () => Promise<void>;
-  onOpenTask: (taskId: string) => void;
-  onSendToChat: (prompt: string) => void;
+  onOpenTask?: (taskId: string) => void;
+  onDiscussInChat?: (prompt: string) => void;
+  onNotify?: (msg: string) => void;
 };
 
-export function PilotLogPanel({entries, repos, mounts, onRefresh, onOpenTask, onSendToChat}: Props) {
-  const [kindFilter, setKindFilter] = useState<PilotLogKind | ''>('');
+const KIND_META: Record<PilotLogKind, {label: string; icon: typeof Lightbulb}> = {
+  idea: {label: 'Idea', icon: Lightbulb},
+  problem: {label: 'Issue', icon: Wrench},
+  decision: {label: 'Decision', icon: Check},
+  note: {label: 'Note', icon: BookOpen},
+  summary: {label: 'Summary', icon: Sparkles},
+};
+
+const KIND_TABS = [
+  {value: 'all', label: 'All'},
+  {value: 'idea', label: 'Ideas'},
+  {value: 'problem', label: 'Issues'},
+  {value: 'decision', label: 'Decisions'},
+  {value: 'note', label: 'Notes'},
+  {value: 'summary', label: 'Summaries'},
+] as const;
+
+function shortTime(ts: string): string {
+  const m = ts.match(/T(\d{2}:\d{2})/);
+  return m ? m[1] : ts.slice(0, 16);
+}
+
+export function PilotLogPanel({entries, onRefresh, onOpenTask, onDiscussInChat, onNotify}: Props) {
+  const [kindFilter, setKindFilter] = useState<'all' | PilotLogKind>('all');
+  const [scopeFilter, setScopeFilter] = useState('all');
   const [query, setQuery] = useState('');
   const [searchResults, setSearchResults] = useState<PilotLogEntry[] | null>(null);
-  const [showAdd, setShowAdd] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
-  const [err, setErr] = useState('');
+  const [searching, setSearching] = useState(false);
 
-  // Draft form state
+  const [showNew, setShowNew] = useState(false);
   const [kind, setKind] = useState<PilotLogKind>('idea');
   const [scope, setScope] = useState('personal');
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [tags, setTags] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
 
-  // Inline edit state
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editKind, setEditKind] = useState<PilotLogKind>('note');
+  const [editScope, setEditScope] = useState('');
   const [editTitle, setEditTitle] = useState('');
   const [editBody, setEditBody] = useState('');
-  const [editKind, setEditKind] = useState<PilotLogKind>('note');
-  const [editScope, setEditScope] = useState('personal');
   const [editTags, setEditTags] = useState('');
 
-  // Convert to task space selector
-  const [convertId, setConvertId] = useState<string | null>(null);
-  const [convertSpace, setConvertSpace] = useState('solo');
+  const scopes = useMemo(() => {
+    const s = new Set<string>();
+    entries.forEach(e => { if (e.scope) s.add(e.scope); });
+    return ['all', ...Array.from(s).sort()];
+  }, [entries]);
 
-  const visibleEntries = useMemo(() => {
-    const base = searchResults !== null ? searchResults : entries;
-    return kindFilter ? base.filter(e => e.kind === kindFilter) : base;
-  }, [entries, searchResults, kindFilter]);
+  const activeList = useMemo(() => {
+    const base = searchResults ?? entries;
+    return base.filter(e => {
+      if (kindFilter !== 'all' && e.kind !== kindFilter) return false;
+      if (scopeFilter !== 'all' && e.scope !== scopeFilter) return false;
+      return true;
+    });
+  }, [entries, searchResults, kindFilter, scopeFilter]);
 
   const grouped = useMemo(() => {
     const map = new Map<string, PilotLogEntry[]>();
-    for (const item of visibleEntries) {
-      const list = map.get(item.day) ?? [];
-      list.push(item);
-      map.set(item.day, list);
+    for (const e of activeList) {
+      const list = map.get(e.day) ?? [];
+      list.push(e);
+      map.set(e.day, list);
     }
     return Array.from(map.entries());
-  }, [visibleEntries]);
+  }, [activeList]);
 
-  async function runSearch(nextQuery: string, nextKind = kindFilter) {
+  async function runSearch(nextQuery: string) {
     setQuery(nextQuery);
     const trimmed = nextQuery.trim();
     if (!trimmed) {
       setSearchResults(null);
       return;
     }
+    setSearching(true);
     try {
-      const found = await searchPilotLog(trimmed, {kind: nextKind || undefined, limit: 40});
-      setSearchResults(found);
-      setErr('');
-    } catch (e) {
-      setErr(String(e));
+      const res = await searchPilotLog(trimmed, {limit: 80});
+      setSearchResults(res);
+    } catch {
+      setSearchResults(null);
+    } finally {
+      setSearching(false);
     }
   }
 
-  async function handleCreate(e: FormEvent) {
+  async function submitNew(e: FormEvent) {
     e.preventDefault();
-    if (!title.trim() || !body.trim()) return;
-    setBusy(true);
-    setErr('');
+    if (!title.trim() && !body.trim()) return;
+    setSaving(true);
+    setErr(null);
     try {
-      await appendPilotLog({kind, title: title.trim(), body: body.trim(), scope: scope.trim() || 'personal', tags});
+      await appendPilotLog({
+        kind,
+        scope: scope.trim() || 'personal',
+        title: title.trim() || body.trim().slice(0, 72),
+        body: body.trim(),
+        tags: tags.trim(),
+      });
       setTitle('');
       setBody('');
       setTags('');
-      setShowAdd(false);
-      setNotice('Saved to PILOT LOG.');
+      setShowNew(false);
       await onRefresh();
-      if (query.trim()) await runSearch(query);
+      onNotify?.('Saved to Pilot Log');
     } catch (ex) {
       setErr(String(ex));
     } finally {
-      setBusy(false);
+      setSaving(false);
     }
   }
 
   function startEdit(entry: PilotLogEntry) {
     setEditingId(entry.id);
-    setEditTitle(entry.title);
-    setEditBody(entry.body);
     setEditKind(entry.kind);
     setEditScope(entry.scope);
+    setEditTitle(entry.title);
+    setEditBody(entry.body);
     setEditTags(entry.tags.join(', '));
-    setErr('');
   }
 
-  async function saveEdit(e: FormEvent) {
-    e.preventDefault();
-    if (!editingId) return;
-    setBusy(true);
-    setErr('');
+  async function saveEdit(id: string) {
+    setSaving(true);
+    setErr(null);
     try {
       await updatePilotLog({
-        id: editingId,
+        id,
         kind: editKind,
         scope: editScope.trim() || 'personal',
         title: editTitle.trim(),
         body: editBody.trim(),
-        tags: editTags,
+        tags: editTags.trim(),
       });
       setEditingId(null);
-      setNotice('Entry updated.');
       await onRefresh();
-      if (query.trim()) await runSearch(query);
+      onNotify?.('Entry updated');
     } catch (ex) {
       setErr(String(ex));
     } finally {
-      setBusy(false);
+      setSaving(false);
     }
   }
 
-  async function handleDelete(id: string) {
-    setBusy(true);
-    setErr('');
+  async function removeEntry(id: string) {
+    setSaving(true);
     try {
       await deletePilotLog(id);
-      setNotice('Entry deleted.');
+      if (editingId === id) setEditingId(null);
       await onRefresh();
-      if (query.trim()) await runSearch(query);
-    } catch (ex) {
-      setErr(String(ex));
+      onNotify?.('Entry removed');
     } finally {
-      setBusy(false);
+      setSaving(false);
     }
   }
 
-  async function handleConvert(entryId: string, space: string) {
-    setBusy(true);
-    setErr('');
+  async function makeTask(entry: PilotLogEntry) {
+    setSaving(true);
+    setErr(null);
     try {
-      const task = await createTaskFromLog(entryId, space, 'P2');
-      setConvertId(null);
+      const task = await createTaskFromLog(entry.id);
       await onRefresh();
-      onOpenTask(task.id);
+      onNotify?.(`Task created: ${task.title}`);
+      onOpenTask?.(task.id);
     } catch (ex) {
       setErr(String(ex));
     } finally {
-      setBusy(false);
+      setSaving(false);
     }
   }
-
-  const scopeSuggestions = Array.from(new Set(['personal', ...mounts, ...repos.map(r => r.repo_id)]));
 
   return (
     <div className="ws-panel pilot-log-panel">
       <div className="ws-toolbar">
         <div className="ws-search">
-          <Search size={14}/>
+          <Search size={14} />
           <input
-            aria-label="Search PILOT LOG"
-            placeholder="Search ideas, problems, decisions…"
             value={query}
             onChange={e => void runSearch(e.target.value)}
+            placeholder="Search ideas, issues, decisions…"
           />
           {query && (
-            <button type="button" className="mini-clear" aria-label="Clear search" onClick={() => void runSearch('')}>
-              <X size={13}/>
+            <button type="button" className="icon-mini" onClick={() => void runSearch('')} aria-label="Clear search">
+              <X size={13} />
             </button>
           )}
         </div>
-        <button type="button" className="ws-btn primary" onClick={() => setShowAdd(v => !v)}>
-          <Plus size={14}/> New entry
-        </button>
-        <button type="button" className="ws-btn icon" title="Refresh PILOT LOG" aria-label="Refresh PILOT LOG" onClick={() => void onRefresh()}>
-          <RefreshCw size={14}/>
-        </button>
-      </div>
-
-      <div className="ws-chips" role="tablist" aria-label="Filter entry kind">
-        <button
-          type="button"
-          className={kindFilter === '' ? 'active' : ''}
-          onClick={() => { setKindFilter(''); if (query.trim()) void runSearch(query, ''); }}
+        <GlassButton
+          size="sm"
+          material={showNew ? 'clear' : 'tinted'}
+          className={showNew ? '' : 'bg-sky-500/85 text-white'}
+          icon={showNew ? <X size={14} /> : <Plus size={14} />}
+          iconPosition="start"
+          onClick={() => setShowNew(v => !v)}
         >
-          All ({entries.length})
-        </button>
-        {ALL_KINDS.map(k => (
-          <button
-            type="button"
-            key={k}
-            className={kindFilter === k ? 'active' : ''}
-            onClick={() => { setKindFilter(k); if (query.trim()) void runSearch(query, k); }}
+          {showNew ? 'Cancel' : 'New Entry'}
+        </GlassButton>
+      </div>
+
+      <div className="ws-filter-bar">
+        <GlassTabs
+          aria-label="Filter Pilot Log by type"
+          size="sm"
+          options={KIND_TABS}
+          value={kindFilter}
+          onValueChange={v => setKindFilter(v as 'all' | PilotLogKind)}
+          highlightClassName="bg-slate-700/90"
+        />
+        {scopes.length > 2 && (
+          <select
+            className="ws-select"
+            value={scopeFilter}
+            onChange={e => setScopeFilter(e.target.value)}
+            aria-label="Scope filter"
           >
-            {KIND_META[k].label}
-          </button>
-        ))}
+            {scopes.map(s => (
+              <option key={s} value={s}>{s === 'all' ? 'All scopes' : s}</option>
+            ))}
+          </select>
+        )}
       </div>
 
-      <div className="ws-hint-strip">
-        <Lightbulb size={13}/>
-        <span>
-          Personal daily journal (<code>~/.agentos/pilot-log/</code>). Just tell Entity in chat:
-          <em> “Log an idea in my pilot log: …”</em> or <em>“Capture this decision in pilot log.”</em>
-        </span>
-      </div>
+      {err && <div className="ws-error">{err}</div>}
 
-      {err && <div className="ws-banner error" role="alert">{err}</div>}
-      {notice && !err && <div className="ws-banner ok" role="status">{notice}</div>}
-
-      {showAdd && (
-        <form className="ws-form-card" onSubmit={e => void handleCreate(e)}>
+      {showNew && (
+        <form className="ws-form-card" onSubmit={submitNew}>
           <div className="ws-form-row">
-            <select aria-label="Entry kind" value={kind} onChange={e => setKind(e.target.value as PilotLogKind)}>
-              {ALL_KINDS.map(k => <option key={k} value={k}>{KIND_META[k].short} · {KIND_META[k].label}</option>)}
+            <select
+              className="ws-select"
+              value={kind}
+              onChange={e => setKind(e.target.value as PilotLogKind)}
+              aria-label="Entry type"
+            >
+              {(Object.keys(KIND_META) as PilotLogKind[]).map(k => (
+                <option key={k} value={k}>{KIND_META[k].label}</option>
+              ))}
             </select>
             <input
-              aria-label="Scope or project"
-              list="pilot-log-scopes"
-              placeholder="personal / project"
+              className="ws-input"
               value={scope}
               onChange={e => setScope(e.target.value)}
+              placeholder="personal / project"
+              aria-label="Scope"
             />
-            <datalist id="pilot-log-scopes">
-              {scopeSuggestions.map(s => <option key={s} value={s}/>)}
-            </datalist>
             <input
-              aria-label="Comma-separated tags"
-              placeholder="tags (comma-separated)"
+              className="ws-input"
               value={tags}
               onChange={e => setTags(e.target.value)}
+              placeholder="tags (comma separated)"
+              aria-label="Tags"
             />
           </div>
           <input
-            aria-label="Entry title"
-            placeholder="Short title (idea, problem, decision)…"
+            className="ws-input"
             value={title}
             onChange={e => setTitle(e.target.value)}
-            required
+            placeholder="Short title (idea, issue, or decision)…"
+            autoFocus
           />
           <textarea
-            aria-label="Entry body"
-            placeholder="What came up, what you learned, or what you decided…"
+            className="ws-textarea"
+            rows={3}
             value={body}
             onChange={e => setBody(e.target.value)}
-            rows={3}
-            required
+            placeholder="Context, findings, hypothesis, or decision…"
           />
           <div className="ws-form-actions">
-            <button type="button" className="ws-btn" onClick={() => setShowAdd(false)}>Cancel</button>
-            <button type="submit" className="ws-btn primary" disabled={busy || !title.trim() || !body.trim()}>
-              <Check size={14}/> Save entry
-            </button>
+            <GlassButton
+              size="sm"
+              material="tinted"
+              className="bg-sky-500/90 text-white"
+              type="submit"
+              disabled={saving || (!title.trim() && !body.trim())}
+            >
+              Save to Pilot Log
+            </GlassButton>
           </div>
         </form>
       )}
 
-      <div className="ws-scroll-body">
-        {!grouped.length && (
+      <div className="ws-scroll">
+        {searching && <div className="ws-empty">Searching…</div>}
+        {!searching && grouped.length === 0 && (
           <div className="ws-empty">
-            <BookOpen size={26}/>
-            <strong>{query ? 'No matching entries' : 'PILOT LOG is empty'}</strong>
-            <small>
-              Ask Entity in chat: “Log to pilot log: today we decided…” or click “New entry” above.
-            </small>
+            <BookOpen size={22} />
+            <p>Pilot Log is empty</p>
+            <span>Capture ideas, decisions, and observations here — or ask Entity in Chat to log them directly.</span>
           </div>
         )}
-
         {grouped.map(([day, list]) => (
-          <section className="log-day-group" key={day}>
-            <div className="log-day-head">
-              <span>{formatDay(day)}</span>
-              <small>{day}</small>
-            </div>
-            {list.map(entry => (
-              <article className={`log-entry kind-${entry.kind}`} key={entry.id}>
-                {editingId === entry.id ? (
-                  <form className="ws-form-card inline" onSubmit={e => void saveEdit(e)}>
-                    <div className="ws-form-row">
-                      <select value={editKind} onChange={e => setEditKind(e.target.value as PilotLogKind)}>
-                        {ALL_KINDS.map(k => <option key={k} value={k}>{KIND_META[k].short}</option>)}
-                      </select>
-                      <input value={editScope} onChange={e => setEditScope(e.target.value)} placeholder="scope"/>
-                      <input value={editTags} onChange={e => setEditTags(e.target.value)} placeholder="tags"/>
-                    </div>
-                    <input value={editTitle} onChange={e => setEditTitle(e.target.value)} required/>
-                    <textarea value={editBody} onChange={e => setEditBody(e.target.value)} rows={3} required/>
-                    <div className="ws-form-actions">
-                      <button type="button" className="ws-btn" onClick={() => setEditingId(null)}>Cancel</button>
-                      <button type="submit" className="ws-btn primary" disabled={busy}>Save</button>
-                    </div>
-                  </form>
-                ) : (
-                  <>
-                    <div className="log-entry-head">
-                      <span className={`kind-badge ${entry.kind}`}>{KIND_META[entry.kind].short}</span>
-                      <span className="scope-pill">{entry.scope}</span>
-                      <span className={`by-pill ${entry.by === 'entity' ? 'entity' : 'pilot'}`}>
-                        {entry.by === 'entity' ? 'ENTITY' : 'PILOT'}
-                      </span>
-                      <time>{shortTime(entry.ts)}</time>
-                      <div className="log-entry-actions">
-                        {entry.task_id ? (
-                          <button type="button" className="mini-action accent" onClick={() => onOpenTask(entry.task_id)}>
-                            <ArrowRightCircle size={12}/> {entry.task_id}
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="mini-action"
-                            onClick={() => { setConvertId(convertId === entry.id ? null : entry.id); setConvertSpace('solo'); }}
-                          >
-                            <Plus size={12}/> To task
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="mini-action"
-                          title="Continue discussion in chat"
-                          onClick={() => onSendToChat(`Let’s revisit this PILOT LOG entry (${entry.day}, ${entry.title}):\n${entry.body}\n\n`)}
-                        >
-                          <MessageSquare size={12}/> To chat
-                        </button>
-                        <button type="button" className="mini-action" aria-label="Edit" onClick={() => startEdit(entry)}>
-                          <Edit3 size={12}/>
-                        </button>
-                        <button type="button" className="mini-action danger" aria-label="Delete" onClick={() => void handleDelete(entry.id)}>
-                          <Trash2 size={12}/>
-                        </button>
-                      </div>
-                    </div>
-                    <h3>{entry.title}</h3>
-                    <p>{entry.body}</p>
-                    {entry.tags.length > 0 && (
-                      <div className="tag-row">
-                        {entry.tags.map(t => <span className="tag-chip" key={t}>#{t}</span>)}
-                      </div>
-                    )}
-                    {convertId === entry.id && (
-                      <div className="convert-bar">
-                        <span>Create task in:</span>
-                        <select value={convertSpace} onChange={e => setConvertSpace(e.target.value)}>
-                          <option value="solo">Solo (personal)</option>
-                          {repos.map(r => (
-                            <option key={r.repo_id} value={`team:${r.repo_id}`}>Team: {r.repo_id} (aos/tasks)</option>
+          <section key={day} className="log-day-group">
+            <header className="log-day-head">
+              <span>{day}</span>
+              <span>{list.length}</span>
+            </header>
+            {list.map(entry => {
+              const meta = KIND_META[entry.kind] ?? KIND_META.note;
+              const Icon = meta.icon;
+              const isEdit = editingId === entry.id;
+              return (
+                <article key={entry.id} className={`log-card kind-${entry.kind}`}>
+                  {isEdit ? (
+                    <div className="log-edit">
+                      <div className="ws-form-row">
+                        <select className="ws-select" value={editKind} onChange={e => setEditKind(e.target.value as PilotLogKind)}>
+                          {(Object.keys(KIND_META) as PilotLogKind[]).map(k => (
+                            <option key={k} value={k}>{KIND_META[k].label}</option>
                           ))}
                         </select>
-                        <button type="button" className="ws-btn primary" disabled={busy} onClick={() => void handleConvert(entry.id, convertSpace)}>
-                          Create
-                        </button>
-                        <button type="button" className="ws-btn" onClick={() => setConvertId(null)}>Cancel</button>
+                        <input className="ws-input" value={editScope} onChange={e => setEditScope(e.target.value)} placeholder="scope" />
+                        <input className="ws-input" value={editTags} onChange={e => setEditTags(e.target.value)} placeholder="tags" />
                       </div>
-                    )}
-                  </>
-                )}
-              </article>
-            ))}
+                      <input className="ws-input" value={editTitle} onChange={e => setEditTitle(e.target.value)} />
+                      <textarea className="ws-textarea" rows={3} value={editBody} onChange={e => setEditBody(e.target.value)} />
+                      <div className="ws-form-actions">
+                        <GlassButton size="sm" material="tinted" className="bg-sky-500/85 text-white" onClick={() => void saveEdit(entry.id)} disabled={saving}>
+                          Save
+                        </GlassButton>
+                        <GlassButton size="sm" material="clear" onClick={() => setEditingId(null)}>
+                          Cancel
+                        </GlassButton>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="log-card-top">
+                        <span className={`log-badge kind-${entry.kind}`}>
+                          <Icon size={12} /> {meta.label}
+                        </span>
+                        <span className="log-meta">{entry.scope}</span>
+                        <span className="log-meta">{entry.by === 'entity' ? 'Entity' : 'Pilot'}</span>
+                        <span className="log-time">{shortTime(entry.ts)}</span>
+                      </div>
+                      <h4 className="log-title">{entry.title}</h4>
+                      {entry.body && <p className="log-body">{entry.body}</p>}
+                      {entry.tags.length > 0 && (
+                        <div className="log-tags">
+                          {entry.tags.map(t => <span key={t}>#{t}</span>)}
+                        </div>
+                      )}
+                      <div className="log-actions">
+                        {entry.task_id ? (
+                          <button type="button" className="ws-chip-btn accent" onClick={() => onOpenTask?.(entry.task_id)}>
+                            <ArrowUpRight size={12} /> Task {entry.task_id}
+                          </button>
+                        ) : (
+                          <button type="button" className="ws-chip-btn" onClick={() => void makeTask(entry)} disabled={saving}>
+                            <Plus size={12} /> Turn into Task
+                          </button>
+                        )}
+                        {onDiscussInChat && (
+                          <button
+                            type="button"
+                            className="ws-chip-btn"
+                            onClick={() => onDiscussInChat(`Let's discuss Pilot Log entry "${entry.title}" (${entry.id}): ${entry.body || 'what should we do next?'}`)}
+                          >
+                            <MessageSquare size={12} /> Discuss
+                          </button>
+                        )}
+                        <button type="button" className="icon-mini" onClick={() => startEdit(entry)} title="Edit" aria-label="Edit entry">
+                          <Edit3 size={13} />
+                        </button>
+                        <button type="button" className="icon-mini danger" onClick={() => void removeEntry(entry.id)} title="Delete" aria-label="Delete entry">
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </article>
+              );
+            })}
           </section>
         ))}
       </div>

@@ -1,10 +1,10 @@
-# Esquadra desktop (Tauri 2)
+# Esquadra Desktop (Tauri 2)
 
-Native Windows (WebView2 + DirectX GPU) and Linux/WSLg desktop cockpit for Entity. Requires a configured Entity home, Node 22+, and stable Rust. The desktop is separate from the Python wheel.
+Minimalist native Windows (WebView2 + DirectX GPU) and Linux/WSLg desktop client for the 1 Pilot <-> 1 Entity workflow on `dev.mark2`. Requires a configured Entity home, Node 22+, and stable Rust. The desktop is separate from the Python wheel.
 
-## Native Windows build (recommended on WSL2 hosts for 60–165 FPS GPU rendering)
+## Native Windows build (recommended on WSL2 hosts)
 
-WSLg software RDP caps animated Linux WebKitGTK around 1–28 FPS. Building the native Windows `esquadra.exe` gives WebView2 DirectX GPU acceleration while keeping Entity, SQLite, Telegram, and Userland stores inside WSL2 over a shell-free `wsl.exe --exec` stdio pipe:
+Building the native Windows `esquadra.exe` gives WebView2 DirectX GPU acceleration while keeping Entity, SQLite, and Telegram inside WSL2 over a shell-free `wsl.exe --exec` stdio pipe:
 
 ```sh
 cd desktop
@@ -29,17 +29,22 @@ To add a Linux menu entry after building, run `sh install-launcher.sh` from this
 
 ## Runtime & Architecture
 
-The app opens two narrow, independent stdio JSON-lines pipes (no network listener):
-- **`entity_adapters.desktop`**: chat history, message turns, epoch rotation, non-billable TCP LLM reachability probe, host CPU/RAM/Disk telemetry, and automatic `logs/desktop-telemetry.jsonl` (`0600`, no message bodies or secrets).
-- **`entity_adapters.workspace_bridge`**: non-blocking Userland `TASKS` (Solo + shared-repo `aos/tasks` co-working) and `PILOT LOG` (`~/.agentos/pilot-log/`) so task and journal operations never block on LLM turns.
+The Tauri shell opens a single narrow stdio JSON-lines pipe (`entity_adapters.desktop`, no network listener) exposing four IPC commands:
+- `history`: fetch recent Desktop + Telegram conversation history and live Entity telemetry.
+- `send_message`: run a turn with optional Telegram mirroring (`mirror: true/false`, secret-scrubbed).
+- `rotate_epoch`: trigger a clean epoch rotation and return the updated snapshot.
+- `probe_llm`: run a non-billable TCP reachability probe against the configured LLM endpoint.
 
-If the background `entity up` (or `entity telegram`) service is already running, Desktop attaches to it automatically — sharing live history, real-time Telegram sync, and opt-in `Mirror to TG` (with secret scrubbing). With `ESQUADRA_AUTOSTART_SERVICE=1` (enabled by default in both launchers), Desktop starts detached `entity up` in the background if no runtime is active; closing the window leaves Entity and Telegram running.
+If the background `entity up` (or `entity telegram`) service is already running, Desktop attaches to it automatically (`Service` badge) — sharing live history, real-time Telegram sync, and opt-in `TG Mirror`. With `ESQUADRA_AUTOSTART_SERVICE=1` (enabled by default in both launchers), Desktop starts detached `entity up` in the background if no runtime is active; closing the window leaves Entity and Telegram running.
 
-## Cockpit HUD & Controls
+## Minimal Pilot Layout (`dev.mark2`)
 
-- **Dark Liquid Glass Spatial HUD**: built with verbatim WebGL2 [Liquid Glass UI](https://liquidglass.onemorethink.dev/) (MIT, React 19 + Tailwind CSS v4) following the *"glass on controls, plain translucent panels"* layout model over a deep luminous aurora backdrop — real refractive lenses on `GlassTabs`, `GlassButton`, `GlassButtonGroup` (top bar + floating bottom dock), `GlassActionButton` (gooey droplet `Rotate Epoch`), `GlassCard`, `GlassDialog`, and `GlassToaster`, with clean spatial SVG gauges (`CPU`, `Memory`, `Storage`, `FPS`, `Epoch`, `Context`, `KV Hit`).
-- **English-First UI**: all navigation, labels, dialogs, and controls default to concise English while keeping user chat, tasks, and Pilot Log fully multilingual.
-- **Unified Workspace Tabs**: `Chat`, `Tasks`, and `Pilot Log` (`Alt+1/2/3`), plus hover quick-actions (`Log`, `Task`) on messages.
-- **Edit HUD (`Ctrl+E`)**: all layout controls (drag grips, `S/M/L` sizing, wing swap, remove, `+ Add` widget catalog) stay hidden in operational mode and appear only while `Edit HUD` is active.
-- **Continuous Spring Camera**: critically damped flat spring pan (`translate3d` + `scale`/`opacity`, no `rotateY` for crisp WebGL2 refraction) with a 56% center deadzone and smooth proportional glide toward outer edges; click a wing/reticle or press `Ctrl+1/2/3` / `Alt+←/→` to focus smoothly, or toggle `Lock` in the top reticle.
-- **Command Palette**: `Ctrl+K` opens the Liquid Glass command palette.
+Built in the dark Liquid Glass style (React 19 + Tailwind CSS v4, Liquid Glass controls on buttons over calm translucent panels) with no idle `requestAnimationFrame` loops, spatial camera, HUD editor, or secondary workspace pipes:
+
+- **Compact Header**: `Esquadra / <Entity>`, connection badge (`Service` / `Local`), live summary (`EP #N · Context X% · KV Y%`), and refresh button.
+- **Primary Chat Pane**: chronological `You` / `<Entity>` feed with timestamps and `TG` badges for Telegram messages, clear error banner, response indicator, and multi-line composer (`Enter` to send, `Shift+Enter` for a new line).
+- **Fixed Right Status Sidebar** (`296px`, collapses into a toggleable drawer below `860px`):
+  1. **Core & Epoch**: active `provider / model`, LLM reachability (`Probe`), visual `Epoch / Context / KV Hit` gauge with `soft_rotate_due` / `hard_oom` warnings, and `Rotate Epoch`.
+  2. **Channels**: `Desktop` (`Active`), `Telegram` (`Synced` / `Offline`), and persisted `TG Mirror: On / Off` toggle.
+  3. **Mounts**: mounted workbenches list from `telemetry.mounts`.
+  4. **Workers**: active background workers (`harness`, `workbench` / `pid`, `state`).

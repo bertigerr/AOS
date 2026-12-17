@@ -1,0 +1,148 @@
+html[data-theme="iris-light"] {
+  color-scheme: light;
+  --canvas: #f0f9ff; --surface: #fff; --ink: #091c2c;
+  --banner: #105acb; --banner-control: #ffffff12; --banner-edge: #ffffff70;
+  --muted: #516371; --line: #d7e5ef; --field: #a9c2d6;
+  --accent: #0957c5; --on-accent: #fff; --tint: #e3f2ff;
+  --success: #176638; --danger: #ac3215;
+  --clock: #94d6ff; --clock-ink: #08283f;
+  --progress: #79f5a7; --progress-ink: #102e19;
+}
+
+html[data-theme="iris-dark"] {
+  color-scheme: dark;
+  --canvas: #0c1115; --surface: #161e24; --ink: #f4faf8;
+  --banner: #112a2c; --banner-control: #79f5a713; --banner-edge: #79f5a766;
+  --muted: #acbec5; --line: #2c3941; --field: #475f68;
+  --accent: #79f5a7; --on-accent: #0c2017; --tint: #1c3731;
+  --success: #79f5a7; --danger: #ff9a76;
+  --clock: #123954; --clock-ink: #a8ddff;
+  --progress: #102e19; --progress-ink: #79f5a7;
+}
+
+html:is([data-theme="iris-light"], [data-theme="iris-dark"]) {
+  --font-primary: Inter, sans-serif;
+  --display: Syne, Inter, sans-serif;
+  --teal: var(--accent);
+  font-family: var(--font-primary);
+  background: var(--canvas);
+  color: var(--ink);
+  accent-color: var(--accent);
+
+  & :is(.studio, .admin-app) { background: var(--canvas); color: var(--ink) }
+  & :is(.hud-backdrop, .studio)::before, & .panel::before, & .panel::after,
+  & .studio .workspace-top::after, & .studio :is(button, .admin-entry, .right-column label)::after,
+  & .studio dialog button::before { content: none }
+  & .hud-backdrop { display: none }
+  & :is(.dashboard, .admin-stats) { perspective: none; transform-style: flat }
+  & .studio .dashboard > *, & .admin-stats button {
+    transform: none; transform-style: flat; will-change: auto; box-shadow: none;
+  }
+  & :is(.studio .dashboard .workspace, .studio dialog, .admin-section, .admin-stats button, .modal) {
+    background: var(--surface); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 20px; clip-path: none; box-shadow: none;
+  }
+  & .studio dialog::backdrop, & .modal-backdrop { background: #06121c99; backdrop-filter: none }
+  & :is(.studio, .admin-app) :is(input, select, textarea):focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  & .studio aside :is(textarea, input:not([type=checkbox])), & .theme-picker select,
+  & .admin-app :is(input, select), & .studio .composer {
+    background: var(--surface); color: var(--ink); border: 1px solid var(--field);
+    border-radius: 12px; box-shadow: none;
+  }
+  & :is(input, textarea)::placeholder, & .studio .composer textarea::placeholder { color: var(--muted) }
+  & :is(.studio .composer button, .admin-app .primary) {
+    background: var(--accent); color: var(--on-accent); border-radius: 50px; clip-path: none; font-weight: 600;
+  }
+  & :is(.studio .composer button, .admin-app .primary):enabled:hover { background: var(--ink); color: var(--canvas) }
+  & :is(.studio [role=alert], .admin-remove) { color: var(--danger) }
+
+  /* Studio */
+  & .studio { --chamfer: none; --edge: var(--accent) }
+  & .studio header {
+    margin: 0; gap: 12px; border: 0; font-size: 12px; color: white;
+    background: var(--banner); box-shadow: 0 0 0 100vw var(--banner);
+    clip-path: inset(0 -100vw);
+  }
+  & .studio header strong, & .studio dialog h2, & .studio .empty {
+    font: 700 18px/1.2 var(--display); letter-spacing: -.025em; color: var(--ink);
+  }
+  & .studio .empty { font-size: clamp(22px, 2vw, 32px); gap: 10px }
+  & .studio .empty span { text-shadow: none; color: var(--accent) }
+  & .studio :is(dialog button, aside .jump, .right-column label, header > button, .admin-entry,
+    .workspace-top button, aside form button, .mode-switch button) {
+    border: 1px solid var(--line); background: var(--surface); color: var(--ink);
+    clip-path: none; border-radius: 12px; font-weight: 500;
+    &:is(:hover, :focus-visible, :focus-within) { background: var(--tint); color: var(--accent); border-color: var(--accent) }
+  }
+  & .studio header :is(button, .admin-entry, select) {
+    min-width: 0; height: 36px; border-radius: 24px; padding: 0 12px;
+    font: 600 12px var(--font-primary); white-space: nowrap;
+  }
+  & .theme-picker select { cursor: pointer }
+  & .studio header :is(strong, strong span) { color: white }
+  & .studio header :is(.mode-switch button, button, .admin-entry, .theme-picker select) {
+    background: var(--banner-control); color: white; border-color: var(--banner-edge);
+    &:is(:hover, :focus-visible) { color: #0c2017; background: #d6ffed; outline-color: white }
+  }
+  & .studio header option { color: var(--ink); background: var(--surface) }
+  & .studio header .mode-switch button.active { background: #79f5a7; color: #0c2017; border-color: transparent }
+  & .studio .mode-switch button:focus-visible { box-shadow: none }
+  & .studio .dashboard { padding-block: 3vh; gap: clamp(12px, 2vw, 32px) }
+  & .studio :is(aside, .messages) { scrollbar-color: var(--field) transparent }
+  & .studio aside { padding-block: 0 }
+  & .studio aside .shared { border-color: var(--line) }
+  & .studio small { color: var(--muted) }
+  & .studio aside h2 { color: var(--ink); font-weight: 650; letter-spacing: 0; margin-top: 8px }
+  & .studio aside h2 i { border: 0; border-radius: 50%; color: var(--accent); background: var(--tint); font-size: 11px }
+  & .studio aside form { gap: 6px }
+  & .studio :is(.local-time, .meter) {
+    height: 98px; border: 0; border-radius: 18px; clip-path: none; background: var(--clock); color: var(--clock-ink);
+  }
+  & .studio .local-time { background-image: radial-gradient(circle at 100% 100%, #ffffff29 0 22%, transparent 22.5%), radial-gradient(circle at 84% 98%, #ffffff20 0 26%, transparent 26.5%) }
+  & .studio .meter { background: var(--progress); color: var(--progress-ink); grid-template-columns: auto auto; justify-content: space-between }
+  & .studio :is(time, .meter b) {
+    color: inherit; text-shadow: none; font: 700 clamp(20px, 2vw, 32px)/1.1 var(--display);
+    letter-spacing: -.035em; font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  & .studio :is(.local-time, .meter) small { color: inherit; font-size: 11px; font-weight: 500 }
+  & .studio .meter i { transform: none; background: currentColor; opacity: .2; border-radius: 3px; height: 6px }
+  & .studio .meter i.filled { opacity: 1; box-shadow: none }
+  & .studio .workspace-top { background: none; color: var(--muted); font-size: 11px; letter-spacing: .06em; padding: 14px 20px }
+  & .studio .workspace-top b { color: var(--ink); font: 700 18px var(--display); letter-spacing: 0 }
+  & .studio .messages b { color: var(--accent); font-weight: 650 }
+  & .studio .user-message { background: var(--tint); color: var(--ink); border: none; border-radius: 18px 18px 4px 18px }
+  & .studio .composer { border-radius: 18px }
+  & .studio .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) }
+  & .studio .composer textarea { color: var(--ink); outline: none }
+  @media (max-width: 1050px) {
+    & .studio header, & .studio .mode-switch { gap: 5px }
+    & .studio header :is(button, .admin-entry, select) { padding-inline: 8px }
+    & .studio header strong { font-size: 15px }
+    & .studio .meter { grid-template-columns: 1fr; gap: 4px }
+  }
+
+  /* Administration */
+  & :is(.admin-header, .admin-sidebar) { background: var(--surface); border-color: var(--line) }
+  & .admin-header > span:nth-child(2), & .admin-sidebar h2, & .admin-heading h1, & .admin-stats strong {
+    font-family: var(--display); font-weight: 700; color: var(--ink); letter-spacing: -.025em;
+  }
+  & .admin-app :is(.admin-header b, .admin-heading p, .admin-sidebar nav button small, .admin-sidebar-status small,
+    .admin-notice, .admin-stats small, .admin-section p, label, .admin-add-user p, th, td small, footer, footer span) {
+    color: var(--muted); font-size: 12px;
+  }
+  & .admin-app :is(.admin-sidebar-status, .admin-notice, .admin-row, .admin-link, th, td) { border-color: var(--line) }
+  & .admin-app :is(.admin-row strong, .admin-link, .admin-sidebar nav button, .panel-label) { color: var(--ink); font-weight: 600 }
+  & .admin-app :is(.admin-header button, .admin-link svg, .panel-label button, .admin-notice span:last-child,
+    .admin-notice svg, .admin-stats button > span, td svg, .admin-sidebar-status) { color: var(--accent); font-size: 11px }
+  & .admin-sidebar nav button { border: none; border-radius: 12px }
+  & .admin-sidebar nav button:is(.active, :enabled:hover), & .admin-stats button:hover,
+  & .admin-app input[readonly] { color: var(--accent); background: var(--tint) }
+  & .admin-link:hover, & .admin-stats strong { color: var(--accent) }
+  & .admin-badge, & .admin-toggle { border: 1px solid var(--field); border-radius: 24px; color: var(--muted); font-size: 11px }
+  & .admin-toggle > span { border-radius: 50%; background: currentColor }
+  & .admin-toggle.on { background: var(--progress); color: var(--progress-ink); border-color: transparent }
+  & .admin-feedback { color: var(--success); font-size: 12px }
+  & .admin-section .admin-event { border-color: var(--accent); color: var(--ink) !important }
+}

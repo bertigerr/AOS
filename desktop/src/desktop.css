@@ -1,3 +1,8 @@
+@font-face {font-family:Syne; src:url('/fonts/Syne-Bold.otf') format('opentype'); font-weight:700; font-display:swap}
+.theme-picker {display:inline-flex; position:relative; flex:none}
+.theme-picker span {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%)}
+.theme-picker select {font:13px var(--font-service); padding:7px; color:var(--teal); background:#08131c; border:1px solid #46dfffa6; cursor:pointer}
+@media (max-width:940px) {.app.studio header {gap:6px; margin-inline:0} .app.studio header strong span {display:none}}
 .studio {
   --edge:#58ecff; --hot:#ff374a;
   --chamfer:polygon(0 0,calc(100% - 9px) 0,100% 9px,100% 100%,5px 100%,5px 64%,0 calc(64% - 5px));
@@ -9,6 +14,7 @@
 .studio header strong {color:#ff5367; letter-spacing:2px; margin-right:auto}
 .studio header strong span, .studio .workspace-top span {color:var(--teal)}
 .studio .dashboard {height:calc(100vh - 76px); display:grid; grid-template-columns:minmax(150px,1fr) minmax(380px,3.2fr) minmax(150px,1fr); gap:2.5vw; align-items:stretch; padding:3vh 0 6vh}
+.studio .dashboard > * {order:0; min-width:0}
 .studio.focus-mode .dashboard {grid-template-columns:minmax(0,840px); justify-content:center}
 .studio aside {display:flex; flex-direction:column; grid-column:auto; min-height:0; overflow:auto; gap:14px; padding:12px 6px; scrollbar-width:thin; scrollbar-color:#55edff44 transparent}
 .studio .local-time,.studio .meter {display:grid; gap:6px; align-content:center; height:84px; flex:none; padding:0 14px; border-top:2px solid var(--hot); border-left:1px solid #ff374a66; background:linear-gradient(115deg,#ff374a1f,#08121c88); clip-path:polygon(0 0,100% 0,100% calc(100% - 14px),calc(100% - 14px) 100%,0 100%)}

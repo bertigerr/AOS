@@ -4,7 +4,9 @@ import {ArrowUp, Circle, Focus, Layers, RefreshCw} from 'lucide-react';
 import {invoke} from '@tauri-apps/api/core';
 import './style.css';
 import Admin, {readConfig} from './Admin';
+import {ThemePicker} from './ThemePicker';
 import './desktop.css';
+import './iris.css';
 
 const modes = {Work: Layers, Personal: Circle, Focus};
 type Message = {role: 'user' | 'assistant', text: string};
@@ -116,6 +118,7 @@ function App() {
         {Object.entries(modes).map(([m, Icon]) => <button key={m} className={mode === m ? 'active' : ''} aria-pressed={mode === m}
           onClick={() => setMode(m)}><Icon size={15}/>{m}</button>)}
       </nav>
+      <ThemePicker/>
       <button onClick={() => commands.current?.showModal()}>Ctrl K</button>
       <a className="admin-entry" href="#admin">ADMIN</a>
     </header>

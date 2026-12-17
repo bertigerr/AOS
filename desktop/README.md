@@ -14,4 +14,8 @@ To add a menu entry after building, run `sh install-launcher.sh` from this direc
 
 The app starts `entity_adapters.desktop` over private pipes. It uses `AGENTOS_HOME` or `~/.agentos` and needs exclusive ownership. Stop any running service or terminal session first. A menu launch inherits the desktop environment, not shell-only API keys. No local chat server or browser is required.
 
+Choose `cyberpunk` (default), `iris-light` or `iris-dark` in the header or Admin → Appearance. Themes apply immediately and persist in local webview storage independently of workspace mode and draft settings.
+
+Private previews can change the displayed theme family name with `VITE_THEME_FAMILY=example npm run build -- --mode private`. This only changes labels, not stored preferences. Do not distribute private previews.
+
 Work, Personal and Focus are layouts of the same conversation. Work navigates recent CLI messages. Personal saves a local note in WebKit storage, separate from chat. Tasks are session-only. Ctrl+K switches layouts or opens Administration. Only appearance settings apply; other admin fields are local drafts, not provider configuration. Do not enter credentials there.

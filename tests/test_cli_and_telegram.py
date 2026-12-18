@@ -57,7 +57,7 @@ def test_cli_chat_pipe_mode_combines_prompt_and_stdin(tmp_path: Path) -> None:
     assert rc == 0
     assert stdout.getvalue().strip() == "ack: Review migration"
     assert ("[kernel: epoch=1 | ctx=1% | kv_hit=90% | running=none | provider=anthropic | "
-            "model=claude-sonnet-4-5 | auth=api_key | effort=provider_default]") in stderr.getvalue()
+            "model=claude-sonnet-4-5 | auth=api_key | effort=provider_default | date=") in stderr.getvalue()
     sent_body = llm.requests[0].messages[0].content
     assert "<stdin>\ndiff --git a/foo.py b/foo.py" in sent_body
 
@@ -288,3 +288,69 @@ def test_telegram_held_output_retries_only_unsent_chunks(tmp_path: Path) -> None
         assert delivered_chunks == ["A" * 3900, "B" * 500]
         assert rt2.db.get_meta("telegram_update_offset") == "201"
         assert rt2.db.get_meta("telegram_pending_reply") == ""
+
+
+def test_cli_repl_diff_review_and_soul_guard_on_approve_all(tmp_path: Path) -> None:
+    from entity.config import KernelConfig
+    from entity_adapters import reflect
+
+    home = tmp_path / "repl-diffs-home"
+    init_agentos_home(home)
+    cfg = KernelConfig.load(home)
+    # Seed a closed epoch so /reflect can run and stage diffs
+    (home / "logs/epochs/epoch_0001.jsonl").write_text(
+        json.dumps({"type": "epoch_meta", "epoch_id": 1, "reason": "session_rotate", "note": "done"}) + "\n"
+        + json.dumps({"type": "turn", "seq": 0, "message": {"role": "user", "content": "No work on Sundays"}}) + "\n",
+        encoding="utf-8",
+    )
+    (home / "eval-inbox.md").write_text("Allow concise SOUL wording update.\n", encoding="utf-8")
+
+    class ReflectScriptedLLM:
+        def complete(self, request: LLMRequest) -> LLMResponse:
+            payload = {
+                "summary": "Captured Sunday rule and SOUL tweak.",
+                "proposals": [
+                    {
+                        "target": "identity/USER.md",
+                        "category": "pilot_contract",
+                        "rationale": "Pilot requested no work on Sundays.",
+                        "evidence": ["epoch:1"],
+                        "new_content": "# Pilot\n- Never schedule work on Sundays.\n",
+                    },
+                    {
+                        "target": "identity/SOUL.md",
+                        "category": "pilot_contract",
+                        "rationale": "Pilot eval-inbox wording tweak.",
+                        "evidence": ["eval-inbox"],
+                        "new_content": "# SOUL\n- Concise and calm.\n",
+                    },
+                ],
+                "skill_candidates": [],
+            }
+            return LLMResponse(
+                json.dumps(payload),
+                (),
+                UsageStats.compute(input_tokens=100, cached_tokens=0, output_tokens=50, context_window_tokens=200_000),
+            )
+
+    inputs = deque(["/reflect", "/diffs", "/approve all", "/diffs", "/reject all", "/quit"])
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    rc = run_chat_cli(
+        home=str(home),
+        prompt_parts=[],
+        stdin=io.StringIO(""),
+        stdout=stdout,
+        stderr=stderr,
+        llm=ReflectScriptedLLM(),
+        input_fn=lambda _p: inputs.popleft(),
+    )
+    assert rc == 0
+    out = stdout.getvalue()
+    assert "Reflection summary: Captured Sunday rule" in out
+    assert "identity/USER.md" in out
+    assert "requires explicit /approve" in out
+    assert "Never schedule work on Sundays." in (home / "identity/USER.md").read_text(encoding="utf-8")
+    # SOUL.md must NOT have been applied by /approve all and was rejected afterwards.
+    assert "Concise and calm." not in (home / "identity/SOUL.md").read_text(encoding="utf-8")
+    assert reflect.list_diffs(cfg) == []

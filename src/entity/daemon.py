@@ -131,6 +131,8 @@ class KernelExtensions:
     tools: tuple[ToolExtension, ...] = ()
     reconcile: Callable[[KernelDB, dict[str, Any]], str] | None = None
     llm_factory: Callable[[RootConfig], LLMClient] | None = None
+    on_epoch_rotated: Callable[[KernelRuntime, RotationRecord], Any] | None = None
+    footer_fields: Callable[[KernelRuntime], tuple[str, ...]] | None = None
 
 class RuntimeBusyError(RuntimeError):
     """Raised when another live KernelRuntime already holds the exclusive AGENTOS_HOME lock."""
@@ -272,7 +274,9 @@ class KernelRuntime:
             self.db.repair_mirror()
             self.db.recover()
             self.run_id = 0
-            self.mmu = mmu or EpochMMU(config, db, scrubber=self.scrubber)
+            footer_cb = self.extensions.footer_fields
+            extra_footer = (lambda: footer_cb(self)) if footer_cb is not None else None
+            self.mmu = mmu or EpochMMU(config, db, scrubber=self.scrubber, extra_footer_fn=extra_footer)
             if not self.db.get_meta("memory_build") and memory.has_indexable_sources(config):
                 memory.reindex(config, self.db, self.scrubber)
             self.route = config.recipient()
@@ -359,6 +363,19 @@ class KernelRuntime:
             # Never let a disconnected or misbehaving UI listener disrupt a kernel turn.
             logging.getLogger(__name__).debug("Ignored event_sink error on %s", kind)
 
+    def _notify_epoch_rotated(self, rec: RotationRecord) -> None:
+        self._emit("epoch_rotated", closed_epoch_id=rec.closed_epoch_id, new_epoch_id=rec.new_epoch_id)
+        hook = self.extensions.on_epoch_rotated
+        if hook is None:
+            return
+        self._release_wal_before_io()
+        try:
+            hook(self, rec)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Post-rotation hook failed after epoch %s: %s", rec.closed_epoch_id, type(exc).__name__
+            )
+
     def complete(self, request: LLMRequest, task: str = "root", timeout: float = 120.0,
                  run: int = 0) -> LLMResponse:
         client = self.llm
@@ -378,8 +395,9 @@ class KernelRuntime:
                 run = db.start_run("probe")
             worker = db.conn.execute("SELECT max_cost_usd FROM proc_table WHERE pid=?", (task,)).fetchone()
             ceiling = meter.micros(worker[0]) if worker else None
+            budget_cfg = meter.policy(self.config.home)
             op = db.intent(run, "model", json.dumps(asdict(request), ensure_ascii=False), self.route, task)
-            meter.reserve(db, op, meter.policy(self.config.home), self.route, task_limit=ceiling)
+            meter.reserve(db, op, budget_cfg, self.route, task_limit=ceiling)
             try:
                 if task != "probe" and (db.get_meta("recipient") != self.route or self.mmu.recipient != self.route
                         or KernelConfig.load(self.config.home).recipient() != self.route):
@@ -407,8 +425,27 @@ class KernelRuntime:
                 meter.uncertain(db, op)
                 raise
             usage = result.usage
-            meter.settle(db, op, units=usage.input_tokens + usage.output_tokens if usage.reported else None,
-                         cached=usage.cached_tokens if usage.reported else None)
+            rate_micros = (
+                meter.estimate_token_micros(
+                    budget_cfg,
+                    model=self.config.root.model,
+                    provider=self.config.root.provider,
+                    input_tokens=usage.input_tokens,
+                    output_tokens=usage.output_tokens,
+                    cached_tokens=usage.cached_tokens,
+                    reasoning_tokens=usage.reasoning_tokens,
+                )
+                if usage.reported
+                else None
+            )
+            meter.settle(
+                db,
+                op,
+                units=usage.input_tokens + usage.output_tokens if usage.reported else None,
+                cached=usage.cached_tokens if usage.reported else None,
+                reasoning=usage.reasoning_tokens if usage.reported else None,
+                rate_micros=rate_micros,
+            )
             db.outcome(op, "responded", self.scrubber.scrub(result.text))
             if task == "probe":
                 db.finish_run(run, "completed", result.text)
@@ -488,7 +525,7 @@ class KernelRuntime:
                     note=self.scrubber.scrub(str(payload.get("note", "P0 hot-rotate"))),
                     reason="p0_hot_rotate", allow_emergency_clamp=True,
                 )
-                self._emit("epoch_rotated", closed_epoch_id=rec.closed_epoch_id, new_epoch_id=rec.new_epoch_id)
+                self._notify_epoch_rotated(rec)
                 notice = f"[P0 interrupt] Hot-rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}"
             else:
                 notice = f"[P0 interrupt] Processed {ev.event_type} from {ev.source}"
@@ -586,6 +623,8 @@ class KernelRuntime:
                     message = f"Error: {exc}"
                 elif isinstance(exc, LLMError) and str(exc).startswith("LLM HTTP "):
                     message = f"Error: {self.scrubber.scrub(str(exc))}. Check provider settings and entity diagnose."
+                elif isinstance(exc, LLMError) and str(exc).startswith("Model hit max_output_tokens"):
+                    message = f"Error: {self.scrubber.scrub(str(exc))}"
                 elif isinstance(exc, ValueError):
                     message = "Error: Check configuration and inputs with entity diagnose."
                 else:
@@ -612,7 +651,8 @@ class KernelRuntime:
             request = self.mmu.build_request(self.active_tools(), session_rotate_tool=SESSION_ROTATE_TOOL)
             # Estimate the entire envelope, including schemas. Not an invoice or a hard token cap.
             size = len(json.dumps(asdict(request), ensure_ascii=False).encode())
-            fits = (size + 2) // 3 + root.max_output_tokens <= root.context_window_tokens
+            output_reserve = min(root.max_output_tokens, max(1, root.context_window_tokens // 2))
+            fits = (size + 2) // 3 + output_reserve <= root.context_window_tokens
             trace.request(request, self.mmu.epoch_id, fits=fits, compacted=bool(attempt))
             if fits:
                 try:
@@ -665,7 +705,9 @@ class KernelRuntime:
             self.check_recipient()
             prior = self.db.event_entry(ev.id, "user")
             if not prior and self.mmu.input_event != ev.id:
-                self.mmu.check_idle_ttl_rollover()
+                idle_rec = self.mmu.check_idle_ttl_rollover()
+                if idle_rec is not None:
+                    self._notify_epoch_rotated(idle_rec)
             zone_c_checkpoint = len(self.mmu.zone_c)
             if ev.priority == 1:
                 combined_prompt = self.scrubber.scrub(str(data.get("text", ev.payload)))
@@ -698,7 +740,7 @@ class KernelRuntime:
                     tc.thought_signature,
                 ) for tc in resp.tool_calls)
                 if not calls and not last_clean and not cancel_ev.is_set():
-                    trace.record("empty_response_retry", step=_step)
+                    trace.record("empty_response_retry", step=_step, stop_reason=resp.stop_reason)
                     self._release_wal_before_io()
                     retry_resp = self._answer(trace)
                     if retry_resp is not None:
@@ -713,6 +755,17 @@ class KernelRuntime:
                 if self.owner == "cli:chat" and any(tc.name == "proc_spawn" for tc in calls):
                     raise LLMError("Start entity up before delegating work")
                 if not calls and not last_clean:
+                    if resp.stop_reason.upper() in {"MAX_TOKENS", "LENGTH"}:
+                        trace.record(
+                            "empty_response_max_tokens",
+                            step=_step,
+                            stop_reason=resp.stop_reason,
+                            reasoning_tokens=resp.usage.reasoning_tokens,
+                        )
+                        raise LLMError(
+                            f"Model hit max_output_tokens ({self.config.root.max_output_tokens}) "
+                            "before producing visible output; increase root.max_output_tokens or split the task."
+                        )
                     raise LLMError("Empty model response")
                 if last_clean:
                     last_substantive = last_clean
@@ -820,7 +873,6 @@ class KernelRuntime:
                         failures.pop(key, None)
                     if rot is not None:
                         rotated_to, reply_logged = rot.new_epoch_id, True
-                        self._emit("epoch_rotated", closed_epoch_id=rot.closed_epoch_id, new_epoch_id=rotated_to)
                         explicit_reply = self.scrubber.scrub(str(tc.arguments.get("reply") or "")).strip()
                         fallback = (
                             f"[Session rotated: epoch {rot.closed_epoch_id}->{rotated_to}: {rot.note}]"
@@ -828,6 +880,7 @@ class KernelRuntime:
                             else f"[Session rotated: epoch {rot.closed_epoch_id}->{rotated_to}]"
                         )
                         final_reply = last_clean or explicit_reply or last_substantive or fallback
+                        self._notify_epoch_rotated(rot)
                         break
                     step_results.append(tr)
                 if rotated_to is not None:
@@ -849,10 +902,11 @@ class KernelRuntime:
                                       event_id=ev.id)
                 sp = self.config.home / "global" / "state.md"
                 cur = sp.read_text(encoding="utf-8") if sp.is_file() else ""
-                rotated_to = self.mmu.rotate_epoch(
+                oom_rec = self.mmu.rotate_epoch(
                     cur, note="Emergency OOM fallback", reason="hard_oom_fallback", allow_emergency_clamp=True
-                ).new_epoch_id
-                self._emit("epoch_rotated", closed_epoch_id=ce, new_epoch_id=rotated_to)
+                )
+                rotated_to = oom_rec.new_epoch_id
+                self._notify_epoch_rotated(oom_rec)
                 reply_logged = True
             if not reply_logged:
                 self.db.append_ui_log(

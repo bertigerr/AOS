@@ -158,7 +158,7 @@ def run_sandboxed_skill(
             rel_entry = entrypoint.resolve().relative_to(workbench.root.resolve())
         sandbox_entry = f"/work/{rel_entry.as_posix()}"
         if entrypoint.suffix == ".py":
-            cmd = ["/usr/bin/python3", "-I", sandbox_entry, *args_list]
+            cmd = ["/usr/bin/python3", "-I", "-B", sandbox_entry, *args_list]
         else:
             cmd = ["/bin/bash", sandbox_entry, *args_list]
         argv = worker_command(cmd, work, env, socket=None)

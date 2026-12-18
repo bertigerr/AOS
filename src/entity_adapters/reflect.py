@@ -17,9 +17,9 @@ from typing import Any
 
 from entity import meter
 from entity.config import KernelConfig, WorkbenchManifest, atomic_write_text
-from entity.daemon import ContextDenied
+from entity.daemon import ContextDenied, KernelRuntime
 from entity.db import KernelDB, utc_now_iso
-from entity.mmu import MAX_GLOBAL_STATE_LINES
+from entity.mmu import MAX_GLOBAL_STATE_LINES, RotationRecord
 from entity.model import ChatMessage, LLMClient, LLMRequest, LLMResponse
 from entity.sandbox import (
     REDACTED,
@@ -30,7 +30,12 @@ from entity.sandbox import (
     safe_read_file,
 )
 from entity_adapters.http import HttpLLMClient
-from entity_adapters.operator import node_scrubber
+
+
+def _default_scrubber(cfg: KernelConfig) -> SecretScrubber:
+    from entity_adapters.operator import node_scrubber
+
+    return node_scrubber(cfg)
 
 DIFF_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _EPOCH_NUM_RE = re.compile(r"^epoch_(\d+)\.jsonl$")
@@ -178,8 +183,9 @@ def cold_complete(
         if db.get_meta("recipient") != route:
             raise ContextDenied("No local recipient grant. Inspect entity context")
         run_id = db.start_run(task)
+        budget_cfg = meter.policy(cfg.home)
         op = db.intent(run_id, "model", json.dumps(asdict(request), ensure_ascii=False), route, task)
-        meter.reserve(db, op, meter.policy(cfg.home), route)
+        meter.reserve(db, op, budget_cfg, route)
         try:
             if db.get_meta("recipient") != route or KernelConfig.load(cfg.home).recipient() != route:
                 raise ContextDenied("Recipient changed before dispatch")
@@ -196,11 +202,26 @@ def cold_complete(
             db.finish_run(run_id, "interrupted", "")
             raise
         usage = response.usage
+        rate_micros = (
+            meter.estimate_token_micros(
+                budget_cfg,
+                model=cfg.root.model,
+                provider=cfg.root.provider,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cached_tokens=usage.cached_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+            )
+            if usage.reported
+            else None
+        )
         meter.settle(
             db,
             op,
             units=usage.input_tokens + usage.output_tokens if usage.reported else None,
             cached=usage.cached_tokens if usage.reported else None,
+            reasoning=usage.reasoning_tokens if usage.reported else None,
+            rate_micros=rate_micros,
         )
         clean_text = scrubber.scrub(response.text)
         db.outcome(op, "responded", clean_text)
@@ -417,8 +438,14 @@ def complete_json_with_retry(
     try:
         return _parse_json_response(cleaned)
     except ValueError as first_err:
+        trunc_note = (
+            "Your previous response was truncated at max_output_tokens. Keep proposals minimal and compact.\n"
+            if response.stop_reason.upper() in {"MAX_TOKENS", "LENGTH"}
+            else ""
+        )
         repair_prompt = (
             "Your previous response could not be parsed as a valid JSON object.\n"
+            f"{trunc_note}"
             f"Parse error: {first_err}\n"
             "Return ONLY one valid, complete, minified JSON object matching the exact schema "
             "(no markdown fences, no commentary, keep content concise so it is not truncated).\n\n"
@@ -443,7 +470,7 @@ def run_reflection(
     scrubber: SecretScrubber | None = None,
 ) -> dict[str, Any]:
     """Run one cold LLM reflection over traces/epochs/eval-inbox and stage pending diffs."""
-    active_scrubber = scrubber or node_scrubber(cfg)
+    active_scrubber = scrubber or _default_scrubber(cfg)
     verbose_events = _read_verbose_summaries(cfg.home, active_scrubber, event_ids=events)
     closed_epochs = _read_closed_epochs(cfg.home, active_scrubber, limit=0 if events else max(0, epochs))
     eval_path = cfg.home / "eval-inbox.md"
@@ -660,7 +687,7 @@ def _record_identity_history(cfg: KernelConfig, target: str, text: str) -> None:
 
 
 def approve_diff(cfg: KernelConfig, diff_id: str, *, scrubber: SecretScrubber | None = None) -> dict[str, Any]:
-    active_scrubber = scrubber or node_scrubber(cfg)
+    active_scrubber = scrubber or _default_scrubber(cfg)
     path = _diff_path(cfg, diff_id)
     rec = _load_diff(cfg, diff_id)
     target = str(rec.get("target") or "").strip()
@@ -694,3 +721,100 @@ def reject_diff(cfg: KernelConfig, diff_id: str) -> dict[str, Any]:
     rec = _load_diff(cfg, diff_id)
     path.unlink()
     return {"rejected": True, "id": diff_id, "target": str(rec.get("target") or "")}
+
+
+def pending_diffs_footer(rt: KernelRuntime) -> tuple[str, ...]:
+    """Expose count of fresh pending reflection diffs in Zone C telemetry without mutating Zone A/B."""
+    try:
+        fresh = [item for item in list_diffs(rt.config) if not item.get("stale")]
+    except (OSError, ValueError, SandboxViolationError):
+        return ()
+    return (f"pending_diffs={len(fresh)}",) if fresh else ()
+
+
+def maybe_auto_reflect(rt: KernelRuntime, rec: RotationRecord) -> dict[str, Any] | None:
+    """Periodically stage cold reflection diffs after epoch rotations without ever auto-applying edits."""
+    every = rt.config.root.auto_reflect_every_epochs
+    if every <= 0 or rec.reason == "recipient":
+        return None
+    if any(not item.get("stale") for item in list_diffs(rt.config)):
+        return None
+    last_reflected = int(rt.db.get_meta("last_auto_reflect_epoch") or 0)
+    if rec.closed_epoch_id - last_reflected < every:
+        return None
+    report = run_reflection(
+        rt.config,
+        epochs=min(every, 5),
+        llm=rt.llm,
+        scrubber=rt.scrubber,
+    )
+    rt.db.set_meta("last_auto_reflect_epoch", str(rec.closed_epoch_id))
+    staged = report.get("staged_diffs") or []
+    if staged:
+        targets = ", ".join(str(item.get("target") or "") for item in staged[:6])
+        notice = (
+            f"[auto-reflect] Staged {len(staged)} pending diff(s) after epoch {rec.closed_epoch_id} "
+            f"({targets}). Review via /diffs, entity diff list, or UI before approving."
+        )
+        rt.db.append_ui_log(
+            sender="system_notice",
+            channel="kernel",
+            epoch_id=rec.new_epoch_id,
+            content=notice,
+        )
+    return report
+
+
+def tool_inspect_diffs(cfg: KernelConfig, args: dict[str, Any]) -> str:
+    """Read-only ROOT tool to inspect staged reflection diffs and present them to the Pilot."""
+    action = str(args.get("action") or "list").strip().lower()
+    if action == "list":
+        diffs = list_diffs(cfg)
+        return json.dumps(
+            {
+                "pending_diffs": diffs[:12],
+                "total": len(diffs),
+                "approval_note": (
+                    "Only the Pilot can approve or reject diffs via /approve <id>, "
+                    "entity diff approve <id>, or the UI."
+                ),
+            },
+            ensure_ascii=False,
+        )
+    if action == "show":
+        diff_id = str(args.get("diff_id") or "").strip()
+        if not diff_id:
+            raise ValueError("reflect_diffs action='show' requires diff_id")
+        rec = show_diff(cfg, diff_id)
+        return json.dumps(
+            {
+                "id": rec["id"],
+                "target": rec.get("target", ""),
+                "category": rec.get("category", ""),
+                "rationale": rec.get("rationale", ""),
+                "evidence": rec.get("evidence", []),
+                "stale": bool(rec.get("stale", False)),
+                "unified_diff": str(rec.get("unified_diff", ""))[:8000],
+            },
+            ensure_ascii=False,
+        )
+    raise ValueError("reflect_diffs action must be 'list' or 'show'")
+
+
+def tool_stage_reflection(rt: KernelRuntime, args: dict[str, Any]) -> str:
+    """Staging-only ROOT tool to run cold reflection and create pending diffs (never applies changes)."""
+    raw_epochs = args.get("epochs", 3)
+    epochs = max(1, min(int(raw_epochs or 3), 5))
+    report = run_reflection(rt.config, epochs=epochs, llm=rt.llm, scrubber=rt.scrubber)
+    return json.dumps(
+        {
+            "summary": report.get("summary", ""),
+            "staged_diffs": report.get("staged_diffs", []),
+            "skill_candidates": report.get("skill_candidates", []),
+            "approval_note": (
+                "Proposals are staged only. Ask the Pilot to review and approve via "
+                "/diffs, /approve <id>, entity diff approve <id>, or the UI."
+            ),
+        },
+        ensure_ascii=False,
+    )

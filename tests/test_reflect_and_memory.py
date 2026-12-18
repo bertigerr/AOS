@@ -236,3 +236,72 @@ def test_reflection_repairs_malformed_json_with_single_retry(
     report = reflect.run_reflection(cfg, epochs=1, llm=model)
     assert report["summary"] == "Recovered after malformed JSON."
     assert len(model.requests) == 2
+
+
+def test_auto_reflect_triggers_on_epoch_cadence_and_exposes_read_only_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _ = _setup_node_with_wb(tmp_path, monkeypatch)
+    kpath = home / "kernel.toml"
+    kpath.write_text(
+        kpath.read_text(encoding="utf-8") + "\n",
+        encoding="utf-8",
+    )
+    # Configure auto_reflect_every_epochs = 2 for fast cadence testing
+    kpath.write_text(
+        kpath.read_text(encoding="utf-8").replace(
+            "# auto_reflect_every_epochs = 3",
+            "auto_reflect_every_epochs = 2",
+        ),
+        encoding="utf-8",
+    )
+    rot1 = ToolCall("r1", "session_rotate", {"new_global_state_md": "# Global State\n- E1.\n", "note": "e1"})
+    rot2 = ToolCall("r2", "session_rotate", {"new_global_state_md": "# Global State\n- E2.\n", "note": "e2"})
+    reflect_json = json.dumps(
+        {
+            "summary": "Auto-reflect caught Pilot preference.",
+            "proposals": [
+                {
+                    "target": "identity/USER.md",
+                    "category": "pilot_contract",
+                    "rationale": "Always reply in concise bullets.",
+                    "evidence": ["epoch:1", "epoch:2"],
+                    "new_content": "# Pilot\n- Prefer concise bullets.\n",
+                }
+            ],
+            "skill_candidates": [],
+        }
+    )
+    inspect_call = ToolCall("d1", "reflect_diffs", {"action": "list"})
+    llm = _ScriptedLLM(
+        [
+            LLMResponse("Epoch 1 closed.", (rot1,), USAGE),
+            LLMResponse("Epoch 2 closed.", (rot2,), USAGE),
+            LLMResponse(reflect_json, (), USAGE),  # automatic cold reflection after epoch 2!
+            LLMResponse("", (inspect_call,), USAGE),
+            LLMResponse("I staged 1 rule update for your review.", (), USAGE),
+        ]
+    )
+    with open_runtime(home, llm=llm) as rt:
+        rt.handle_user_message("Finish topic 1")
+        assert reflect.list_diffs(rt.config) == []
+        assert "pending_diffs=" not in rt.mmu.format_telemetry_footer()
+
+        rt.handle_user_message("Finish topic 2")
+        diffs = reflect.list_diffs(rt.config)
+        assert len(diffs) == 1 and diffs[0]["target"] == "identity/USER.md"
+        # USER.md must remain unchanged until explicit Pilot approval
+        assert "Prefer concise bullets." not in (home / "identity/USER.md").read_text(encoding="utf-8")
+        # Zone C footer now advertises pending_diffs=1
+        assert "pending_diffs=1" in rt.mmu.format_telemetry_footer()
+        assert rt.db.get_meta("last_auto_reflect_epoch") == "2"
+
+        # ROOT can read pending diffs in-dialogue via reflect_diffs
+        turn3 = rt.handle_user_message("What updates do you suggest?")
+        assert "1 rule update" in turn3.reply_text
+        # Verify tool output included the staged diff and approval note
+        assert any(
+            tr.name == "reflect_diffs" and diffs[0]["id"] in tr.output and "Only the Pilot can approve" in tr.output
+            for msg in rt.mmu.zone_c
+            for tr in msg.tool_results
+        )

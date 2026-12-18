@@ -108,6 +108,8 @@ def test_model_cli_show_list_set_and_authorize(
                 "gemini",
                 "--window",
                 "1000000",
+                "--max-output",
+                "32768",
                 "--authorize",
                 "--home",
                 str(home),
@@ -122,6 +124,7 @@ def test_model_cli_show_list_set_and_authorize(
     assert switched["authorized"] is True
     assert switched["epoch"] == 2
     assert KernelConfig.load(home).root.model == "gemini-4-hydrogen"
+    assert KernelConfig.load(home).root.max_output_tokens == 32_768
 
 
 def test_bwrap_binds_user_local_harness_and_copies_git_ro_safely(

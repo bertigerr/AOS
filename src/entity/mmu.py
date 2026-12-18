@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+import tomllib
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from entity.config import KernelConfig, atomic_write_text, render_index_md
 from entity.db import KernelDB, utc_now_iso
@@ -73,9 +76,12 @@ class EpochMMU:
         self, config: KernelConfig, db: KernelDB, *,
         idle_tail_token_threshold: int = DEFAULT_IDLE_TAIL_TOKENS, now_fn: Any = time.time,
         scrubber: SecretScrubber | None = None,
+        extra_footer_fn: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         self.config, self.db = config, db
         self._scrubber = scrubber
+        self._extra_footer_fn = extra_footer_fn
+        self._tz: tzinfo = self._resolve_timezone()
         self.idle_tail_token_threshold, self._now_fn = idle_tail_token_threshold, now_fn
         self._active_snapshot_path = self.config.home / "runtime" / "active_epoch.json"
         self.epoch_id = self.db.current_epoch_id()
@@ -188,17 +194,34 @@ class EpochMMU:
         self.measured_tail_tokens, self.hot_rotate_requested = 0, False
         self._persist_active_epoch()
 
+    def _resolve_timezone(self) -> tzinfo:
+        cfg_path = self.config.home / "kernel.toml"
+        if cfg_path.is_file() and not cfg_path.is_symlink():
+            try:
+                budget = tomllib.loads(cfg_path.read_text(encoding="utf-8")).get("budget")
+                if isinstance(budget, dict) and isinstance(budget.get("timezone"), str) and budget["timezone"].strip():
+                    return ZoneInfo(budget["timezone"].strip())
+            except (OSError, ValueError, ZoneInfoNotFoundError):
+                pass
+        return datetime.now().astimezone().tzinfo or UTC
+
     def format_telemetry_footer(self) -> str:
         running = ",".join(self.db.running_process_summaries()) or "none"
         root = self.config.root
         auth = "chatgpt_plan" if root.provider == "chatgpt" else "api_key"
         hit = "N/A" if self.last_kv_hit_pct is None else f"{self.last_kv_hit_pct:g}%"
+        local_date = datetime.fromtimestamp(float(self._now_fn()), tz=self._tz).strftime("%Y-%m-%d(%a)")
         parts = [
-            f"epoch={self.epoch_id}", f"ctx={self.last_ctx_pct:.0f}%", f"kv_hit={hit}", f"running={running}",
-            f"provider={root.provider}", f"model={root.model}", f"auth={auth}", "effort=provider_default",
+            f"epoch={self.epoch_id}", f"ctx={self.last_ctx_pct:.0f}%", f"kv_hit={hit}",
+            f"running={running}", f"provider={root.provider}", f"model={root.model}", f"auth={auth}",
+            "effort=provider_default", f"date={local_date}",
         ]
         if self.last_reasoning_tokens is not None:
             parts.append(f"reasoning_tokens={self.last_reasoning_tokens}")
+        if self._extra_footer_fn is not None:
+            for item in self._extra_footer_fn():
+                if item and isinstance(item, str):
+                    parts.append(item)
         if self.hard_oom_active:
             parts.append("notice=HARD_OOM_ROTATE_NOW")
         elif self.soft_rotate_due:

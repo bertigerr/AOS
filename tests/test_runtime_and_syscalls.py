@@ -272,3 +272,31 @@ def test_empty_model_response_retries_once_and_session_rotate_keeps_substantive_
         assert len(llm.requests) == 3
     finally:
         rt.close()
+
+
+def test_thinking_max_tokens_empty_response_surfaces_clear_diagnostic(tmp_path: Path) -> None:
+    home, _ = _setup_node_with_workbench(tmp_path)
+    cfg = KernelConfig.load(home)
+    db = KernelDB(home / "runtime" / "kernel.sqlite", ui_log_jsonl_path=home / "logs" / "ui_log.jsonl")
+    usage = UsageStats.compute(
+        input_tokens=2_000,
+        cached_tokens=1_000,
+        output_tokens=0,
+        reasoning_tokens=16_384,
+        context_window_tokens=200_000,
+    )
+    llm = ScriptedLLM(
+        [
+            LLMResponse(text="", tool_calls=(), usage=usage, stop_reason="MAX_TOKENS"),
+            LLMResponse(text="", tool_calls=(), usage=usage, stop_reason="MAX_TOKENS"),
+        ]
+    )
+    rt = KernelRuntime(cfg, db, llm)
+    try:
+        from entity.model import LLMError
+
+        with pytest.raises(LLMError, match="Model hit max_output_tokens"):
+            rt.handle_user_message("Generate 600-line module")
+        assert len(llm.requests) == 2
+    finally:
+        rt.close()

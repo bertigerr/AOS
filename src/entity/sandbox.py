@@ -248,6 +248,7 @@ def build_sanitized_env(scratch_home: Path, *, environ: Mapping[str, str] | None
         if k.startswith("LC_") and not any(m in k.upper() for m in SENSITIVE_ENV_TOKENS):
             clean.setdefault(k, v)
     clean["HOME"] = str(scratch_home)
+    clean["PYTHONDONTWRITEBYTECODE"] = "1"
     clean.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     return clean
 
@@ -402,13 +403,21 @@ def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: 
     binary = shutil.which("bwrap")
     if not binary:
         raise SandboxViolationError("bwrap unavailable, refusing to fall back to the host.")
-    args = [binary, "--die-with-parent", "--unshare-all", "--new-session", "--dev", "/dev", "--proc", "/proc",
-            "--tmpfs", "/scratch", "--dir", "/worker"]
+    args = [
+        binary, "--die-with-parent", "--unshare-all", "--new-session", "--dev", "/dev", "--proc", "/proc",
+        "--tmpfs", "/scratch", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp", "--dir", "/worker",  # noqa: S108
+    ]
     for path in _BWRAP_SYSTEM_ROOTS:
         if Path(path).exists():
             args.extend(["--ro-bind", path, path])
     args.extend(["--bind" if socket else "--ro-bind", str(work), "/work", "--chdir", "/work"])
-    env.update(HOME="/worker", TMPDIR="/scratch", PATH="/usr/local/bin:/usr/bin:/bin", WORKBENCH_RUNTIME="/scratch")
+    env.update(
+        HOME="/worker",
+        TMPDIR="/scratch",
+        PATH="/usr/local/bin:/usr/bin:/bin",
+        WORKBENCH_RUNTIME="/scratch",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
     effective_argv = list(argv)
     if effective_argv:
         mapped_cmd, extra_binds = resolve_bwrap_executable(effective_argv[0])
@@ -424,7 +433,7 @@ def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: 
         args.extend(["--ro-bind", str(socket), "/broker.sock", "--ro-bind", str(Path(__file__).parent), "/opt/entity"])
         launcher = work.parent / "entity-ctl"
         if not launcher.exists():
-            launcher.write_text("#!/bin/sh\nexec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0,\"/opt\"); "
+            launcher.write_text("#!/bin/sh\nexec /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0,\"/opt\"); "
                                 "from entity.ctl import main; sys.exit(main())' \"$@\"\n")
             launcher.chmod(0o500)
         args.extend(["--ro-bind", str(launcher), "/opt/bin/entity-ctl"])

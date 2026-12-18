@@ -178,6 +178,72 @@ def test_strict_root_dispatch_no_write_lock_and_uncertain_debit(tmp_path: Path) 
         assert meter.summary(rt.db.conn, meter.policy(rt.config.home))["held_micros"] == 80
 
 
+def test_reasoning_tokens_and_rate_table_metering_and_daily_cap(tmp_path: Path) -> None:
+    home = init_agentos_home(tmp_path / "rate-node").home
+    kpath = home / "kernel.toml"
+    kpath.write_text(
+        kpath.read_text(encoding="utf-8")
+        .replace('provider = "anthropic"', 'provider = "gemini"')
+        .replace('model = "claude-sonnet-4-5"', 'model = "gemini-4-hydrogen-medium"')
+        .replace('price = "unknown"', 'price = "rate"\ndaily_micros = 30000')
+        + '\n[budget.rates."gemini-4-hydrogen-medium"]\n'
+        + "in_micros_per_1m = 1250000\ncached_micros_per_1m = 312500\n"
+        + "out_micros_per_1m = 10000000\nreasoning_micros_per_1m = 10000000\n",
+        encoding="utf-8",
+    )
+    # 1000 uncached in (1250) + 4000 cached (1250) + 500 out (5000) + 2000 reasoning (20000) = 27500 micros.
+    usage = UsageStats.compute(
+        input_tokens=5_000,
+        cached_tokens=4_000,
+        output_tokens=500,
+        reasoning_tokens=2_000,
+        context_window_tokens=1_000_000,
+    )
+    # Verify OpenAI vs Gemini reasoning billing semantics directly:
+    rate_cfg = meter.policy(home)
+    assert (
+        meter.estimate_token_micros(
+            rate_cfg,
+            model="gemini-4-hydrogen-medium",
+            provider="gemini",
+            input_tokens=5_000,
+            output_tokens=500,
+            cached_tokens=4_000,
+            reasoning_tokens=2_000,
+        )
+        == 27_500
+    )
+    assert (
+        meter.estimate_token_micros(
+            rate_cfg,
+            model="gemini-4-hydrogen-medium",
+            provider="openai_compat",
+            input_tokens=5_000,
+            output_tokens=2_500,
+            cached_tokens=4_000,
+            reasoning_tokens=2_000,
+        )
+        == 27_500
+    )
+
+    llm = _ScriptedLLM([LLMResponse("first", (), usage), LLMResponse("second", (), usage)])
+    with KernelRuntime.open(home, llm=llm) as rt:
+        rt.handle_user_message("turn 1")
+        row = rt.db.conn.execute("SELECT actual, price, state, units, cached, reasoning FROM charges").fetchone()
+        assert tuple(row) == (27_500, "rate", "settled", 5_500, 4_000, 2_000)
+        snap = meter.summary(rt.db.conn, meter.policy(home))
+        assert snap["confirmed_micros"] == 27_500
+        assert snap["remaining_micros"] == 2_500
+        assert snap["tokens_today"] == {"units": 5_500, "cached": 4_000, "reasoning": 2_000}
+
+        # Turn 2 pushes confirmed_micros to 55_000 > daily_micros (30_000); turn 3 must be blocked.
+        rt.handle_user_message("turn 2")
+        with pytest.raises(meter.BudgetError, match="Budget exhausted"):
+            rt.handle_user_message("turn 3")
+        levels = [r[0] for r in rt.db.conn.execute("SELECT level FROM budget_alerts ORDER BY level")]
+        assert 80 in levels and 100 in levels
+
+
 def test_two_probe_receipts_have_distinct_ids_and_no_private_input(tmp_path: Path) -> None:
     home = init_agentos_home(tmp_path / "home").home
     llm = _ScriptedLLM([LLMResponse("ok", (), USAGE)] * 2)

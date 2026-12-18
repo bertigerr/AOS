@@ -98,6 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     mod_set.add_argument("--provider", choices=("anthropic", "openai_compat", "gemini"), default="")
     mod_set.add_argument("--base-url", default=None, help="Optional provider/gateway base URL")
     mod_set.add_argument("--window", type=int, default=0, help="Optional context_window_tokens override")
+    mod_set.add_argument("--max-output", type=int, default=0, help="Optional max_output_tokens override")
     mod_set.add_argument(
         "--authorize",
         action="store_true",
@@ -331,6 +332,85 @@ def run_chat_cli(
             except (OSError, ValueError, sqlite3.Error) as exc:
                 stderr.write(f"Cannot save bug report: {exc}\n")
 
+    def handle_reflect_slash(
+        cfg_obj: KernelConfig, command: str, line: str, *, active_llm: LLMClient | None = None
+    ) -> bool:
+        from entity_adapters import reflect
+
+        try:
+            if command == "/diffs":
+                diffs = reflect.list_diffs(cfg_obj)
+                if not diffs:
+                    stdout.write("No pending reflection diffs.\n")
+                    return True
+                for item in diffs:
+                    stale_tag = " [STALE]" if item.get("stale") else ""
+                    stdout.write(
+                        f"- {item['id']}: {item['target']} ({item['category']}){stale_tag} — "
+                        f"{item['rationale'][:120]}\n"
+                    )
+                stdout.write("Use /diff <id>, /approve <id|all>, or /reject <id|all>.\n")
+                return True
+            if command.startswith("/diff "):
+                diff_id = line.split(None, 1)[1].strip()
+                rec = reflect.show_diff(cfg_obj, diff_id)
+                stdout.write(
+                    f"Diff {rec['id']} -> {rec.get('target', '')} (stale={bool(rec.get('stale'))})\n"
+                    f"Rationale: {rec.get('rationale', '')}\n{rec.get('unified_diff', '')}\n"
+                )
+                return True
+            if command.startswith("/approve "):
+                arg = line.split(None, 1)[1].strip()
+                if arg == "all":
+                    diffs = reflect.list_diffs(cfg_obj)
+                    applied = 0
+                    for item in diffs:
+                        if item.get("stale"):
+                            stdout.write(f"Skipped stale diff {item['id']} ({item['target']})\n")
+                            continue
+                        if item.get("target") == "identity/SOUL.md":
+                            stdout.write(
+                                f"Skipped {item['id']} (identity/SOUL.md requires explicit /approve {item['id']})\n"
+                            )
+                            continue
+                        res = reflect.approve_diff(cfg_obj, str(item["id"]))
+                        stdout.write(f"Approved {res['id']} -> {res['target']}\n")
+                        applied += 1
+                    if not applied:
+                        stdout.write("No eligible pending diffs approved.\n")
+                else:
+                    res = reflect.approve_diff(cfg_obj, arg)
+                    stdout.write(f"Approved {res['id']} -> {res['target']}\n")
+                return True
+            if command.startswith("/reject "):
+                arg = line.split(None, 1)[1].strip()
+                if arg == "all":
+                    diffs = reflect.list_diffs(cfg_obj)
+                    for item in diffs:
+                        res = reflect.reject_diff(cfg_obj, str(item["id"]))
+                        stdout.write(f"Rejected {res['id']} ({res['target']})\n")
+                    if not diffs:
+                        stdout.write("No pending reflection diffs.\n")
+                else:
+                    res = reflect.reject_diff(cfg_obj, arg)
+                    stdout.write(f"Rejected {res['id']} ({res['target']})\n")
+                return True
+            if command == "/reflect":
+                report = reflect.run_reflection(cfg_obj, epochs=3, llm=active_llm)
+                staged = report.get("staged_diffs") or []
+                stdout.write(f"Reflection summary: {report.get('summary', '')}\n")
+                if staged:
+                    for item in staged:
+                        stdout.write(f"- {item['id']}: {item['target']} — {item['rationale'][:120]}\n")
+                    stdout.write("Use /diff <id>, /approve <id|all>, or /reject <id|all>.\n")
+                else:
+                    stdout.write("No new diffs staged.\n")
+                return True
+        except (OSError, ValueError, FileNotFoundError, LLMError) as exc:
+            stderr.write(f"Error: {exc}\n")
+            return True
+        return False
+
     def report_event(eid: int) -> None:
         stderr.write(f"[event_id={eid}]\n")
 
@@ -355,6 +435,8 @@ def run_chat_cli(
                         request(cfg, "status", {}, stdout)
                     elif command == "/rotate" or command.startswith("/rotate "):
                         request(cfg, "hot_rotate", {"note": line.removeprefix("/rotate").strip()}, stdout)
+                    elif handle_reflect_slash(cfg, command, line):
+                        continue
                     elif line:
                         request(cfg, "message", {"text": line}, stdout, trace=trace)
         stderr.write(f"Error: {exc}\n")
@@ -382,7 +464,8 @@ def run_chat_cli(
         if rt.config.root.chatgpt_session:
             stdout.write("Using ChatGPT plan · Manage usage: https://chatgpt.com/settings/usage\n")
         stdout.write(
-            f"AgentOS ROOT REPL · model={rt.config.root.model} — /settings, /model, /status, /bug, /rotate, /quit\n"
+            f"AgentOS ROOT REPL · model={rt.config.root.model} — "
+            "/settings, /model, /diffs, /reflect, /status, /bug, /rotate, /quit\n"
         )
         while True:
             try:
@@ -430,6 +513,11 @@ def run_chat_cli(
                 for notice in rt.process_p0_interrupts():
                     stdout.write(f"{notice}\n")
                 continue
+            if handle_reflect_slash(rt.config, command, line, active_llm=rt.llm):
+                continue
+            from entity_adapters import reflect as _reflect
+
+            before_diffs = {item["id"] for item in _reflect.list_diffs(rt.config)}
             try:
                 turn = rt.handle_user_message(line, channel="cli", on_enqueue=trace)
             except KeyboardInterrupt:
@@ -439,7 +527,14 @@ def run_chat_cli(
             except (LLMError, ValueError) as exc:
                 stderr.write(f"Error: {exc}\n")
                 continue
-            stdout.write(f"\n{turn.reply_text}\n{rt.mmu.format_telemetry_footer()}\n\n")
+            stdout.write(f"\n{turn.reply_text}\n{rt.mmu.format_telemetry_footer()}\n")
+            after_diffs = [item for item in _reflect.list_diffs(rt.config) if item["id"] not in before_diffs]
+            if after_diffs:
+                stdout.write(
+                    f"[auto-reflect: {len(after_diffs)} new pending diff(s) ready — "
+                    "use /diffs, /diff <id>, /approve <id>, or /reject <id>]\n"
+                )
+            stdout.write("\n")
 
 def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) -> int:
     try:
@@ -973,7 +1068,9 @@ def _cmd_model(args: argparse.Namespace, *, stdout: TextIO) -> int:
                     "model": cfg.root.model,
                     "base_url": cfg.root.base_url,
                     "context_window_tokens": cfg.root.context_window_tokens,
+                    "max_output_tokens": cfg.root.max_output_tokens,
                     "rotate_soft_tokens": cfg.root.rotate_soft_tokens,
+                    "auto_reflect_every_epochs": cfg.root.auto_reflect_every_epochs,
                     "context": report.get("context", ""),
                 },
                 ensure_ascii=False,
@@ -1025,6 +1122,8 @@ def _cmd_model(args: argparse.Namespace, *, stdout: TextIO) -> int:
                 updates["base_url"] = str(args.base_url).strip().rstrip("/")
             if args.window > 0:
                 updates["context_window_tokens"] = int(args.window)
+            if getattr(args, "max_output", 0) > 0:
+                updates["max_output_tokens"] = int(args.max_output)
             updated_toml = edit_root_settings(cfg.home, original, updates)
             atomic_write_text(cfg_path, updated_toml, mode=0o600)
         finally:

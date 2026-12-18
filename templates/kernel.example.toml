@@ -15,10 +15,12 @@ base_url = ""
 model = "claude-sonnet-4-5"
 api_key_ref = "env://AGENTOS_ROOT_API_KEY"
 context_window_tokens = 200000
-max_output_tokens = 4096
+max_output_tokens = 16384
 cache_ttl_minutes = 60
 rotate_soft_pct = 65
 rotate_hard_oom_pct = 90
+# rotate_soft_tokens = 120000
+# auto_reflect_every_epochs = 3
 ui_tail_messages = 8
 
 [supervisor]

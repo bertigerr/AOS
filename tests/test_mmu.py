@@ -43,7 +43,7 @@ def test_zones_a_and_b_are_byte_for_byte_immutable_across_turns_and_reloads(tmp_
         # Turn 1
         mmu.append_user_turn("Inspect node status")
         engine = "provider=anthropic | model=claude-sonnet-4-5 | auth=api_key | effort=provider_default"
-        assert f"[kernel: epoch=1 | ctx=0% | kv_hit=N/A | running=none | {engine}]" in mmu.zone_c[-1].content
+        assert f"[kernel: epoch=1 | ctx=0% | kv_hit=N/A | running=none | {engine} | date=" in mmu.zone_c[-1].content
         mmu.append_assistant_turn(
             "Node healthy.",
             (),
@@ -66,7 +66,7 @@ def test_zones_a_and_b_are_byte_for_byte_immutable_across_turns_and_reloads(tmp_
         req = mmu.build_request((BASH_SPEC, ROTATE_SPEC), session_rotate_tool=ROTATE_SPEC)
         assert req.zone_a.encode("utf-8") == zone_a_initial
         assert req.zone_b.encode("utf-8") == zone_b_initial
-        assert f"[kernel: epoch=1 | ctx=5% | kv_hit=94% | running=none | {engine}]" in req.messages[-1].content
+        assert f"[kernel: epoch=1 | ctx=5% | kv_hit=94% | running=none | {engine} | date=" in req.messages[-1].content
 
         # Reloading EpochMMU in a new CLI invocation restores the exact frozen prefix
         mmu_reloaded = EpochMMU(cfg, db)
@@ -242,5 +242,29 @@ def test_adaptive_token_cap_on_large_window_and_daily_idle_state_refresh(tmp_pat
         state_md = (home / "global" / "state.md").read_text(encoding="utf-8")
         assert "- Node initialized." not in state_md
         assert "soy wax inventory" in state_md
+    finally:
+        db.close()
+
+
+def test_footer_injects_timezone_date_without_mutating_zones_a_or_b(tmp_path: Path) -> None:
+    home = tmp_path / "tz-home"
+    init_agentos_home(home)
+    kpath = home / "kernel.toml"
+    kpath.write_text(
+        kpath.read_text(encoding="utf-8").replace('timezone = "UTC"', 'timezone = "Europe/Madrid"'),
+        encoding="utf-8",
+    )
+    # 2026-12-18 12:00:00 UTC is Friday in Europe/Madrid.
+    clock = [1797595200.0]
+    cfg = KernelConfig.load(home)
+    db = KernelDB(home / "runtime" / "kernel.sqlite", ui_log_jsonl_path=home / "logs" / "ui_log.jsonl")
+    mmu = EpochMMU(cfg, db, now_fn=lambda: clock[0], extra_footer_fn=lambda: ("pending_diffs=2",))
+    try:
+        za_before, zb_before = mmu.zone_a, mmu.zone_b
+        mmu.append_user_turn("What day is today?")
+        footer = mmu.format_telemetry_footer()
+        assert "date=2026-12-18(Fri)" in footer
+        assert "pending_diffs=2" in footer
+        assert mmu.zone_a == za_before and mmu.zone_b == zb_before
     finally:
         db.close()

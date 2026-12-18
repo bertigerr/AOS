@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS operations (
 CREATE TABLE IF NOT EXISTS charges (
     op INTEGER PRIMARY KEY REFERENCES operations(id), window TEXT NOT NULL, task TEXT NOT NULL, executor TEXT NOT NULL,
     price TEXT NOT NULL, held INTEGER NOT NULL, actual INTEGER, state TEXT NOT NULL, receipt TEXT UNIQUE,
-    units INTEGER, cached INTEGER, unit TEXT
+    units INTEGER, cached INTEGER, reasoning INTEGER, unit TEXT
 );
 CREATE INDEX IF NOT EXISTS charges_day ON charges(window);
 CREATE INDEX IF NOT EXISTS charges_task ON charges(task);
@@ -174,6 +174,9 @@ class KernelDB:
             self.conn.execute("ALTER TABLE proc_table ADD COLUMN target TEXT NOT NULL DEFAULT 'cli'")
         if "result_body" not in columns:
             self.conn.execute("ALTER TABLE proc_table ADD COLUMN result_body TEXT")
+        charge_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(charges)")}
+        if "reasoning" not in charge_cols:
+            self.conn.execute("ALTER TABLE charges ADD COLUMN reasoning INTEGER")
         self.conn.execute("INSERT OR IGNORE INTO kernel_meta(key, value) VALUES (?, ?)", ("current_epoch_id", "1"))
         self.conn.execute("INSERT OR IGNORE INTO kernel_meta VALUES('node_nonce',?)", (os.urandom(24).hex(),))
         self.conn.commit()

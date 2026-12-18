@@ -181,14 +181,16 @@ def test_root_skill_run_sandboxed_bwrap_contract_and_fail_closed(
     ) -> tuple[int, str]:
         seen_argv.append(list(argv))
         assert "--unshare-all" in argv and "--ro-bind" in argv
+        assert "--tmpfs" in argv and "/tmp" in argv and "/var/tmp" in argv  # noqa: S108
+        assert env.get("PYTHONDONTWRITEBYTECODE") == "1"
         assert not (cwd / ".creds").exists()
         assert "SERVICE_TOKEN" not in env
         sep = argv.index("--")
         inner = argv[sep + 1 :]
-        assert inner[0] == "/usr/bin/python3" and inner[1] == "-I"
-        script_rel = inner[2].removeprefix("/work/")
+        assert inner[0] == "/usr/bin/python3" and inner[1] == "-I" and inner[2] == "-B"
+        script_rel = inner[3].removeprefix("/work/")
         proc = subprocess.run(
-            [sys.executable, "-I", str(cwd / script_rel), *inner[3:]],
+            [sys.executable, "-I", "-B", str(cwd / script_rel), *inner[4:]],
             cwd=cwd,
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
             capture_output=True,
@@ -315,9 +317,10 @@ def test_skill_distill_show_test_approve_reject_and_quarantine_cycle(
         assert "--unshare-all" in argv and not (cwd / ".creds").exists()
         sep = argv.index("--")
         inner = argv[sep + 1 :]
-        script_rel = inner[2].removeprefix("/work/")
+        assert inner[0] == "/usr/bin/python3" and inner[1] == "-I" and inner[2] == "-B"
+        script_rel = inner[3].removeprefix("/work/")
         proc = subprocess.run(
-            [sys.executable, "-I", str(cwd / script_rel), *inner[3:]],
+            [sys.executable, "-I", "-B", str(cwd / script_rel), *inner[4:]],
             cwd=cwd,
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
             capture_output=True,

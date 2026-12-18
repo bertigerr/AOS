@@ -10,7 +10,7 @@ from entity.daemon import KernelExtensions, KernelRuntime, ToolExtension, _spec
 from entity.db import KernelDB
 from entity.model import LLMClient, ToolSpec
 from entity.sandbox import REDACTED
-from entity_adapters import pilot_log, telegram, web_search
+from entity_adapters import pilot_log, reflect, telegram, web_search
 from entity_adapters.http import HttpLLMClient
 
 PILOT_LOG_APPEND_TOOL = _spec(
@@ -33,6 +33,19 @@ PILOT_LOG_SEARCH_TOOL = _spec(
         "limit": "integer",
         "offset": "integer",
     },
+)
+REFLECT_DIFFS_TOOL = _spec(
+    "reflect_diffs",
+    "Read-only view of pending self-reflection rule/memory proposals in runtime/staging/diffs. "
+    "Use when pending_diffs>0 in the kernel footer or when the Pilot asks to review proposed updates. "
+    "Never applies changes directly; present clear summaries so the Pilot can approve or reject.",
+    {"action": "string", "diff_id": "string"},
+)
+REFLECT_RUN_TOOL = _spec(
+    "reflect_run",
+    "Run offline reflection over recent closed epochs to stage pending memory/rule diff proposals "
+    "(staging-only; never mutates SOUL.md, USER.md, or state files directly).",
+    {"epochs": "integer"},
 )
 
 
@@ -78,6 +91,14 @@ def _pilot_log_search_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
     return pilot_log.tool_search(rt.config.home, args)
 
 
+def _reflect_diffs_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
+    return reflect.tool_inspect_diffs(rt.config, args)
+
+
+def _reflect_run_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
+    return reflect.tool_stage_reflection(rt, args)
+
+
 def _telegram_reconcile(db: KernelDB, payload: dict[str, Any]) -> str:
     telegram.decide(
         db,
@@ -112,9 +133,23 @@ def default_extensions() -> KernelExtensions:
                 handler=_pilot_log_search_handler,
                 max_output_chars=16000,
             ),
+            ToolExtension(
+                name="reflect_diffs",
+                spec_fn=lambda _rt: REFLECT_DIFFS_TOOL,
+                handler=_reflect_diffs_handler,
+                max_output_chars=12000,
+            ),
+            ToolExtension(
+                name="reflect_run",
+                spec_fn=lambda _rt: REFLECT_RUN_TOOL,
+                handler=_reflect_run_handler,
+                max_output_chars=12000,
+            ),
         ),
         reconcile=_telegram_reconcile,
         llm_factory=HttpLLMClient,
+        on_epoch_rotated=reflect.maybe_auto_reflect,
+        footer_fields=reflect.pending_diffs_footer,
     )
 
 

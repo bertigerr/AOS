@@ -47,13 +47,14 @@ class RootConfig:
     model: str = "claude-sonnet-4-5"
     api_key_ref: str = "env://AGENTOS_ROOT_API_KEY"
     context_window_tokens: int = 200_000
-    max_output_tokens: int = 4096
+    max_output_tokens: int = 16_384
     cache_ttl_minutes: int = 60
     rotate_soft_pct: int = 65
     rotate_hard_oom_pct: int = 90
     ui_tail_messages: int = 8
     chatgpt_session: Path | None = None
     rotate_soft_tokens: int = 120_000
+    auto_reflect_every_epochs: int = 3
 
 @dataclass(frozen=True, slots=True)
 class SupervisorConfig:
@@ -199,6 +200,12 @@ class KernelConfig:
         soft_tokens = int(root_tb.get("rotate_soft_tokens", 120_000))
         if soft_tokens < 0:
             raise ValueError(f"Invalid rotate_soft_tokens={soft_tokens}; expected >= 0")
+        auto_reflect_every = int(root_tb.get("auto_reflect_every_epochs", 3))
+        if auto_reflect_every < 0:
+            raise ValueError(f"Invalid auto_reflect_every_epochs={auto_reflect_every}; expected >= 0")
+        max_output = int(root_tb.get("max_output_tokens", 16_384))
+        if max_output < 1:
+            raise ValueError(f"Invalid max_output_tokens={max_output}; expected >= 1")
         ctx_win, ui_tail = int(root_tb.get("context_window_tokens", 200_000)), int(root_tb.get("ui_tail_messages", 8))
         if any(int(sup_tb.get(name, 1)) < 1 for name in ("max_concurrent_workers", "max_spawn_depth")):
             raise ValueError("Worker limits must be positive")
@@ -256,8 +263,8 @@ class KernelConfig:
             root=RootConfig(
                 provider, str(root_tb.get("base_url", "")).rstrip("/"), str(root_tb.get("model", "claude-sonnet-4-5")),
                 "" if session else str(root_tb.get("api_key_ref", "env://AGENTOS_ROOT_API_KEY")), ctx_win,
-                int(root_tb.get("max_output_tokens", 4096)), int(root_tb.get("cache_ttl_minutes", 60)),
-                soft_pct, hard_pct, ui_tail, session, soft_tokens,
+                max_output, int(root_tb.get("cache_ttl_minutes", 60)),
+                soft_pct, hard_pct, ui_tail, session, soft_tokens, auto_reflect_every,
             ),
             supervisor=SupervisorConfig(int(sup_tb.get("max_concurrent_workers", 5)),
                                         int(sup_tb.get("max_spawn_depth", 1))),

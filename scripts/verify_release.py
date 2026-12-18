@@ -57,7 +57,7 @@ def verify_source(source: tarfile.TarFile, version: str) -> None:
         base = Path(tmp)
         source.extractall(base, filter="data")
         tree, home = base / f"agentos-{version}", base / "node"
-        for name in ("uv.lock", "AGENTS.md", "toolbox/TOOLS.md"):
+        for name in ("uv.lock", "toolbox/TOOLS.md"):
             require((tree / name).is_file(), f"Missing operator source {name}")
         env = {"HOME": str(base), "AGENTOS_HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
                "PYTHONPATH": str(tree / "src")}

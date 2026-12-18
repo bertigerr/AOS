@@ -1,19 +1,20 @@
-# AgentOS (`entity`) — 1.2.0
+# AgentOS (`entity`) — 1.2.1
 
 [Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [Desktop App](desktop/README.md) · [UI API](docs/UI_API.md) · [Tools & Skills](toolbox/TOOLS.md) · [Operations](docs/OPERATIONS.md) · [Workers](docs/WORKERS.md) · [Releasing](docs/RELEASING.md)
 
-**A self-contained, zero-dependency local runtime for a long-lived AI assistant (`entity`) — built on SQLite WAL, immutable KV-cache epochs, Linux `bwrap` sandboxing, and mountable workbenches.**
+**AgentOS runs a personal AI assistant on Linux or WSL2. It keeps a searchable project history on your machine and turns recurring tasks into Python scripts you can review and reuse.**
 
-Install once and use immediately via Terminal, native Desktop app, local HTTP+SSE UI API, or Telegram — connected to your **ChatGPT plan** (no API key required) or OpenAI, Anthropic, and Gemini APIs. Conversation history, memory, identity, and credentials stay local (`~/.agentos`), while personal or private company folders attach cleanly as isolated **workbenches**.
+- **Pick up where you left off.** Ask “Why did we choose CSV for the Atlas export?” Entity can search past conversations, project notes and your decision journal (`PILOT LOG`) across sessions.
+- **Automate a routine.** Attach a project folder as a *workbench* and use `entity skill distill` to generate a Python *skill* from a goal or past task. Review and test it before approval. Running the skill directly through the [UI API](docs/UI_API.md#action-cards-reflection-diffs--skills) needs no model call. Invoking it through chat still uses model tokens.
+- **Bring your tools.** The optional [AOS Workstation](https://github.com/bertigerr/AOS-workstation) connects issue trackers, wikis, chat, email and code hosting. For example, look up a ticket and find related documentation without copying both into chat.
 
-### Why AgentOS instead of a browser chat or framework stack?
+Use the terminal, [desktop app](desktop/README.md), [web client](https://github.com/bertigerr/AOS-ui) or [Telegram](docs/OPERATIONS.md#telegram). Connect an eligible **ChatGPT plan** or use an OpenAI, Anthropic or Gemini API key.
 
-- **Self-contained kernel, zero runtime dependencies (`dependencies = []`):** Python 3.12+ stdlib-only deterministic kernel (`src/entity/`, strictly isolated from `src/entity_adapters/` and enforced by CI AST checks), SQLite WAL + FTS5 + `flock`, and single-owner crash safety — no Docker, Redis, or vector-DB stack.
-- **Prompt-cache-first epochs & local cross-epoch memory:** active prefix (`Zone A/B`) stays frozen byte-for-byte until explicit `/rotate` to preserve provider KV cache. Closed epochs, state, workbench docs, and your personal journal (`PILOT LOG`) are auto-indexed locally in FTS5 (`mem_search`), with automatic egress blocking (`web_search` disabled after private recall until rotation) and cold trace reflection (`entity reflect` → `entity diff approve`).
-- **Mountable workbenches & deterministic skills (~0 tokens):** mount personal or private organization directories via `workbench.toml`. Distill recurring routines into local Python skills (`entity skill distill` → `test` → `approve`) that run directly via `skill_run` at ~0 LLM tokens, or delegate longer jobs to Linux `bwrap` workers with out-of-process `.creds/` brokering (`entity-ctl`) and independent verifiers.
-- **Terminal, native Desktop, local UI API & Telegram on one local runtime:** chat in the terminal (`entity`), attach the minimalist Tauri 2 [Desktop App](desktop/README.md) (`stdio` pipe — no open ports) or the local `127.0.0.1` HTTP+SSE [UI API](docs/UI_API.md) (`entity up --ui`), or enable the optional [Telegram](docs/OPERATIONS.md#telegram) bridge on the same `entity up` service.
+> **Experimental, single-user software.** Start with non-sensitive data. AgentOS stores your history and profile locally in `~/.agentos`, but sends prompts and selected context to your model provider. Automatic reflection can also include excerpts from `state.md` and `AGENTS.md` across **all** mounted workbenches. To disable automatic reflection, set `auto_reflect_every_epochs = 0` under `[root]` in `kernel.toml`.
 
-### Architecture
+## Architecture
+
+The Python 3.12+ runtime uses only the standard library. SQLite handles storage and full-text search. During each conversation period (an *epoch*), AgentOS keeps the prompt prefix stable to help the provider reuse its cache. `/rotate` or an automatic rollover starts a new epoch.
 
 ```text
   Terminal (entity) ────┐
@@ -23,24 +24,22 @@ Install once and use immediately via Terminal, native Desktop app, local HTTP+SS
                                  ▼
                               Deterministic Kernel (src/entity/, stdlib-only, 0 adapter imports)
                                  ├── SQLite WAL + FTS5 + flock (single-owner crash safety)
-                                 ├── Immutable KV-Cache Epochs (Zone A/B frozen until /rotate)
+                                 ├── Stable prompt prefix (Zones A/B) per epoch
                                  └── Process Manager + bwrap Sandbox + entity-ctl Secret Broker
                                            │
                                            ▼  mounted at runtime via workbench.toml
                               External Workbenches (personal or private org folders, .creds/, skills/)
 ```
 
-> **Note:** Storage and execution stay local on your machine, while prompts and active context are sent to your chosen AI provider (this is not an offline local-model runtime). Experimental pre-MVP — start with non-sensitive data. Do not run `pip install agentos` or `pip install entity` (unrelated PyPI packages).
-
 ## Quick start (2 minutes)
 
-**1. Install once** in a Linux terminal or Ubuntu on Windows via [WSL2](https://learn.microsoft.com/windows/wsl/install) (not PowerShell):
+**1. Install the CLI** in a Linux terminal or Ubuntu on Windows via [WSL2](https://learn.microsoft.com/windows/wsl/install) (not PowerShell). The PyPI packages `agentos` and `entity` are unrelated.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bertigerr/AOS/main/install.sh | sh
 ```
 
-The [installer](install.sh) sets up [uv](https://docs.astral.sh/uv/) and Python 3.12 if needed and installs the `entity` CLI for your user. No Git, checkout or `sudo` required.
+The [installer](install.sh) installs the current `main` branch for your user and sets up [uv](https://docs.astral.sh/uv/) and Python 3.12 if needed. No Git, checkout or `sudo` required. Prefer a specific release? [Install from a wheel](docs/OPERATIONS.md#install-from-a-built-wheel).
 
 **2. Open a new terminal** and launch Entity:
 
@@ -52,15 +51,31 @@ entity
 
 - **1 — Continue with ChatGPT (no API key):** open the local link in your browser, confirm **AgentOS**, and press Enter for the default model (or pick a number). Requires OpenSSL 3 and an eligible account; uses your [ChatGPT plan limits](https://chatgpt.com/settings/usage), not your ChatGPT history.
 - **2–4 — OpenAI, Anthropic or Gemini API:** press Enter to pick the recommended default model (or choose a number / enter any custom model ID) and paste your API key at the hidden prompt. Keys are saved locally in a `0600` file. Prefer an environment variable? See [manual API setup](#api-key-setup).
+- **5 — Custom API / Gateway (LiteLLM, OpenRouter, vLLM, self-hosted):** enter your gateway Base URL, pick the wire protocol (default `openai_compat`) and paste your API key to discover models from `/models` (or enter any model ID manually).
 - **1-minute onboarding wizard:** choose gender, a name (e.g. `Eva-Lyn`, or leave blank for a suggestion), and an optional 5-question brief. Confirm **Save and greet me** — Entity immediately introduces itself tailored to your goals. Change anytime with `/settings`.
 
-**4. Try your first 3 core workflows right away:**
+**4. Save a decision and find it later.** In chat, enter these three lines one at a time:
 
-1. **Continuous memory across epochs:** ask Entity to record decisions in your **`PILOT LOG`** (`entity log list`), rotate epochs with `/rotate`, and search prior epochs and state locally via `entity memory search <query>` (or let Entity call `mem_search` while keeping local tools active).
-2. **Cold reflection over `--verbose` traces:** run your session with `entity up --verbose`, then execute `entity reflect` to inspect forgotten state updates, recurring patterns and proposed profile/rule diffs via `entity diff list` / `show` / `approve`.
-3. **Compile recurring routines into deterministic skills:** mount a folder with `entity workbench mount <dir>`, distill a repeated workflow via `entity skill distill`, verify it offline with `entity skill test`, approve it with `entity skill approve`, and let Entity invoke it directly via `skill_run` (~0 tokens). Launch the **[Desktop App](desktop/README.md)** anytime alongside the CLI.
+```text
+Save this decision in my PILOT LOG: Atlas exports CSV because the warehouse imports CSV only.
+/rotate
+Search your memory for Atlas. Why did we choose CSV? Cite the source.
+```
 
-Type `/quit` to exit. Run `entity setup` to switch providers or `entity diagnose` to troubleshoot.
+Type `/quit` to exit. To check the saved record independently of the model, run these commands in your terminal:
+
+```bash
+entity log search Atlas
+entity memory search Atlas
+```
+
+The first command searches the journal. The second searches the broader index, refreshed on rotation. Run `entity memory reindex` to refresh it immediately after an edit or deletion.
+
+### Next steps
+
+- **Review suggested changes.** `entity reflect` asks the model to review closed epochs or `--verbose` traces. Inspect proposals with `entity diff list` and `entity diff show <id>` before applying one with `entity diff approve <id>`.
+- **Run a skill.** Start with the [offline word-count example](toolbox/TOOLS.md#1-custom-tool-and-skill-offline-check-without-a-model). To generate your own script, see `entity skill distill --help`. Use `entity skill show`, `entity skill test` and `entity skill approve` with the returned `<workbench>/<skill>` reference. Offline skill tests require Linux `bubblewrap`.
+- **Change providers or troubleshoot.** Run `entity setup` or `entity diagnose`.
 
 **Update:** run `entity update --check`, stop Entity, then `entity update`. See [updates and rollback](#updates-and-rollback). **Uninstall the CLI** without deleting `~/.agentos`:
 
@@ -102,7 +117,7 @@ AgentOS is designed for **one trusted user**. It requires SQLite 3.35+ with FTS5
 - **[Local HTTP+SSE UI API](docs/UI_API.md)** — `entity up --ui` streaming API on `127.0.0.1` for custom UIs and clients.
 - **[Tools, Skills & MCP](toolbox/TOOLS.md)** — custom tools, Agent Skills, broker permissions and local MCP stdio examples.
 - **[Corporate Workstation Workbench (`AOS-workstation`)](https://github.com/bertigerr/AOS-workstation)** — official open-source, multi-account, self-hosted-ready workbench for email, messengers, issue trackers, wikis, and source code hosting.
-- **[Vector Holo-HUD Web UI (`AOS-ui`)](https://github.com/bertigerr/AOS-ui)** — zero-build, offline-first FUI browser/PWA cockpit over `entity up --ui` (`COMMS`, `MMU Optical Dial`, `External Links / Workstation`, `Tasks`, `Sortie Monitor`, and `LLM Roster`).
+- **[Web client (`AOS-ui`)](https://github.com/bertigerr/AOS-ui)** — browser/PWA client for chat, tasks, models and Workstation cards. Start the API with `entity up --ui`.
 - **[Desktop App](desktop/README.md)** — minimalist Tauri 2 native desktop client for Linux and Windows/WSL2.
 - **[Updating & Releasing](docs/RELEASING.md)** — trunk-based workflow on `main`, 3-layer versioning rules, stable release checklist, and 3-contour update boundaries.
 

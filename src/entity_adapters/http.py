@@ -17,7 +17,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import SplitResult, unquote, urlencode, urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 from entity.config import RootConfig, atomic_write_text, resolve_secret_ref
 from entity.model import (
@@ -32,21 +33,56 @@ from entity.model import (
 )
 
 
+def _open_http_connection(
+    parsed: SplitResult, full_url: str, timeout_sec: float
+) -> tuple[http.client.HTTPConnection, str, dict[str, str]]:
+    """Open an HTTP(S) connection, honoring HTTP_PROXY / HTTPS_PROXY / NO_PROXY via stdlib."""
+    host = parsed.hostname
+    if parsed.scheme not in {"https", "http"} or not host:
+        raise LLMError("Unsupported or invalid LLM endpoint URL")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
+
+    proxy_url = ""
+    if not proxy_bypass(host):
+        proxies = getproxies()
+        proxy_url = proxies.get(parsed.scheme) or proxies.get("all") or ""
+
+    if proxy_url:
+        p = urlsplit(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+        if p.scheme not in {"http", "https"} or not p.hostname:
+            raise LLMError(f"Unsupported proxy configuration for {host}")
+        proxy_port = p.port or (443 if p.scheme == "https" else 80)
+        proxy_headers: dict[str, str] = {}
+        if p.username is not None:
+            creds = f"{unquote(p.username)}:{unquote(p.password or '')}".encode()
+            proxy_headers["Proxy-Authorization"] = "Basic " + base64.b64encode(creds).decode("ascii")
+        if parsed.scheme == "https":
+            ctx = ssl.create_default_context()
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                p.hostname, port=proxy_port, timeout=timeout_sec, context=ctx
+            )
+            conn.set_tunnel(host, port=port, headers=proxy_headers or None)
+            return conn, path, {}
+        conn = http.client.HTTPConnection(p.hostname, port=proxy_port, timeout=timeout_sec)
+        return conn, full_url, proxy_headers
+
+    if parsed.scheme == "https":
+        ctx = ssl.create_default_context()
+        conn = http.client.HTTPSConnection(host, port=port, timeout=timeout_sec, context=ctx)
+    else:
+        conn = http.client.HTTPConnection(host, port=port, timeout=timeout_sec)
+    return conn, path, {}
+
+
 def stdlib_http_transport(
     method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_sec: float = 120.0
 ) -> tuple[int, bytes]:
     parsed = urlsplit(url)
-    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
-        raise LLMError("Unsupported or invalid LLM endpoint URL")
-    path = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
-    conn: http.client.HTTPConnection
-    if parsed.scheme == "https":
-        ctx = ssl.create_default_context()
-        conn = http.client.HTTPSConnection(parsed.hostname, port=parsed.port or 443, timeout=timeout_sec, context=ctx)
-    else:
-        conn = http.client.HTTPConnection(parsed.hostname, port=parsed.port or 80, timeout=timeout_sec)
+    conn, req_target, extra_headers = _open_http_connection(parsed, url, timeout_sec)
+    req_headers = {**extra_headers, **headers}
     try:
-        conn.request(method, path, body=body, headers=dict(headers))
+        conn.request(method, req_target, body=body, headers=req_headers)
         resp = conn.getresponse()
         data = resp.read(16_777_217)
         if len(data) > 16_777_216:
@@ -75,19 +111,15 @@ def stdlib_http_stream(
     if cancel is not None and cancel.is_set():
         raise TurnCancelledError("Turn cancelled by operator")
     parsed = urlsplit(url)
-    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
-        raise LLMError("Unsupported or invalid LLM endpoint URL")
-    path = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
     deadline = time.monotonic() + max(0.1, timeout_sec)
+    connect_sec = min(30.0, max(0.1, timeout_sec))
     slice_sec = min(1.0, max(0.05, timeout_sec))
-    conn: http.client.HTTPConnection
-    if parsed.scheme == "https":
-        ctx = ssl.create_default_context()
-        conn = http.client.HTTPSConnection(parsed.hostname, port=parsed.port or 443, timeout=slice_sec, context=ctx)
-    else:
-        conn = http.client.HTTPConnection(parsed.hostname, port=parsed.port or 80, timeout=slice_sec)
+    conn, req_target, extra_headers = _open_http_connection(parsed, url, connect_sec)
+    req_headers = {**extra_headers, **headers}
     try:
-        conn.request(method, path, body=body, headers=dict(headers))
+        conn.request(method, req_target, body=body, headers=req_headers)
+        if conn.sock is not None:
+            conn.sock.settimeout(slice_sec)
         while True:
             if cancel is not None and cancel.is_set():
                 raise TurnCancelledError("Turn cancelled by operator")

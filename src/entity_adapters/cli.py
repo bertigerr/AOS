@@ -53,7 +53,9 @@ def build_parser() -> argparse.ArgumentParser:
     target.add_argument("--version", help="Install a specific published version, e.g. 0.2.3")
     target.add_argument("--rollback", action="store_true", help="Return to the previous installation")
     update.add_argument("--restore-db", action="store_true", help="Also revert SQLite history with --rollback")
-    sub.add_parser("setup", help="Connect a model interactively, then open chat").add_argument("--home")
+    p_setup = sub.add_parser("setup", help="Connect a model interactively, then open chat")
+    p_setup.add_argument("--home")
+    p_setup.add_argument("--no-chat", action="store_true", help="Exit after saving setup instead of opening chat")
     sub.add_parser("init", help="Initialize $AGENTOS_HOME and probe worker harnesses").add_argument(
         "--home", default=None)
     plan = sub.add_parser("chatgpt", help="Connect a ChatGPT plan directly to ROOT (no API key)")
@@ -97,6 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     mod_set.add_argument("model", help="Target model ID (e.g. gemini-4-hydrogen, claude-sonnet-4-5)")
     mod_set.add_argument("--provider", choices=("anthropic", "openai_compat", "gemini"), default="")
     mod_set.add_argument("--base-url", default=None, help="Optional provider/gateway base URL")
+    mod_set.add_argument("--api-key-ref", default=None, help="Optional secret ref (env://VAR or file:///path)")
     mod_set.add_argument("--window", type=int, default=0, help="Optional context_window_tokens override")
     mod_set.add_argument("--max-output", type=int, default=0, help="Optional max_output_tokens override")
     mod_set.add_argument(
@@ -754,6 +757,28 @@ def _chatgpt(cfg: KernelConfig, action: str, model: str, account: str, *, in_set
               "No inference requested. Run entity diagnose; changed recipients need a fresh context grant.")
 
 
+_SETUP_ERROR_HINTS: dict[str, str] = {
+    "auth": "Gateway rejected the API key (HTTP 401/403).",
+    "not_found": "Gateway did not expose a /models endpoint (HTTP 404).",
+    "empty": "Gateway returned an empty model list.",
+    "network": "Could not reach gateway (check URL, HTTPS_PROXY, or SSL_CERT_FILE).",
+    "provider": "Gateway returned an unexpected HTTP response.",
+    "invalid": "Invalid gateway URL or credentials.",
+}
+
+
+def _read_hidden_api_key() -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            key = getpass.getpass("API key (hidden; saved in a private file on this computer): ").strip()
+        except getpass.GetPassWarning:
+            raise ValueError("Cannot hide key input. Use an interactive terminal.") from None
+    if not key or not key.isprintable():
+        raise ValueError("Invalid API key")
+    return key
+
+
 def _choose_api_model(label: str, presets: tuple[str, ...]) -> str:
     print(f"{label} models:")
     for number, slug in enumerate(presets, 1):
@@ -769,7 +794,109 @@ def _choose_api_model(label: str, presets: tuple[str, ...]) -> str:
     return raw
 
 
+def _choose_custom_model(rows: list[dict[str, str]]) -> str:
+    shown = rows[:25]
+    print(f"Available models ({len(rows)}):")
+    for number, row in enumerate(shown, 1):
+        ident = row["id"]
+        label = row.get("label") or ident
+        extra = f" — {label}" if label != ident else ""
+        suffix = " (default)" if number == 1 else ""
+        print(f"  {number}. {ident}{extra}{suffix}")
+    if len(rows) > len(shown):
+        print(f"  ... and {len(rows) - len(shown)} more (type any exact model ID)")
+    raw = input(f"Model [Enter = {shown[0]['id']}, 1-{len(shown)}, or type model ID]: ").strip()
+    if not raw:
+        return shown[0]["id"]
+    if raw.isdigit() and 1 <= int(raw) <= len(shown):
+        return shown[int(raw) - 1]["id"]
+    if not raw.isprintable() or any(ch.isspace() for ch in raw):
+        raise ValueError("Invalid model ID")
+    return raw
+
+
+def _setup_custom_api(home: Path) -> bool:
+    from entity_adapters import setup_flow
+
+    raw_url = input("Base URL (e.g. https://gateway.example/v1): ").strip()
+    if not raw_url:
+        return False
+    try:
+        base_url = setup_flow._endpoint_url(raw_url)
+    except setup_flow.SetupError:
+        raise ValueError("Invalid Base URL (expected http:// or https:// URL)") from None
+    if not base_url:
+        raise ValueError("A Base URL is required for Custom API")
+
+    print("Wire protocol:\n"
+          "  1. openai_compat (default — LiteLLM, OpenRouter, vLLM, Ollama, OpenAI gateways)\n"
+          "  2. anthropic (Claude-compatible gateway)\n"
+          "  3. gemini (Gemini-compatible gateway)\n"
+          "  4. auto-detect")
+    proto_raw = input("Protocol [Enter = 1]: ").strip().lower()
+    proto_map = {
+        "": "openai_compat",
+        "1": "openai_compat",
+        "openai": "openai_compat",
+        "openai_compat": "openai_compat",
+        "2": "anthropic",
+        "anthropic": "anthropic",
+        "3": "gemini",
+        "gemini": "gemini",
+        "4": "custom",
+        "auto": "custom",
+        "auto-detect": "custom",
+        "custom": "custom",
+    }
+    proto = proto_map.get(proto_raw)
+    if proto is None:
+        raise ValueError("Choose a protocol from 1 to 4")
+
+    key = _read_hidden_api_key()
+    print("Checking gateway models...", flush=True)
+    provider = proto
+    model = ""
+    try:
+        if proto == "custom":
+            provider, rows = setup_flow.detect_models(base_url, key, transport=http.stdlib_http_transport)
+            print(f"Detected protocol: {provider}")
+        else:
+            rows = setup_flow.list_models(proto, base_url, key, transport=http.stdlib_http_transport)
+        model = _choose_custom_model(rows)
+    except setup_flow.SetupError as exc:
+        hint = _SETUP_ERROR_HINTS.get(exc.code, f"Gateway model discovery failed ({exc.code}).")
+        print(f"! {hint}")
+        if proto == "custom":
+            provider = "openai_compat"
+        manual = input("Enter model ID manually (or press Enter to cancel): ").strip()
+        if not manual:
+            return False
+        if not manual.isprintable() or any(ch.isspace() for ch in manual):
+            raise ValueError("Invalid model ID") from None
+        model = manual
+
+    config = home / "kernel.toml"
+    original = config.read_text(encoding="utf-8")
+    path = home / "runtime" / (secrets.token_hex(16) + ".key")
+    text = edit_root_settings(home, original, dict(
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        chatgpt_account="",
+        api_key_ref="file://" + str(path),
+    ))
+    if config.read_text(encoding="utf-8") != original:
+        raise ValueError("Configuration changed during setup; try again")
+    atomic_write_text(path, key)
+    atomic_write_text(config, text)
+    print(f"✓ Connected: Custom API ({provider} / {model} @ {base_url})")
+    return True
+
+
 def _setup(home: Path) -> bool:
+    from entity_adapters import setup_flow
+
+    custom_saved = False
     lock = HomeRuntimeLock.acquire(home, owner="setup")
     try:
         if not (home / "kernel.toml").exists():
@@ -779,15 +906,20 @@ def _setup(home: Path) -> bool:
               "Messages and assistant context go to the provider you choose.\n"
               "  1. Sign in with ChatGPT (eligible plans, no API key)\n"
               "  2. OpenAI API key\n  3. Anthropic (Claude) API key\n  4. Google Gemini API key\n"
+              "  5. Custom API / Gateway (LiteLLM, OpenRouter, vLLM, self-hosted)\n"
               "API keys use separate billing. Press Enter to quit without connecting.")
-        choice = input("Choose [1-4]: ").strip()
+        choice = input("Choose [1-5]: ").strip()
         if not choice:
             return False
         if choice == "1":
             _chatgpt(cfg, "login", "", "", in_setup=True)
+        elif choice == "5":
+            if not _setup_custom_api(home):
+                return False
+            custom_saved = True
         else:
             if choice not in _API_PROVIDERS:
-                raise ValueError("Run entity setup and choose a number from 1 to 4")
+                raise ValueError("Run entity setup and choose a number from 1 to 5")
             provider, label, key_url, presets = _API_PROVIDERS[choice]
             config = home / "kernel.toml"
             original = config.read_text()
@@ -796,26 +928,34 @@ def _setup(home: Path) -> bool:
             text = edit_root_settings(home, original, dict(provider=provider, model=model,
                                       base_url="", chatgpt_account="", api_key_ref="file://" + str(path)))
             print(f"Get a key here: {key_url}")
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", getpass.GetPassWarning)
-                try:
-                    key = getpass.getpass("API key (hidden; saved in a private file on this computer): ").strip()
-                except getpass.GetPassWarning:
-                    raise ValueError("Cannot hide key input. Use an interactive terminal.") from None
-            if not key or not key.isprintable():
-                raise ValueError("Invalid API key")
+            key = _read_hidden_api_key()
             if config.read_text() != original:
                 raise ValueError("Configuration changed during setup; try again")
             atomic_write_text(path, key)
             atomic_write_text(config, text)
             print(f"✓ Connected: {label} ({model})")
-        print(f"Next time: entity chat --home {shlex.quote(str(home))}" if home != resolve_agentos_home(None)
-              else "Next time: entity")
-        return True
     except EOFError:
         return False
     finally:
         lock.release()
+
+    if custom_saved:
+        proof = setup_flow._context_proof(KernelConfig.load(home))
+        if proof:
+            try:
+                confirm = input("Endpoint changed. Authorize a fresh context epoch now? [Y/n]: ").strip().lower()
+            except EOFError:
+                confirm = "n"
+            if confirm in {"", "y", "yes"}:
+                with open_runtime(home, owner="cli:setup") as rt:
+                    rt.mmu.authorize(proof)
+                print("✓ Fresh context epoch authorized.")
+            else:
+                print(f"Run later: entity context --home {shlex.quote(str(home))} --authorize {proof}")
+
+    print(f"Next time: entity chat --home {shlex.quote(str(home))}" if home != resolve_agentos_home(None)
+          else "Next time: entity")
+    return True
 
 
 def _run(argv: Sequence[str] | None = None) -> int:
@@ -856,6 +996,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         if not sys.stdin.isatty():
             raise ValueError("Run entity setup in an interactive terminal")
         if not _setup(resolve_agentos_home(args.home)):
+            return 0
+        if getattr(args, "no_chat", False):
             return 0
         args = parser.parse_args(["chat"] + (["--home", args.home] if args.home else []))
     if args.command == "chatgpt":
@@ -1118,8 +1260,17 @@ def _cmd_model(args: argparse.Namespace, *, stdout: TextIO) -> int:
             updates: dict[str, str | int] = {"model": target_model}
             if args.provider:
                 updates["provider"] = args.provider
+                updates["chatgpt_account"] = ""
             if args.base_url is not None:
-                updates["base_url"] = str(args.base_url).strip().rstrip("/")
+                try:
+                    updates["base_url"] = setup_flow._endpoint_url(str(args.base_url))
+                except setup_flow.SetupError:
+                    raise ValueError("Invalid base_url (expected http:// or https:// URL)") from None
+            if getattr(args, "api_key_ref", None) is not None:
+                ref = str(args.api_key_ref).strip()
+                if ref and not ref.startswith(("env://", "file://")):
+                    raise ValueError("api_key_ref must start with env:// or file://")
+                updates["api_key_ref"] = ref
             if args.window > 0:
                 updates["context_window_tokens"] = int(args.window)
             if getattr(args, "max_output", 0) > 0:

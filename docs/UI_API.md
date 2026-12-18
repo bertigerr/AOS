@@ -43,7 +43,8 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.agentos/runtime/ui.token)
 | `GET /api/v1/events` | — | `200 text/event-stream` | Live SSE stream (`snapshot`, `turn_start`, `text_delta`, `tool_start`, `tool_end`, `epoch_rotated`, `turn_done`, `turn_error`, `: ping`) |
 | `GET /api/v1/setup` | — | `200` setup snapshot | Read-only provider/auth readiness and onboarding state |
 | `GET /api/v1/models` | `?refresh=1` (optional) | `200 {active, models, catalog_error, profiles, harnesses}` | Active ROOT LLM config, live provider/LiteLLM model catalog (60s cache), and worker profile/harness roster |
-| `POST /api/v1/models/select` | `{"model": "...", "confirm": true}` | `202 {event_id, model, queued}` | Hot-switch the active ROOT model on the current provider/gateway, re-authorize `recipient()`, and cleanly rotate the epoch |
+| `POST /api/v1/models/probe` | `{"provider"?, "base_url"?, "api_key"?}` | `200 {ok, protocol, base_url, models, error?}` | Probe a provider or Custom API gateway (`/models`, or auto-detect when `provider="custom"`) without mutating `kernel.toml` |
+| `POST /api/v1/models/select` | `{"model", "confirm": true, "provider"?, "base_url"?, "api_key"?}` | `202 {event_id, provider, model, base_url, queued}` | Hot-switch the active ROOT model (and optionally provider/base_url/API key stored in `0600` `runtime/*.key`), re-authorize `recipient()`, and cleanly rotate the epoch |
 
 ### Action Cards (Reflection Diffs & Skills)
 

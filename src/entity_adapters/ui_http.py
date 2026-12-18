@@ -206,6 +206,9 @@ class UIBackend:
         payload = dict(event.data)
         self.bus.publish(event.kind, payload)
         if event.kind in {"turn_start", "epoch_rotated", "model_switched", "turn_done", "turn_error"}:
+            if event.kind == "model_switched":
+                with self._model_cache_lock:
+                    self._model_cache = None
             snap = self.refresh_state()
             if event.kind in {"epoch_rotated", "model_switched"}:
                 self.bus.publish("snapshot", snap)
@@ -549,8 +552,53 @@ class UIBackend:
             "harnesses": harnesses_out,
         }
 
+    def probe_models(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Probe a provider or custom API gateway for available models without mutating kernel.toml."""
+        raw_provider = body.get("provider", "openai_compat")
+        if not isinstance(raw_provider, str):
+            raise ValueError("provider must be a string")
+        provider = raw_provider.strip() or "openai_compat"
+        if provider not in (*setup_flow.API_PROVIDERS, "custom"):
+            raise ValueError("Unsupported provider; expected openai_compat, anthropic, gemini, or custom")
+
+        raw_base_url = body.get("base_url", "")
+        if not isinstance(raw_base_url, str):
+            raise ValueError("base_url must be a string")
+        try:
+            base_url = setup_flow._endpoint_url(raw_base_url)
+        except setup_flow.SetupError:
+            raise ValueError("Invalid base_url (expected http:// or https:// URL)") from None
+        if provider == "custom" and not base_url:
+            raise ValueError("base_url is required when provider is 'custom'")
+
+        raw_key = body.get("api_key", "")
+        if raw_key is not None and not isinstance(raw_key, str):
+            raise ValueError("api_key must be a string")
+        api_key = (raw_key or "").strip()
+        if api_key and (len(api_key) > 4096 or not api_key.isprintable()):
+            raise ValueError("Invalid api_key")
+        if not api_key:
+            cfg = self._load_cfg()
+            api_key = resolve_secret_ref(cfg.root.api_key_ref, required=False)
+            if not api_key:
+                return {"ok": False, "error": "unconfigured", "protocol": provider, "base_url": base_url, "models": []}
+
+        try:
+            if provider == "custom":
+                protocol, rows = setup_flow.detect_models(base_url, api_key, transport=self.model_transport)
+            else:
+                rows = setup_flow.list_models(provider, base_url, api_key, transport=self.model_transport)
+                protocol = provider
+        except setup_flow.SetupError as exc:
+            return {"ok": False, "error": exc.code, "protocol": provider, "base_url": base_url, "models": []}
+        except (ValueError, OSError):
+            return {"ok": False, "error": "network", "protocol": provider, "base_url": base_url, "models": []}
+
+        models = [{"id": str(r["id"]), "label": str(r.get("label") or r["id"])} for r in rows if r.get("id")]
+        return {"ok": True, "protocol": protocol, "base_url": base_url, "models": models}
+
     def enqueue_model_switch(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        """Queue a P0 operator model switch (requires explicit confirm=True; rotates epoch cleanly)."""
+        """Queue a P0 operator model/gateway switch (requires confirm=True; writes new key to 0600 file)."""
         if body.get("confirm") is not True:
             raise ValueError("Explicit confirm=true required to switch ROOT model and rotate epoch")
         raw_model = body.get("model")
@@ -559,14 +607,65 @@ class UIBackend:
         target = raw_model.strip()
         if not target or len(target) > 255 or not target.isprintable() or any(ch.isspace() for ch in target):
             raise ValueError("Invalid target model name")
+
         cfg = self._load_cfg()
-        if cfg.root.provider == "chatgpt":
+        switch_payload: dict[str, str] = {"model": target}
+
+        raw_provider = body.get("provider")
+        target_provider = ""
+        if raw_provider is not None and raw_provider != "":
+            if not isinstance(raw_provider, str):
+                raise ValueError("provider must be a string")
+            target_provider = raw_provider.strip()
+            if target_provider not in setup_flow.API_PROVIDERS:
+                raise ValueError("Unsupported provider; expected openai_compat, anthropic, or gemini")
+            switch_payload["provider"] = target_provider
+
+        eff_provider = target_provider or cfg.root.provider
+        if eff_provider == "chatgpt":
             raise ValueError("Use `entity chatgpt model --model SLUG` for ChatGPT plan accounts")
+
+        has_base_url = "base_url" in body and body["base_url"] is not None
+        eff_base_url = cfg.root.base_url
+        if has_base_url:
+            if not isinstance(body["base_url"], str):
+                raise ValueError("base_url must be a string")
+            try:
+                eff_base_url = setup_flow._endpoint_url(body["base_url"])
+            except setup_flow.SetupError:
+                raise ValueError("Invalid base_url (expected http:// or https:// URL)") from None
+            switch_payload["base_url"] = eff_base_url
+
+        raw_key = body.get("api_key")
+        if raw_key is not None and raw_key != "":
+            if not isinstance(raw_key, str):
+                raise ValueError("api_key must be a string")
+            api_key = raw_key.strip()
+            if not api_key or len(api_key) > 4096 or not api_key.isprintable():
+                raise ValueError("Invalid api_key")
+            key_path = self.home / "runtime" / (secrets.token_hex(16) + ".key")
+            atomic_write_text(key_path, api_key, mode=0o600)
+            switch_payload["api_key_ref"] = "file://" + str(key_path)
+        elif (
+            (target_provider and target_provider != cfg.root.provider)
+            or (has_base_url and eff_base_url != cfg.root.base_url)
+            or cfg.root.provider == "chatgpt"
+        ) and not resolve_secret_ref(cfg.root.api_key_ref, required=False):
+            raise ValueError("api_key is required when configuring a new API provider or gateway")
+
+        with self._model_cache_lock:
+            self._model_cache = None
         scrubber = node_scrubber(cfg)
-        payload = json.dumps({"model": target}, ensure_ascii=False)
+        payload = json.dumps(switch_payload, ensure_ascii=False)
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
             eid = db.enqueue_inbox(priority=0, source="operator", event_type="switch_model", payload=payload)
-        return {"event_id": eid, "model": target, "queued": True}
+        return {
+            "event_id": eid,
+            "provider": eff_provider,
+            "model": target,
+            "base_url": eff_base_url,
+            "queued": True,
+        }
 
     # ---- Write / control endpoints (durable inbox_queue IPC) ----
 
@@ -812,6 +911,9 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/v1/skills/run":
                 self._send_json(200, backend.run_skill(body), origin=origin)
+                return
+            if path == "/api/v1/models/probe":
+                self._send_json(200, backend.probe_models(body), origin=origin)
                 return
             if path == "/api/v1/models/select":
                 self._send_json(202, backend.enqueue_model_switch(body), origin=origin)

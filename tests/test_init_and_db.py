@@ -164,6 +164,88 @@ def test_setup_requires_a_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert not (tmp_path / "new").exists()
 
 
+def test_setup_custom_api_gateway_and_model_set_key_ref(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    from entity_adapters import http as http_mod
+
+    home = tmp_path / "custom-gw"
+    monkeypatch.setenv("AGENTOS_HOME", str(home))
+    monkeypatch.delenv("AGENTOS_ROOT_API_KEY", raising=False)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_transport(
+        method: str, url: str, headers: dict[str, str], _body: bytes, _timeout: float = 20.0
+    ) -> tuple[int, bytes]:
+        calls.append((method, url))
+        if url == "https://litellm.example/v1/models" and headers.get("authorization") == "Bearer sk-gw-secret":
+            return 200, json.dumps({"data": [{"id": "gpt-5"}, {"id": "claude-sonnet-4-5"}]}).encode("utf-8")
+        return 404, b'{"error":"not found"}'
+
+    monkeypatch.setattr(http_mod, "stdlib_http_transport", fake_transport)
+
+    # 1. Option 5 (Custom API) with live /models discovery and --no-chat
+    answers = iter(["5", "https://litellm.example/v1/", "", "2"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: "sk-gw-secret")
+    assert cli_main(["setup", "--home", str(home), "--no-chat"]) == 0
+    out = capsys.readouterr().out
+    assert "Custom API" in out and "claude-sonnet-4-5" in out
+    assert "sk-gw-secret" not in out
+    assert calls == [("GET", "https://litellm.example/v1/models")]
+
+    root = KernelConfig.load(home).root
+    assert (root.provider, root.model, root.base_url) == (
+        "openai_compat",
+        "claude-sonnet-4-5",
+        "https://litellm.example/v1",
+    )
+    assert resolve_secret_ref(root.api_key_ref) == "sk-gw-secret"
+    assert Path(root.api_key_ref.removeprefix("file://")).stat().st_mode & 0o777 == 0o600
+
+    # 2. Fallback to manual model ID when gateway returns 404 on /models
+    answers_fb = iter(["5", "https://no-models.example/v1", "1", "custom-model-v2"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers_fb))
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: "sk-gw-secret-2")
+    assert cli_main(["setup", "--home", str(home), "--no-chat"]) == 0
+    out_fb = capsys.readouterr().out
+    assert "did not expose a /models endpoint" in out_fb
+    assert "sk-gw-secret-2" not in out_fb
+    root2 = KernelConfig.load(home).root
+    assert (root2.provider, root2.model, root2.base_url) == (
+        "openai_compat",
+        "custom-model-v2",
+        "https://no-models.example/v1",
+    )
+
+    # 3. Non-interactive `entity model set` supports --api-key-ref + --base-url + --provider
+    alt_key = home / "runtime" / "manual.key"
+    alt_key.write_text("sk-manual-key", encoding="utf-8")
+    assert (
+        cli_main([
+            "model", "set", "gpt-5-mini",
+            "--provider", "openai_compat",
+            "--base-url", "https://litellm.example/v1/",
+            "--api-key-ref", f"file://{alt_key}",
+            "--home", str(home),
+        ])
+        == 0
+    )
+    root3 = KernelConfig.load(home).root
+    assert (root3.provider, root3.model, root3.base_url) == (
+        "openai_compat",
+        "gpt-5-mini",
+        "https://litellm.example/v1",
+    )
+    assert resolve_secret_ref(root3.api_key_ref) == "sk-manual-key"
+
+
 def test_secret_ref_resolution_blocks_raw_literals(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -83,8 +83,12 @@ def _endpoint_url(raw: str) -> str:
 def _models_candidates(provider: str, base_url: str) -> list[str]:
     base = _endpoint_url(base_url) or DEFAULT_BASE_URL[provider]
     if provider == "anthropic":
+        if base.endswith("/messages"):
+            base = base.removesuffix("/messages")
         return [f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"]
     if provider == "openai_compat":
+        if base.endswith("/chat/completions"):
+            base = base.removesuffix("/chat/completions")
         if base.endswith("/v1"):
             return [f"{base}/models"]
         return [f"{base}/models", f"{base}/v1/models"]
@@ -163,7 +167,11 @@ def list_models(provider: str, base_url: str, api_key: str, *,
 def _completion_probe_url(provider: str, base_url: str) -> str:
     base = base_url.rstrip("/")
     if provider == "anthropic":
+        if base.endswith("/messages"):
+            return base
         return f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+    if base.endswith("/chat/completions"):
+        return base
     return f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
 
 

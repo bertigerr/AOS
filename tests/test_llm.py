@@ -443,3 +443,100 @@ def test_http_client_retries_transient_errors_for_complete_and_stream() -> None:
     with pytest.raises(LLMError, match="HTTP 401"):
         bad_client.complete(LLMRequest(zone_a="A", zone_b="B", messages=(ChatMessage(role="user", content="hi"),)))
     assert bad_attempts == 1
+
+
+def test_http_proxy_tunnel_and_stream_connect_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from urllib.parse import urlsplit
+
+    from entity_adapters import http as http_mod
+
+    # 1. HTTPS_PROXY configures HTTP CONNECT tunnel with Basic auth and respects NO_PROXY
+    monkeypatch.setenv("HTTPS_PROXY", "http://alice:s3cr3t@proxy.example:8080")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:8080")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    conn, target, extra = http_mod._open_http_connection(
+        urlsplit("https://litellm.example/v1/chat/completions"),
+        "https://litellm.example/v1/chat/completions",
+        30.0,
+    )
+    try:
+        assert isinstance(conn, http.client.HTTPSConnection)
+        assert conn.host == "proxy.example" and conn.port == 8080
+        assert getattr(conn, "_tunnel_host", None) == "litellm.example"
+        assert getattr(conn, "_tunnel_port", None) == 443
+        tunnel_headers: dict[str, str] = getattr(conn, "_tunnel_headers", {})
+        assert tunnel_headers.get("Proxy-Authorization", "").startswith("Basic ")
+        assert target == "/v1/chat/completions" and extra == {}
+    finally:
+        conn.close()
+
+    http_conn, http_target, http_extra = http_mod._open_http_connection(
+        urlsplit("http://litellm.example:4000/v1/models"),
+        "http://litellm.example:4000/v1/models",
+        20.0,
+    )
+    try:
+        assert http_conn.host == "proxy.example" and http_conn.port == 8080
+        assert http_target == "http://litellm.example:4000/v1/models"
+        assert http_extra == {}
+    finally:
+        http_conn.close()
+
+    monkeypatch.setenv("NO_PROXY", "litellm.example")
+    direct_conn, direct_target, _ = http_mod._open_http_connection(
+        urlsplit("https://litellm.example/v1/models"),
+        "https://litellm.example/v1/models",
+        20.0,
+    )
+    try:
+        assert direct_conn.host == "litellm.example" and getattr(direct_conn, "_tunnel_host", None) is None
+        assert direct_target == "/v1/models"
+    finally:
+        direct_conn.close()
+
+    # 2. stdlib_http_stream separates connect timeout (>1s) from post-connect cancel-poll slice (<=1s)
+    recorded: dict[str, object] = {}
+
+    class _FakeSock:
+        def settimeout(self, val: float) -> None:
+            recorded["sock_timeout"] = val
+
+    class _FakeResp:
+        status = 200
+
+        def getheader(self, name: str, default: str = "") -> str:
+            return "text/event-stream" if name.lower() == "content-type" else default
+
+        def readline(self, _limit: int = -1) -> bytes:
+            if recorded.get("done"):
+                return b""
+            recorded["done"] = True
+            return b"data: [DONE]\n\n"
+
+    class _FakeConn:
+        sock = _FakeSock()
+
+        def request(self, _m: str, _p: str, body: bytes = b"", headers: Mapping[str, str] | None = None) -> None:
+            recorded["requested"] = True
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            recorded["closed"] = True
+
+    def fake_open(_parsed: object, _url: str, timeout_sec: float) -> tuple[object, str, dict[str, str]]:
+        recorded["connect_timeout"] = timeout_sec
+        return _FakeConn(), "/v1/chat/completions", {}
+
+    monkeypatch.setattr(http_mod, "_open_http_connection", fake_open)
+    status, ctype, raw = http_mod.stdlib_http_stream(
+        "POST", "https://litellm.example/v1/chat/completions", {}, b"{}", timeout_sec=60.0
+    )
+    assert status == 200 and ctype == "text/event-stream" and raw == b"data: [DONE]\n\n"
+    assert recorded["connect_timeout"] == 30.0
+    assert recorded["sock_timeout"] == 1.0
+    assert recorded["closed"] is True

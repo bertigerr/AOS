@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from entity import memory, meter
 from entity.config import (
@@ -551,43 +552,101 @@ class KernelRuntime:
                         or any(ch.isspace() for ch in target_model)
                     ):
                         raise ValueError("Invalid target model name")
-                    if self.config.root.provider == "chatgpt":
+                    target_provider = str(payload.get("provider") or "").strip()
+                    if target_provider and target_provider not in {"anthropic", "openai_compat", "gemini"}:
+                        raise ValueError("Unsupported target provider")
+                    has_base_url = "base_url" in payload
+                    target_base_url = str(payload.get("base_url") or "").strip().rstrip("/")
+                    if has_base_url and target_base_url:
+                        parsed_url = urlsplit(target_base_url)
+                        if (
+                            parsed_url.scheme not in {"http", "https"}
+                            or not parsed_url.hostname
+                            or parsed_url.username
+                            or parsed_url.password
+                            or any(ch.isspace() for ch in target_base_url)
+                        ):
+                            raise ValueError("Invalid base_url")
+                    target_key_ref = str(payload.get("api_key_ref") or "").strip()
+                    if target_key_ref:
+                        if target_key_ref.startswith("file://"):
+                            raw_p = Path(target_key_ref.removeprefix("file://")).expanduser()
+                            runtime_dir = (self.config.home / "runtime").resolve()
+                            resolved = raw_p.resolve()
+                            if raw_p.is_symlink() or not resolved.is_file() or not resolved.is_relative_to(runtime_dir):
+                                raise ValueError("api_key_ref file must reside inside runtime/")
+                        elif not target_key_ref.startswith("env://"):
+                            raise ValueError("Unsupported api_key_ref scheme")
+
+                    eff_provider = target_provider or self.config.root.provider
+                    if eff_provider == "chatgpt":
                         raise ValueError("Use `entity chatgpt model --model SLUG` for ChatGPT plan accounts")
-                    if target_model == self.config.root.model:
-                        notice = f"[P0 interrupt] Active model is already {target_model}"
+                    eff_base_url = target_base_url if has_base_url else self.config.root.base_url
+                    eff_key_ref = target_key_ref or self.config.root.api_key_ref
+
+                    if (
+                        eff_provider == self.config.root.provider
+                        and target_model == self.config.root.model
+                        and eff_base_url == self.config.root.base_url
+                        and eff_key_ref == self.config.root.api_key_ref
+                    ):
+                        notice = f"[P0 interrupt] Active model is already {eff_provider}/{target_model}"
                     else:
+                        updates: dict[str, str | int] = {"model": target_model}
+                        if target_provider:
+                            updates["provider"] = target_provider
+                            updates["chatgpt_account"] = ""
+                        if has_base_url:
+                            updates["base_url"] = target_base_url
+                        if target_key_ref:
+                            updates["api_key_ref"] = target_key_ref
                         cfg_path = self.config.home / "kernel.toml"
                         original = cfg_path.read_text(encoding="utf-8")
-                        updated_toml = edit_root_settings(self.config.home, original, {"model": target_model})
+                        updated_toml = edit_root_settings(self.config.home, original, updates)
                         new_cfg = KernelConfig.from_dict(self.config.home, tomllib.loads(updated_toml))
                         new_llm = (
                             self.extensions.llm_factory(new_cfg.root)
                             if (not self._custom_llm and self.extensions.llm_factory is not None)
                             else self.llm
                         )
+                        refs = (new_cfg.root.api_key_ref, new_cfg.telegram.bot_token_ref)
+                        extra = [v for r in refs if (v := resolve_secret_ref(r, required=False))]
+                        new_scrubber = SecretScrubber.from_environment_and_mounts(new_cfg.mounts, extra_secrets=extra)
                         atomic_write_text(cfg_path, updated_toml, mode=0o600)
                         prev_epoch = self.mmu.epoch_id
+                        prev_route = self.route
                         self.config = new_cfg
                         self.mmu.config = new_cfg
                         self.procmgr.config = new_cfg
+                        self.scrubber = new_scrubber
+                        self.db.scrub_fn = new_scrubber.scrub
+                        self.mmu._scrubber = new_scrubber
+                        self.procmgr.scrubber = new_scrubber
+                        self.procmgr._base_secrets = tuple(extra)
                         self.db.model = f"{new_cfg.root.provider}/{new_cfg.root.model}"
                         self.route = new_cfg.recipient()
                         self.llm = new_llm
-                        self.mmu.authorize(f"{prev_epoch}:{self.route}")
-                        self._emit(
-                            "epoch_rotated",
-                            closed_epoch_id=prev_epoch,
-                            new_epoch_id=self.mmu.epoch_id,
-                        )
+                        if self.route != prev_route:
+                            self.mmu.authorize(f"{prev_epoch}:{self.route}")
+                            self._emit(
+                                "epoch_rotated",
+                                closed_epoch_id=prev_epoch,
+                                new_epoch_id=self.mmu.epoch_id,
+                            )
+                            notice = (
+                                f"[P0 interrupt] Switched ROOT model to {new_cfg.root.provider}/{new_cfg.root.model} "
+                                f"(epoch {prev_epoch} -> {self.mmu.epoch_id})"
+                            )
+                        else:
+                            notice = (
+                                f"[P0 interrupt] Updated ROOT credentials for "
+                                f"{new_cfg.root.provider}/{new_cfg.root.model}"
+                            )
                         self._emit(
                             "model_switched",
                             provider=new_cfg.root.provider,
                             model=new_cfg.root.model,
                             epoch_id=self.mmu.epoch_id,
-                        )
-                        notice = (
-                            f"[P0 interrupt] Switched ROOT model to {new_cfg.root.provider}/{new_cfg.root.model} "
-                            f"(epoch {prev_epoch} -> {self.mmu.epoch_id})"
                         )
                 except (ValueError, KeyError, OSError) as exc:
                     notice = f"Error: {self.scrubber.scrub(str(exc))}"

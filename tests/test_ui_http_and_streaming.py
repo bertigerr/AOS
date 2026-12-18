@@ -571,3 +571,96 @@ def test_ui_http_models_roster_and_hot_switch(tmp_path: Path, monkeypatch: pytes
         assert state_after["epoch_id"] == 2
         assert KernelConfig.load(home).root.model == "claude-opus-4-5"
         assert rt.route == rt.mmu.recipient == rt.db.get_meta("recipient")
+
+
+def test_ui_http_custom_api_probe_and_hot_gateway_switch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENTOS_ROOT_API_KEY", raising=False)
+    home = init_agentos_home(tmp_path / "node").home
+    gw_secret = "sk-custom-litellm-secret-9876543210"
+
+    def fake_gw_transport(
+        method: str, url: str, headers: Any, _body: bytes, _timeout: float
+    ) -> tuple[int, bytes]:
+        auth = headers.get("authorization", "")
+        if method == "GET" and url == "https://litellm.example/v1/models":
+            if auth != f"Bearer {gw_secret}":
+                return 401, b'{"error":"unauthorized"}'
+            return 200, json.dumps({"data": [{"id": "gpt-5"}, {"id": "gemini-2.5-pro"}]}).encode("utf-8")
+        if method == "POST" and url == "https://litellm.example/v1/chat/completions":
+            return 400, b'{"error":"model required"}'
+        return 404, b'{"error":"not found"}'
+
+    llm = _StreamingFakeLLM([])
+    with open_runtime(home, llm=llm, owner="service") as rt, serve_ui(
+        rt, port=0, model_transport=fake_gw_transport
+    ) as (port, token_path, tick):
+        token = token_path.read_text(encoding="utf-8").strip()
+
+        # 1. Probe rejects bad credentials gracefully (200 ok=False error=auth)
+        st, _, bad_probe = _http_json(
+            port, "POST", "/api/v1/models/probe", token=token,
+            body={"provider": "openai_compat", "base_url": "https://litellm.example/v1", "api_key": "sk-wrong"},
+        )
+        assert st == 200 and bad_probe["ok"] is False and bad_probe["error"] == "auth"
+
+        # 2. Probe with provider="custom" auto-detects openai_compat and returns models without mutating kernel.toml
+        st, _, ok_probe = _http_json(
+            port, "POST", "/api/v1/models/probe", token=token,
+            body={"provider": "custom", "base_url": "https://litellm.example/v1/", "api_key": gw_secret},
+        )
+        assert st == 200 and ok_probe["ok"] is True
+        assert ok_probe["protocol"] == "openai_compat"
+        assert ok_probe["base_url"] == "https://litellm.example/v1"
+        assert [m["id"] for m in ok_probe["models"]] == ["gpt-5", "gemini-2.5-pro"]
+        assert gw_secret not in json.dumps(ok_probe)
+        assert KernelConfig.load(home).root.provider == "anthropic"
+
+        # 3. Invalid base_url fails closed with 400
+        st, _, _ = _http_json(
+            port, "POST", "/api/v1/models/probe", token=token,
+            body={"provider": "openai_compat", "base_url": "ftp://bad.example", "api_key": gw_secret},
+        )
+        assert st == 400
+
+        # 4. Hot switch to Custom API stores key in 0600 runtime/*.key, never in inbox_queue/kernel.toml, rotates epoch
+        st, _, queued = _http_json(
+            port, "POST", "/api/v1/models/select", token=token,
+            body={
+                "provider": "openai_compat",
+                "base_url": "https://litellm.example/v1/",
+                "api_key": gw_secret,
+                "model": "gpt-5",
+                "confirm": True,
+            },
+        )
+        assert st == 202 and queued["queued"] is True
+        assert queued["provider"] == "openai_compat" and queued["model"] == "gpt-5"
+        assert queued["base_url"] == "https://litellm.example/v1"
+        assert gw_secret not in json.dumps(queued)
+
+        # Ensure raw API key never landed in SQLite inbox_queue
+        raw_inbox = rt.db.conn.execute("SELECT payload FROM inbox_queue").fetchall()
+        assert all(gw_secret not in str(row[0]) for row in raw_inbox)
+
+        rt.pump()
+        tick()
+
+        new_cfg = KernelConfig.load(home)
+        assert new_cfg.root.provider == "openai_compat"
+        assert new_cfg.root.model == "gpt-5"
+        assert new_cfg.root.base_url == "https://litellm.example/v1"
+        assert gw_secret not in (home / "kernel.toml").read_text(encoding="utf-8")
+        key_file = Path(new_cfg.root.api_key_ref.removeprefix("file://"))
+        assert key_file.is_file() and (key_file.stat().st_mode & 0o777) == 0o600
+        assert key_file.read_text(encoding="utf-8") == gw_secret
+        assert rt.route == rt.mmu.recipient == rt.db.get_meta("recipient")
+        # Scrubber now redacts the newly saved Custom API key
+        assert gw_secret not in rt.scrubber.scrub(f"leaked {gw_secret}")
+
+        # 5. GET /api/v1/models now queries the newly configured gateway seamlessly
+        st, _, roster = _http_json(port, "GET", "/api/v1/models?refresh=1", token=token)
+        assert st == 200
+        assert roster["active"]["provider"] == "openai_compat"
+        assert roster["active"]["model"] == "gpt-5"
+        assert roster["active"]["base_url"] == "https://litellm.example/v1"
+        assert [m["id"] for m in roster["models"]] == ["gpt-5", "gemini-2.5-pro"]

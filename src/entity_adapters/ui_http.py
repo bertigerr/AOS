@@ -16,6 +16,7 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import sqlite3
 import threading
 import time
@@ -28,12 +29,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from entity import __version__, memory
-from entity.config import KernelConfig, atomic_write_text
+from entity.config import KernelConfig, WorkbenchManifest, atomic_write_text, resolve_secret_ref
+from entity.ctl import resolve_skill_dir, resolve_skill_entrypoint, run_brokered_skill, run_sandboxed_skill
 from entity.daemon import KernelRuntime
 from entity.db import KernelDB
-from entity.model import StreamEvent
-from entity.sandbox import SandboxViolationError
-from entity_adapters import pilot_log, reflect, setup_flow, skills, tasks
+from entity.model import StreamEvent, TransportFn
+from entity.sandbox import SandboxViolationError, resolve_workbench_secrets_dir
+from entity_adapters import http, pilot_log, reflect, setup_flow, skills, tasks
 from entity_adapters.operator import node_scrubber
 
 DEFAULT_UI_PORT = 7700
@@ -45,6 +47,16 @@ SSE_KEEPALIVE_SEC = 15.0
 RATE_LIMIT_WINDOW_SEC = 60.0
 MAX_REQUESTS_PER_WINDOW = 180
 MAX_AUTH_FAILURES_PER_WINDOW = 20
+MAX_CONCURRENT_SKILL_RUNS = 4
+DEFAULT_SKILL_TIMEOUT_SEC = 30
+MAX_SKILL_TIMEOUT_SEC = 60
+MAX_SKILL_ARGS = 64
+MAX_SKILL_ARG_CHARS = 4096
+MODEL_CATALOG_TTL_SEC = 60.0
+
+
+class _ConcurrencyLimitError(RuntimeError):
+    """Raised when too many direct UI skill executions are already running."""
 
 _PID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _DIFF_ACTION_RE = re.compile(r"^/api/v1/diffs/([^/]+)/(approve|reject)$")
@@ -139,14 +151,19 @@ class UIBackend:
         *,
         allowed_origins: Sequence[str] = (),
         token: str | None = None,
+        model_transport: TransportFn | None = None,
     ) -> None:
         self.rt = rt
         self.home = rt.config.home
         self.token = token or secrets.token_urlsafe(32)
         self.allowed_origins = frozenset(_normalize_origin(o) for o in allowed_origins if o.strip())
+        self.model_transport: TransportFn = model_transport or http.stdlib_http_transport
         self.bus = UIEventBus()
         self.req_limiter = _RateLimiter(limit=MAX_REQUESTS_PER_WINDOW)
         self.auth_limiter = _RateLimiter(limit=MAX_AUTH_FAILURES_PER_WINDOW)
+        self._skill_sem = threading.BoundedSemaphore(MAX_CONCURRENT_SKILL_RUNS)
+        self._model_cache_lock = threading.Lock()
+        self._model_cache: tuple[tuple[str, str], float, list[dict[str, str]]] | None = None
         self._state_lock = threading.Lock()
         self._state: dict[str, Any] = {}
         self.refresh_state()
@@ -188,8 +205,10 @@ class UIBackend:
         """KernelRuntime.event_sink callback (called on the runtime owner thread)."""
         payload = dict(event.data)
         self.bus.publish(event.kind, payload)
-        if event.kind in {"turn_start", "epoch_rotated", "turn_done", "turn_error"}:
-            self.refresh_state()
+        if event.kind in {"turn_start", "epoch_rotated", "model_switched", "turn_done", "turn_error"}:
+            snap = self.refresh_state()
+            if event.kind in {"epoch_rotated", "model_switched"}:
+                self.bus.publish("snapshot", snap)
 
     def _ro_conn(self) -> sqlite3.Connection:
         uri = (self.home / "runtime" / "kernel.sqlite").as_uri() + "?mode=ro"
@@ -348,8 +367,206 @@ class UIBackend:
                     })
         return {"installed": installed, "staged": skills.list_staged_skills(cfg)}
 
+    def run_skill(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Run an installed deterministic workbench skill directly (~0 LLM tokens, scrubbed output)."""
+        wb_raw = body.get("workbench")
+        skill_raw = body.get("skill")
+        if not isinstance(wb_raw, str) or not wb_raw.strip():
+            raise ValueError("workbench must be a non-empty string")
+        if not isinstance(skill_raw, str) or not skill_raw.strip():
+            raise ValueError("skill must be a non-empty string")
+        wb_id, skill_name = wb_raw.strip(), skill_raw.strip()
+
+        raw_args = body.get("args", [])
+        if raw_args is None:
+            skill_args: list[str] = []
+        elif isinstance(raw_args, list) and all(isinstance(a, str) for a in raw_args):
+            if len(raw_args) > MAX_SKILL_ARGS or any(len(a) > MAX_SKILL_ARG_CHARS for a in raw_args):
+                raise ValueError("Skill args exceed allowed bounds")
+            skill_args = list(raw_args)
+        else:
+            raise ValueError("args must be a list of strings")
+
+        raw_timeout = body.get("timeout_sec", DEFAULT_SKILL_TIMEOUT_SEC)
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int):
+            raise ValueError("timeout_sec must be an integer")
+        timeout_sec = max(1, min(raw_timeout, MAX_SKILL_TIMEOUT_SEC))
+
+        cfg = self._load_cfg()
+        wb_root = cfg.mounts.get(wb_id)
+        if wb_root is None:
+            raise FileNotFoundError(f"Workbench {wb_id!r} is not mounted")
+
+        manifest = WorkbenchManifest.load_optional(wb_id, wb_root)
+        skill_dir, is_wb_local = resolve_skill_dir(manifest, skill_name)
+        entrypoint = resolve_skill_entrypoint(skill_dir, skill_name)
+        is_brokered = f"{wb_id}/{skill_name}" in cfg.security.broker_skills
+        scrubber = node_scrubber(cfg)
+        scratch = self.home / "runtime" / "scratch"
+
+        if not is_brokered:
+            skill_md = skill_dir / "SKILL.md"
+            if not is_wb_local or not skill_md.is_file() or skill_md.is_symlink():
+                raise SandboxViolationError(f"Skill {wb_id}/{skill_name} is not an approved workbench skill")
+
+        if not self._skill_sem.acquire(blocking=False):
+            raise _ConcurrencyLimitError("Too many concurrent skill executions")
+        t0 = time.monotonic()
+        try:
+            if is_brokered:
+                refs = (cfg.root.api_key_ref, cfg.telegram.bot_token_ref)
+                base_secrets = [v for r in refs if (v := resolve_secret_ref(r, required=False))]
+                rc, raw_out = run_brokered_skill(
+                    workbench=manifest,
+                    entrypoint=entrypoint,
+                    skill_args=skill_args,
+                    scratch_home=scratch,
+                    base_secrets=base_secrets,
+                    timeout_sec=timeout_sec,
+                )
+            else:
+                hidden_secrets = [resolve_workbench_secrets_dir(p) for p in cfg.mounts.values()]
+                rc, raw_out = run_sandboxed_skill(
+                    workbench=manifest,
+                    entrypoint=entrypoint,
+                    skill_args=skill_args,
+                    agentos_home=self.home,
+                    scratch_home=scratch,
+                    scrubber=scrubber,
+                    hidden_secret_dirs=hidden_secrets,
+                    timeout_sec=timeout_sec,
+                )
+        finally:
+            self._skill_sem.release()
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        output = scrubber.scrub(raw_out)
+        parsed_json: object | None = None
+        stripped = output.strip()
+        if stripped.startswith(("{", "[")):
+            with suppress(json.JSONDecodeError):
+                parsed_json = json.loads(stripped)
+
+        result: dict[str, Any] = {
+            "workbench": wb_id,
+            "skill": skill_name,
+            "broker": is_brokered,
+            "exit_code": rc,
+            "ok": rc == 0,
+            "duration_ms": duration_ms,
+            "output": output,
+        }
+        if parsed_json is not None:
+            result["json"] = parsed_json
+        return result
+
     def get_setup_state(self) -> dict[str, Any]:
         return setup_flow.dispatch_setup(self.home, {"op": "setup_state"})
+
+    def get_models(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Return active ROOT LLM config, live provider model catalog, and worker profile roster."""
+        cfg = self._load_cfg()
+        root = cfg.root
+        cache_key = (root.provider, root.base_url)
+        now = time.monotonic()
+        models: list[dict[str, str]] = []
+        catalog_error = ""
+
+        if root.provider == "chatgpt":
+            models = [{"id": root.model, "label": root.model}]
+        else:
+            cached: list[dict[str, str]] | None = None
+            if not refresh:
+                with self._model_cache_lock:
+                    if (
+                        self._model_cache is not None
+                        and self._model_cache[0] == cache_key
+                        and (now - self._model_cache[1]) < MODEL_CATALOG_TTL_SEC
+                    ):
+                        cached = list(self._model_cache[2])
+            if cached is not None:
+                models = cached
+            else:
+                try:
+                    api_key = resolve_secret_ref(root.api_key_ref, required=False)
+                    if not api_key:
+                        catalog_error = "unconfigured"
+                    else:
+                        rows = setup_flow.list_models(
+                            root.provider,
+                            root.base_url,
+                            api_key,
+                            transport=self.model_transport,
+                        )
+                        models = [
+                            {"id": str(r["id"]), "label": str(r.get("label") or r["id"])}
+                            for r in rows
+                            if r.get("id")
+                        ]
+                        with self._model_cache_lock:
+                            self._model_cache = (cache_key, now, list(models))
+                except setup_flow.SetupError as exc:
+                    catalog_error = exc.code
+                except (ValueError, OSError):
+                    catalog_error = "network"
+
+        if root.model and not any(m["id"] == root.model for m in models):
+            models.insert(0, {"id": root.model, "label": root.model})
+
+        harnesses_out: list[dict[str, Any]] = []
+        harness_info: dict[str, tuple[bool, bool]] = {}
+        for name, h in sorted(cfg.harnesses.items()):
+            installed = bool(h.cmd and shutil.which(h.cmd[0]))
+            harness_info[name] = (h.enabled, installed)
+            harnesses_out.append({"name": name, "enabled": h.enabled, "installed": installed})
+
+        profiles_out: list[dict[str, Any]] = []
+        for name, p in sorted(cfg.profiles.items()):
+            h_enabled, h_installed = harness_info.get(p.harness, (False, False))
+            profiles_out.append({
+                "name": name,
+                "harness": p.harness,
+                "model": p.model,
+                "max_cost_usd": p.max_cost_usd,
+                "timeout_sec": p.timeout_sec,
+                "harness_enabled": h_enabled,
+                "harness_installed": h_installed,
+            })
+
+        return {
+            "active": {
+                "provider": root.provider,
+                "model": root.model,
+                "auth": "chatgpt_plan" if root.provider == "chatgpt" else "api_key",
+                "base_url": root.base_url,
+                "context_window_tokens": root.context_window_tokens,
+                "max_output_tokens": root.max_output_tokens,
+                "switchable": root.provider != "chatgpt",
+            },
+            "models": models,
+            "catalog_error": catalog_error,
+            "profiles": profiles_out,
+            "harnesses": harnesses_out,
+        }
+
+    def enqueue_model_switch(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Queue a P0 operator model switch (requires explicit confirm=True; rotates epoch cleanly)."""
+        if body.get("confirm") is not True:
+            raise ValueError("Explicit confirm=true required to switch ROOT model and rotate epoch")
+        raw_model = body.get("model")
+        if not isinstance(raw_model, str):
+            raise ValueError("model must be a string")
+        target = raw_model.strip()
+        if not target or len(target) > 255 or not target.isprintable() or any(ch.isspace() for ch in target):
+            raise ValueError("Invalid target model name")
+        cfg = self._load_cfg()
+        if cfg.root.provider == "chatgpt":
+            raise ValueError("Use `entity chatgpt model --model SLUG` for ChatGPT plan accounts")
+        scrubber = node_scrubber(cfg)
+        payload = json.dumps({"model": target}, ensure_ascii=False)
+        with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            eid = db.enqueue_inbox(priority=0, source="operator", event_type="switch_model", payload=payload)
+        return {"event_id": eid, "model": target, "queued": True}
 
     # ---- Write / control endpoints (durable inbox_queue IPC) ----
 
@@ -550,6 +767,10 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/skills":
                 self._send_json(200, backend.get_skills(), origin=origin)
                 return
+            if path == "/api/v1/models":
+                refresh = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
+                self._send_json(200, backend.get_models(refresh=refresh), origin=origin)
+                return
             if path == "/api/v1/setup":
                 self._send_json(200, backend.get_setup_state(), origin=origin)
                 return
@@ -589,6 +810,12 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/pilot-log":
                 self._send_json(201, backend.add_pilot_log(body), origin=origin)
                 return
+            if path == "/api/v1/skills/run":
+                self._send_json(200, backend.run_skill(body), origin=origin)
+                return
+            if path == "/api/v1/models/select":
+                self._send_json(202, backend.enqueue_model_switch(body), origin=origin)
+                return
             if (m := _DIFF_ACTION_RE.fullmatch(path)) is not None:
                 self._send_json(200, backend.decide_diff(m.group(1), m.group(2)), origin=origin)
                 return
@@ -598,6 +825,8 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(202, backend.enqueue_worker_action(m.group(1), action, answer=answer), origin=origin)
                 return
             self._send_json(404, {"error": "not_found", "message": "Endpoint not found"}, origin=origin)
+        except _ConcurrencyLimitError:
+            self._send_json(429, {"error": "busy", "message": "Too many concurrent skill executions"}, origin=origin)
         except FileNotFoundError:
             self._send_json(404, {"error": "not_found", "message": "Resource not found"}, origin=origin)
         except (ValueError, SandboxViolationError):
@@ -658,6 +887,7 @@ def serve_ui(
     *,
     port: int = DEFAULT_UI_PORT,
     allowed_origins: Sequence[str] = (),
+    model_transport: TransportFn | None = None,
 ) -> Iterator[tuple[int, Path, Callable[[], None]]]:
     """Start the loopback 127.0.0.1 HTTP+SSE UI server alongside KernelRuntime.
 
@@ -666,7 +896,7 @@ def serve_ui(
     """
     if not (0 <= port <= 65535):
         raise ValueError("UI port must be in 0..65535")
-    backend = UIBackend(rt, allowed_origins=allowed_origins)
+    backend = UIBackend(rt, allowed_origins=allowed_origins, model_transport=model_transport)
     server = _UIHTTPServer(("127.0.0.1", port), backend)
     bound_port = int(server.server_address[1])
     token_path = rt.config.home / "runtime" / "ui.token"

@@ -42,6 +42,8 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.agentos/runtime/ui.token)
 | `POST /api/v1/rotate` | `{"note": "..."}` | `202 {event_id, queued}` | Trigger clean epoch rotation (`hot_rotate`) |
 | `GET /api/v1/events` | — | `200 text/event-stream` | Live SSE stream (`snapshot`, `turn_start`, `text_delta`, `tool_start`, `tool_end`, `epoch_rotated`, `turn_done`, `turn_error`, `: ping`) |
 | `GET /api/v1/setup` | — | `200` setup snapshot | Read-only provider/auth readiness and onboarding state |
+| `GET /api/v1/models` | `?refresh=1` (optional) | `200 {active, models, catalog_error, profiles, harnesses}` | Active ROOT LLM config, live provider/LiteLLM model catalog (60s cache), and worker profile/harness roster |
+| `POST /api/v1/models/select` | `{"model": "...", "confirm": true}` | `202 {event_id, model, queued}` | Hot-switch the active ROOT model on the current provider/gateway, re-authorize `recipient()`, and cleanly rotate the epoch |
 
 ### Action Cards (Reflection Diffs & Skills)
 
@@ -52,6 +54,7 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.agentos/runtime/ui.token)
 | `POST /api/v1/diffs/<id>/approve` | `{}` | `200` apply receipt | Base-hash verified atomic diff apply |
 | `POST /api/v1/diffs/<id>/reject` | `{}` | `200` reject receipt | Discard pending diff |
 | `GET /api/v1/skills` | — | `200 {installed, staged}` | Installed workbench skills (`broker` flag) and quarantined staged skills |
+| `POST /api/v1/skills/run` | `{"workbench", "skill", "args"?, "timeout_sec"?}` | `200 {workbench, skill, broker, exit_code, ok, duration_ms, output, json?}` | Execute an installed deterministic workbench skill directly (`~0` LLM tokens; brokered `.creds/` or offline `bwrap` with scrubbed output) |
 
 ### Sidebar Tabs (Tasks, Pilot Log, Memory)
 
@@ -84,7 +87,8 @@ Each frame follows standard SSE (`event: <name>\ndata: <json>\n\n`), with `: pin
 - `text_delta`: `{"text": "chunk..."}` *(scrubbed preview delta; never triggers tool calls)*
 - `tool_start`: `{"event_id": 12, "call_id": "c1", "name": "fs_read"}`
 - `tool_end`: `{"event_id": 12, "call_id": "c1", "name": "fs_read", "is_error": false, "output_preview": "..."}`
-- `epoch_rotated`: `{"closed_epoch_id": 3, "new_epoch_id": 4}`
+- `epoch_rotated`: `{"closed_epoch_id": 3, "new_epoch_id": 4}` *(followed by an updated `snapshot`)*
+- `model_switched`: `{"provider": "anthropic", "model": "claude-opus-4-5", "epoch_id": 4}` *(followed by an updated `snapshot`)*
 - `turn_done`: `{"event_id": 12, "epoch_id": 3, "status": "completed", "reply_text": "...", "ctx_pct": 14.2, "kv_hit_pct": 88.5, "rotated_to_epoch": null}`
 - `turn_error`: `{"event_id": 12, "error": "cancelled" | "<ExceptionClass>"}`
 

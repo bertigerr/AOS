@@ -10,13 +10,21 @@ import logging
 import os
 import shlex
 import threading
+import tomllib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
 from entity import memory, meter
-from entity.config import KernelConfig, RootConfig, WorkbenchManifest, atomic_write_text, resolve_secret_ref
+from entity.config import (
+    KernelConfig,
+    RootConfig,
+    WorkbenchManifest,
+    atomic_write_text,
+    edit_root_settings,
+    resolve_secret_ref,
+)
 from entity.ctl import resolve_skill_dir, resolve_skill_entrypoint, run_brokered_skill, run_sandboxed_skill
 from entity.db import InboxEvent, KernelDB, digest, utc_now_iso
 from entity.mmu import EpochMMU, RotationRecord
@@ -254,10 +262,10 @@ class KernelRuntime:
         scrubber: SecretScrubber | None = None, max_tool_steps: int = 12,
         before_io_hook: Callable[[], None] | None = None, owner: str = "kernel",
         verbose: bool = False, extensions: KernelExtensions | None = None,
-        _lock: HomeRuntimeLock | None = None, _owns_db: bool = True,
+        _lock: HomeRuntimeLock | None = None, _owns_db: bool = True, _custom_llm: bool = True,
     ) -> None:
         self._lock = _lock if _lock is not None else HomeRuntimeLock.acquire(config.home, owner=owner)
-        self._owns_db, self._closed = _owns_db, False
+        self._owns_db, self._closed, self._custom_llm = _owns_db, False, _custom_llm
         try:
             self.config, self.db, self.llm = config, db, llm
             self.extensions = extensions or KernelExtensions()
@@ -311,7 +319,10 @@ class KernelRuntime:
         except Exception:
             lock.release()
             raise
-        return cls(cfg, db, client, owner=owner, verbose=verbose, extensions=ext, _lock=lock, _owns_db=True)
+        return cls(
+            cfg, db, client, owner=owner, verbose=verbose, extensions=ext,
+            _lock=lock, _owns_db=True, _custom_llm=(llm is not None),
+        )
 
     def __enter__(self) -> KernelRuntime:
         return self
@@ -527,6 +538,59 @@ class KernelRuntime:
                 )
                 self._notify_epoch_rotated(rec)
                 notice = f"[P0 interrupt] Hot-rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}"
+            elif ev.event_type == "switch_model":
+                try:
+                    if ev.source != "operator":
+                        raise ValueError("Only local operator requests are accepted")
+                    self._mark_dispatch(ev.id)
+                    target_model = str(payload.get("model", "")).strip()
+                    if (
+                        not target_model
+                        or len(target_model) > 255
+                        or not target_model.isprintable()
+                        or any(ch.isspace() for ch in target_model)
+                    ):
+                        raise ValueError("Invalid target model name")
+                    if self.config.root.provider == "chatgpt":
+                        raise ValueError("Use `entity chatgpt model --model SLUG` for ChatGPT plan accounts")
+                    if target_model == self.config.root.model:
+                        notice = f"[P0 interrupt] Active model is already {target_model}"
+                    else:
+                        cfg_path = self.config.home / "kernel.toml"
+                        original = cfg_path.read_text(encoding="utf-8")
+                        updated_toml = edit_root_settings(self.config.home, original, {"model": target_model})
+                        new_cfg = KernelConfig.from_dict(self.config.home, tomllib.loads(updated_toml))
+                        new_llm = (
+                            self.extensions.llm_factory(new_cfg.root)
+                            if (not self._custom_llm and self.extensions.llm_factory is not None)
+                            else self.llm
+                        )
+                        atomic_write_text(cfg_path, updated_toml, mode=0o600)
+                        prev_epoch = self.mmu.epoch_id
+                        self.config = new_cfg
+                        self.mmu.config = new_cfg
+                        self.procmgr.config = new_cfg
+                        self.db.model = f"{new_cfg.root.provider}/{new_cfg.root.model}"
+                        self.route = new_cfg.recipient()
+                        self.llm = new_llm
+                        self.mmu.authorize(f"{prev_epoch}:{self.route}")
+                        self._emit(
+                            "epoch_rotated",
+                            closed_epoch_id=prev_epoch,
+                            new_epoch_id=self.mmu.epoch_id,
+                        )
+                        self._emit(
+                            "model_switched",
+                            provider=new_cfg.root.provider,
+                            model=new_cfg.root.model,
+                            epoch_id=self.mmu.epoch_id,
+                        )
+                        notice = (
+                            f"[P0 interrupt] Switched ROOT model to {new_cfg.root.provider}/{new_cfg.root.model} "
+                            f"(epoch {prev_epoch} -> {self.mmu.epoch_id})"
+                        )
+                except (ValueError, KeyError, OSError) as exc:
+                    notice = f"Error: {self.scrubber.scrub(str(exc))}"
             else:
                 notice = f"[P0 interrupt] Processed {ev.event_type} from {ev.source}"
             self.db.append_ui_log(sender="system_notice", channel="kernel", epoch_id=self.mmu.epoch_id, content=notice)

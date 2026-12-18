@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from test_release import USAGE
 
-from entity.config import KernelConfig, RootConfig, init_agentos_home, mount_workbench
+from entity.config import KernelConfig, RootConfig, add_broker_skill, init_agentos_home, mount_workbench
 from entity.daemon import KernelRuntime
 from entity.model import (
     ChatMessage,
@@ -438,3 +438,136 @@ def test_bare_kernel_emits_stream_events_without_adapters(tmp_path: Path) -> Non
         turn = rt.handle_user_message("ping")
         assert turn.reply_text == "ab"
     assert [e.kind for e in seen] == ["turn_start", "text_delta", "text_delta", "turn_done"]
+
+
+def test_ui_http_skills_run_brokered_json_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root_secret = "sk-root-secret-0123456789abcdef01234567"
+    wb_secret = "pat-workstation-secret-9876543210fedcba"
+    monkeypatch.setenv("AGENTOS_ROOT_API_KEY", root_secret)
+    home = init_agentos_home(tmp_path / "node").home
+
+    wb = tmp_path / "workstation"
+    (wb / "skills" / "workstation" / "scripts").mkdir(parents=True)
+    (wb / ".creds").mkdir(mode=0o700)
+    (wb / ".creds" / "corp_jira.json").write_text(json.dumps({"type": "bearer", "token": wb_secret}))
+    (wb / "workbench.toml").write_text('[workbench]\nid = "workstation"\n')
+    (wb / "skills" / "workstation" / "SKILL.md").write_text("# Workstation\n")
+    (wb / "skills" / "workstation" / "scripts" / "run.py").write_text(
+        "import json, sys\n"
+        f"payload = {{'schema': 'aos.workstation.v1', 'ok': True, 'args': sys.argv[1:], 'leak': {wb_secret!r}}}\n"
+        "print(json.dumps(payload))\n"
+    )
+    mount_workbench(home, wb)
+    add_broker_skill(home, "workstation/workstation")
+
+    llm = _StreamingFakeLLM([])
+    with open_runtime(home, llm=llm, owner="service") as rt, serve_ui(rt, port=0) as (port, token_path, _tick):
+        token = token_path.read_text(encoding="utf-8").strip()
+
+        # 1. Valid brokered JSON skill run (parses JSON and scrubs .creds secret)
+        st, _, res = _http_json(
+            port,
+            "POST",
+            "/api/v1/skills/run",
+            token=token,
+            body={"workbench": "workstation", "skill": "workstation", "args": ["status"]},
+        )
+        assert st == 200
+        assert res["ok"] is True and res["exit_code"] == 0 and res["broker"] is True
+        assert res["json"]["schema"] == "aos.workstation.v1"
+        assert res["json"]["args"] == ["status"]
+        assert wb_secret not in res["output"]
+        assert wb_secret not in json.dumps(res)
+
+        # 2. Validation and fail-closed error cases
+        st, _, _ = _http_json(
+            port, "POST", "/api/v1/skills/run", token=token,
+            body={"workbench": "missing-wb", "skill": "workstation"},
+        )
+        assert st == 404
+
+        st, _, _ = _http_json(
+            port, "POST", "/api/v1/skills/run", token=token,
+            body={"workbench": "workstation", "skill": "workstation", "args": "not-a-list"},
+        )
+        assert st == 400
+
+        st, _, _ = _http_json(
+            port, "POST", "/api/v1/skills/run", token=token,
+            body={"workbench": "workstation", "skill": "workstation", "timeout_sec": True},
+        )
+        assert st == 400
+
+        st, _, _ = _http_json(
+            port, "POST", "/api/v1/skills/run", token=token,
+            body={"workbench": "workstation", "skill": "../escape"},
+        )
+        assert st == 400
+
+
+def test_ui_http_models_roster_and_hot_switch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTOS_ROOT_API_KEY", "sk-roster-secret-0123456789abcdef")
+    home = init_agentos_home(tmp_path / "node").home
+    catalog_payload = json.dumps({
+        "data": [
+            {"id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5"},
+            {"id": "claude-opus-4-5", "display_name": "Claude Opus 4.5"},
+        ]
+    }).encode("utf-8")
+
+    def fake_catalog_transport(
+        _method: str, _url: str, _headers: Any, _body: bytes, _timeout: float
+    ) -> tuple[int, bytes]:
+        return 200, catalog_payload
+
+    llm = _StreamingFakeLLM([])
+    with open_runtime(home, llm=llm, owner="service") as rt, serve_ui(
+        rt, port=0, model_transport=fake_catalog_transport
+    ) as (port, token_path, tick):
+        token = token_path.read_text(encoding="utf-8").strip()
+
+        # 1. GET /api/v1/models returns active ROOT model, live catalog, and worker roster
+        st, _, roster = _http_json(port, "GET", "/api/v1/models", token=token)
+        assert st == 200
+        assert roster["active"]["provider"] == "anthropic"
+        assert roster["active"]["switchable"] is True
+        assert roster["catalog_error"] == ""
+        assert [m["id"] for m in roster["models"]] == ["claude-sonnet-4-5", "claude-opus-4-5"]
+        assert isinstance(roster["profiles"], list) and len(roster["profiles"]) >= 1
+        assert isinstance(roster["harnesses"], list) and len(roster["harnesses"]) >= 1
+
+        # 2. Missing explicit confirm=true is rejected
+        st, _, _ = _http_json(
+            port, "POST", "/api/v1/models/select", token=token,
+            body={"model": "claude-opus-4-5"},
+        )
+        assert st == 400
+
+        # 3. Valid hot model switch rebinds recipient, rotates epoch cleanly, and updates state
+        st, _, queued = _http_json(
+            port, "POST", "/api/v1/models/select", token=token,
+            body={"model": "claude-opus-4-5", "confirm": True},
+        )
+        assert st == 202 and queued["queued"] is True and queued["model"] == "claude-opus-4-5"
+
+        events: list[StreamEvent] = []
+        orig_sink = rt.event_sink
+
+        def tap(ev: StreamEvent) -> None:
+            events.append(ev)
+            if orig_sink is not None:
+                orig_sink(ev)
+
+        rt.event_sink = tap
+        rt.pump()
+        tick()
+
+        assert any(ev.kind == "epoch_rotated" for ev in events)
+        assert any(ev.kind == "model_switched" and ev.data.get("model") == "claude-opus-4-5" for ev in events)
+
+        st, _, state_after = _http_json(port, "GET", "/api/v1/state", token=token)
+        assert st == 200
+        assert state_after["model"] == "claude-opus-4-5"
+        assert state_after["epoch_id"] == 2
+        assert KernelConfig.load(home).root.model == "claude-opus-4-5"
+        assert rt.route == rt.mmu.recipient == rt.db.get_meta("recipient")

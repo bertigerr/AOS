@@ -13,6 +13,7 @@ StreamEventKind = Literal[
     "tool_start",
     "tool_end",
     "epoch_rotated",
+    "model_switched",
     "turn_done",
     "turn_error",
 ]

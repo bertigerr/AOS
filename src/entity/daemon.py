@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import shlex
+import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
@@ -21,13 +22,18 @@ from entity.db import InboxEvent, KernelDB, digest, utc_now_iso
 from entity.mmu import EpochMMU, RotationRecord
 from entity.model import (
     ConfiguredLLMClient,
+    EventSink,
     LLMClient,
     LLMError,
     LLMRequest,
     LLMResponse,
+    StreamEvent,
+    StreamEventKind,
+    StreamingLLMClient,
     ToolCall,
     ToolResult,
     ToolSpec,
+    TurnCancelledError,
 )
 from entity.procmgr import ProcessManager
 from entity.sandbox import (
@@ -269,6 +275,10 @@ class KernelRuntime:
                 config, self.scrubber, base_secrets=tuple(extra), complete=self.complete
             )
             self.max_tool_steps, self._before_io_hook = max(1, max_tool_steps), before_io_hook
+            self.event_sink: EventSink | None = None
+            self._cancel_lock = threading.Lock()
+            self._cancel_turn: threading.Event | None = None
+            self._active_turn_id: int | None = None
         except Exception:
             if self._owns_db:
                 db.close()
@@ -321,6 +331,29 @@ class KernelRuntime:
         if log.exists() and json.loads(log.read_bytes())["scope"] != self.db.get_meta(f"focus:{epoch}"):
             raise ContextDenied("Private recall no longer authorized; rotate locally")
 
+    def request_cancel(self) -> bool:
+        """Signal cancellation for an in-flight ROOT turn. Thread-safe."""
+        with self._cancel_lock:
+            if self._active_turn_id is None or self._cancel_turn is None:
+                return False
+            self._cancel_turn.set()
+            return True
+
+    def is_turn_active(self) -> bool:
+        with self._cancel_lock:
+            return self._active_turn_id is not None
+
+    def _emit(self, kind: StreamEventKind, **data: Any) -> None:
+        sink = self.event_sink
+        if sink is None:
+            return
+        clean = {k: (self.scrubber.scrub(v) if isinstance(v, str) else v) for k, v in data.items()}
+        try:
+            sink(StreamEvent(kind=kind, data=clean))
+        except Exception:
+            # Never let a disconnected or misbehaving UI listener disrupt a kernel turn.
+            logging.getLogger(__name__).debug("Ignored event_sink error on %s", kind)
+
     def complete(self, request: LLMRequest, task: str = "root", timeout: float = 120.0,
                  run: int = 0) -> LLMResponse:
         client = self.llm
@@ -351,7 +384,20 @@ class KernelRuntime:
                 raise
             meter.dispatch(db, op)
             try:
-                result = client.complete(request)
+                with self._cancel_lock:
+                    cancel = self._cancel_turn if task == "root" else None
+                if task == "root" and (self.event_sink is not None or cancel is not None) and isinstance(
+                    client, StreamingLLMClient
+                ):
+                    result = client.complete_stream(
+                        request,
+                        on_text=(lambda chunk: self._emit("text_delta", text=chunk))
+                        if self.event_sink is not None
+                        else None,
+                        cancel=cancel,
+                    )
+                else:
+                    result = client.complete(request)
             except BaseException:
                 meter.uncertain(db, op)
                 raise
@@ -437,6 +483,7 @@ class KernelRuntime:
                     note=self.scrubber.scrub(str(payload.get("note", "P0 hot-rotate"))),
                     reason="p0_hot_rotate", allow_emergency_clamp=True,
                 )
+                self._emit("epoch_rotated", closed_epoch_id=rec.closed_epoch_id, new_epoch_id=rec.new_epoch_id)
                 notice = f"[P0 interrupt] Hot-rotated epoch {rec.closed_epoch_id} -> {rec.new_epoch_id}"
             else:
                 notice = f"[P0 interrupt] Processed {ev.event_type} from {ev.source}"
@@ -528,7 +575,9 @@ class KernelRuntime:
                     self.db.conn.execute("UPDATE inbox_queue SET status='PENDING' WHERE id=?", (ev.id,))
                 raise
             else:
-                if isinstance(exc, ContextDenied | meter.BudgetError):
+                if isinstance(exc, TurnCancelledError):
+                    message = "Turn cancelled by operator."
+                elif isinstance(exc, ContextDenied | meter.BudgetError):
                     message = f"Error: {exc}"
                 elif isinstance(exc, LLMError) and str(exc).startswith("LLM HTTP "):
                     message = f"Error: {self.scrubber.scrub(str(exc))}. Check provider settings and entity diagnose."
@@ -601,8 +650,13 @@ class KernelRuntime:
         verbose = self.verbose or (ev.source == "operator" and data.get("verbose") == "yes")
         trace = _TurnTrace(self.config.home / "logs/verbose.jsonl" if verbose else None,
                            ev.id, self.run_id, self.scrubber.scrub)
+        cancel_ev = threading.Event()
+        with self._cancel_lock:
+            self._active_turn_id = ev.id
+            self._cancel_turn = cancel_ev
         try:
             trace.record("start", channel=reply_channel, model=self.db.model, event_type=ev.event_type)
+            self._emit("turn_start", event_id=ev.id, epoch_id=self.mmu.epoch_id, channel=reply_channel)
             self.check_recipient()
             prior = self.db.event_entry(ev.id, "user")
             if not prior and self.mmu.input_event != ev.id:
@@ -665,6 +719,8 @@ class KernelRuntime:
                     status, final_reply = "paused", tr.output
                     break
                 for tc in calls:
+                    if cancel_ev.is_set():
+                        raise TurnCancelledError("Turn cancelled by operator")
                     key = self._attempt_key(tc)
                     reason, count = failures.get(key, ("", 0))
                     if count >= 2:
@@ -714,7 +770,16 @@ class KernelRuntime:
                                     local=not skill_brokered, bounded=not skill_brokered,
                                 )
                                 meter.dispatch(self.db, op)
+                            self._emit("tool_start", event_id=ev.id, call_id=tc.call_id, name=name)
                             tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=last_clean)
+                            self._emit(
+                                "tool_end",
+                                event_id=ev.id,
+                                call_id=tc.call_id,
+                                name=name,
+                                is_error=tr.is_error,
+                                output_preview=tr.output[:300],
+                            )
                             if (name == "bash" or (name == "skill_run" and skill_brokered)) and tr.is_error:
                                 meter.uncertain(self.db, op)
                             else:
@@ -733,6 +798,7 @@ class KernelRuntime:
                         failures.pop(key, None)
                     if rot is not None:
                         rotated_to, reply_logged = rot.new_epoch_id, True
+                        self._emit("epoch_rotated", closed_epoch_id=rot.closed_epoch_id, new_epoch_id=rotated_to)
                         final_reply = last_clean or f"[Session rotated: epoch {rot.closed_epoch_id}->{rotated_to}]"
                         break
                     step_results.append(tr)
@@ -758,6 +824,7 @@ class KernelRuntime:
                 rotated_to = self.mmu.rotate_epoch(
                     cur, note="Emergency OOM fallback", reason="hard_oom_fallback", allow_emergency_clamp=True
                 ).new_epoch_id
+                self._emit("epoch_rotated", closed_epoch_id=ce, new_epoch_id=rotated_to)
                 reply_logged = True
             if not reply_logged:
                 self.db.append_ui_log(
@@ -769,12 +836,27 @@ class KernelRuntime:
                 rotated_to, status,
             )
             trace.record("finish", turn=turn)
+            self._emit(
+                "turn_done",
+                event_id=ev.id,
+                epoch_id=turn.epoch_id,
+                status=turn.status,
+                reply_text=turn.reply_text,
+                ctx_pct=turn.ctx_pct,
+                kv_hit_pct=turn.kv_hit_pct,
+                rotated_to_epoch=turn.rotated_to_epoch,
+            )
             return turn
         except Exception as exc:
             self.mmu.rollback_unanswered_user_turn(zone_c_checkpoint)
             trace.record("error", error=type(exc).__name__, detail=str(exc))
+            code = "cancelled" if isinstance(exc, TurnCancelledError) else type(exc).__name__
+            self._emit("turn_error", event_id=ev.id, error=code)
             raise
         finally:
+            with self._cancel_lock:
+                self._active_turn_id = None
+                self._cancel_turn = None
             self.mmu.heal_dangling_tool_calls()
 
     def _resolve_mounted_workbench(self, workbench_id: str) -> Path:

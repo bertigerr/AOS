@@ -1,15 +1,37 @@
 """Provider-independent contract used by ROOT and workers."""
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
 Role = Literal["user", "assistant", "tool"]
+StreamEventKind = Literal[
+    "turn_start",
+    "text_delta",
+    "tool_start",
+    "tool_end",
+    "epoch_rotated",
+    "turn_done",
+    "turn_error",
+]
 TransportFn = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
 
 class LLMError(RuntimeError):
     """Raised when an LLM HTTP call fails or returns a malformed payload."""
+
+class TurnCancelledError(LLMError):
+    """Raised when the operator cancels an in-flight LLM turn."""
+
+@dataclass(frozen=True, slots=True)
+class StreamEvent:
+    """Scrubbed live lifecycle event emitted by KernelRuntime to optional UI subscribers."""
+
+    kind: StreamEventKind
+    data: Mapping[str, Any]
+
+EventSink = Callable[[StreamEvent], None]
 
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
@@ -93,3 +115,14 @@ class ConfiguredLLMClient(Protocol):
     def check_configured(self) -> None: ...
     def with_timeout(self, seconds: float) -> LLMClient: ...
     def complete(self, request: LLMRequest) -> LLMResponse: ...
+
+
+@runtime_checkable
+class StreamingLLMClient(Protocol):
+    def complete_stream(
+        self,
+        request: LLMRequest,
+        *,
+        on_text: Callable[[str], None] | None = None,
+        cancel: threading.Event | None = None,
+    ) -> LLMResponse: ...

@@ -16,7 +16,7 @@ From the directory containing the release files, verify the checksums, then inst
 sha256sum -c SHA256SUMS
 python3.12 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index --no-deps ./agentos-1.1.2-py3-none-any.whl
+python -m pip install --no-index --no-deps ./agentos-1.2.0-py3-none-any.whl
 entity --version
 entity init
 ```

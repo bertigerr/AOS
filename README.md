@@ -1,4 +1,4 @@
-# AgentOS (`entity`) — 1.1.2
+# AgentOS (`entity`) — 1.2.0
 
 [Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [Desktop App](desktop/README.md) · [UI API](docs/UI_API.md) · [Tools & Skills](toolbox/TOOLS.md) · [Operations](docs/OPERATIONS.md) · [Workers](docs/WORKERS.md) · [Releasing](docs/RELEASING.md)
 
@@ -75,7 +75,7 @@ For `install.sh` installations, interactive chat/setup checks GitHub for a new s
 ```bash
 entity update --check           # check only, no installation
 entity update                   # latest stable GitHub Release, never downgrade automatically
-entity update --version 1.1.2   # example: a specific published release
+entity update --version 1.2.0   # example: a specific published release
 entity update --channel dev     # explicitly install the current main commit
 entity update --rollback        # previous installation, keep current history
 ```
@@ -102,6 +102,7 @@ AgentOS is designed for **one trusted user**. It requires SQLite 3.35+ with FTS5
 - **[Local HTTP+SSE UI API](docs/UI_API.md)** — `entity up --ui` streaming API on `127.0.0.1` for custom UIs and clients.
 - **[Tools, Skills & MCP](toolbox/TOOLS.md)** — custom tools, Agent Skills, broker permissions and local MCP stdio examples.
 - **[Corporate Workstation Workbench (`AOS-workstation`)](https://github.com/bertigerr/AOS-workstation)** — official open-source, multi-account, self-hosted-ready workbench for email, messengers, issue trackers, wikis, and source code hosting.
+- **[Vector Holo-HUD Web UI (`AOS-ui`)](https://github.com/bertigerr/AOS-ui)** — zero-build, offline-first FUI browser/PWA cockpit over `entity up --ui` (`COMMS`, `MMU Optical Dial`, `External Links / Workstation`, `Tasks`, `Sortie Monitor`, and `LLM Roster`).
 - **[Desktop App](desktop/README.md)** — minimalist Tauri 2 native desktop client for Linux and Windows/WSL2.
 - **[Updating & Releasing](docs/RELEASING.md)** — trunk-based workflow on `main`, 3-layer versioning rules, stable release checklist, and 3-contour update boundaries.
 

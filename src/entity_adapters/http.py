@@ -201,15 +201,22 @@ def _raise_http_error(provider: str, status: int, raw: bytes) -> None:
             raise LLMError("context_length_exceeded")
     raise LLMError(f"LLM HTTP {status} from {provider}")
 
+_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
 class HttpLLMClient:
     """The caller supplies the full history for every request."""
 
     def __init__(
         self, config: RootConfig, *, api_key: str | None = None, transport: TransportFn = stdlib_http_transport,
-        timeout_sec: float = 120.0
+        timeout_sec: float = 120.0, max_retries: int = 2, retry_base_sec: float = 0.5,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.config, self._key = config, api_key
         self._transport, self._timeout_sec = transport, timeout_sec
+        self._max_retries = max(0, int(max_retries))
+        self._retry_base_sec = max(0.0, float(retry_base_sec))
+        self._sleep_fn = sleep_fn
 
     def check_configured(self) -> None:
         if self.config.chatgpt_session:
@@ -219,7 +226,16 @@ class HttpLLMClient:
 
     def with_timeout(self, seconds: float) -> HttpLLMClient:
         return HttpLLMClient(self.config, api_key=self._key, transport=self._transport,
-                             timeout_sec=min(self._timeout_sec, max(0.1, seconds)))
+                             timeout_sec=min(self._timeout_sec, max(0.1, seconds)),
+                             max_retries=self._max_retries, retry_base_sec=self._retry_base_sec,
+                             sleep_fn=self._sleep_fn)
+
+    def _sleep_retry(self, delay: float, cancel: threading.Event | None = None) -> None:
+        if cancel is None:
+            self._sleep_fn(delay)
+            return
+        if cancel.wait(delay):
+            raise TurnCancelledError("Turn cancelled by operator")
 
     def _normalize_request(self, request: LLMRequest) -> LLMRequest:
         # Historical entries are untrusted data, including old tool and external notices.
@@ -288,21 +304,46 @@ class HttpLLMClient:
         cancel: threading.Event | None,
     ) -> tuple[int, str, bytes]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        if self._transport is _DEFAULT_TRANSPORT and stdlib_http_transport is _DEFAULT_TRANSPORT:
-            return stdlib_http_stream(
-                "POST", url, headers, body, self._timeout_sec, on_line=on_line, cancel=cancel
-            )
-        if cancel is not None and cancel.is_set():
-            raise TurnCancelledError("Turn cancelled by operator")
-        status, raw = self._transport("POST", url, headers, body, self._timeout_sec)
-        stripped = raw.lstrip()
-        ctype = "application/json" if stripped.startswith(b"{") else "text/event-stream"
-        if 200 <= status < 300 and ctype == "text/event-stream":
-            for line in raw.splitlines(keepends=True):
-                if cancel is not None and cancel.is_set():
-                    raise TurnCancelledError("Turn cancelled by operator")
+        deadline = time.monotonic() + self._timeout_sec
+        for attempt in range(self._max_retries + 1):
+            if cancel is not None and cancel.is_set():
+                raise TurnCancelledError("Turn cancelled by operator")
+            remaining = max(0.1, deadline - time.monotonic())
+            emitted = False
+
+            def tracked_line(line: bytes) -> None:
+                nonlocal emitted
+                emitted = True
                 on_line(line)
-        return status, ctype, raw
+
+            try:
+                if self._transport is _DEFAULT_TRANSPORT and stdlib_http_transport is _DEFAULT_TRANSPORT:
+                    status, ctype, raw = stdlib_http_stream(
+                        "POST", url, headers, body, remaining, on_line=tracked_line, cancel=cancel
+                    )
+                else:
+                    status, raw = self._transport("POST", url, headers, body, remaining)
+                    stripped = raw.lstrip()
+                    ctype = "application/json" if stripped.startswith(b"{") else "text/event-stream"
+                    if 200 <= status < 300 and ctype == "text/event-stream":
+                        for line in raw.splitlines(keepends=True):
+                            if cancel is not None and cancel.is_set():
+                                raise TurnCancelledError("Turn cancelled by operator")
+                            tracked_line(line)
+            except LLMError as exc:
+                if not emitted and attempt < self._max_retries and str(exc).startswith("LLM transport error"):
+                    delay = min(self._retry_base_sec * (2**attempt), 4.0)
+                    if deadline - time.monotonic() > delay + 0.1:
+                        self._sleep_retry(delay, cancel)
+                        continue
+                raise
+            if not emitted and status in _RETRYABLE_STATUSES and attempt < self._max_retries:
+                delay = min(self._retry_base_sec * (2**attempt), 4.0)
+                if deadline - time.monotonic() > delay + 0.1:
+                    self._sleep_retry(delay, cancel)
+                    continue
+            return status, ctype, raw
+        raise LLMError(f"LLM stream retry budget exhausted for {self.config.provider}")
 
     def _stream_anthropic(
         self,
@@ -546,10 +587,27 @@ class HttpLLMClient:
 
     def _post_json(self, url: str, headers: Mapping[str, str], payload: Mapping[str, Any]) -> Mapping[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        status, raw = self._transport("POST", url, headers, body, self._timeout_sec)
-        if not (200 <= status < 300):
+        deadline = time.monotonic() + self._timeout_sec
+        for attempt in range(self._max_retries + 1):
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                status, raw = self._transport("POST", url, headers, body, remaining)
+            except LLMError as exc:
+                if attempt < self._max_retries and str(exc).startswith("LLM transport error"):
+                    delay = min(self._retry_base_sec * (2**attempt), 4.0)
+                    if deadline - time.monotonic() > delay + 0.1:
+                        self._sleep_fn(delay)
+                        continue
+                raise
+            if 200 <= status < 300:
+                return self._parse_json_object(raw, self.config.provider)
+            if status in _RETRYABLE_STATUSES and attempt < self._max_retries:
+                delay = min(self._retry_base_sec * (2**attempt), 4.0)
+                if deadline - time.monotonic() > delay + 0.1:
+                    self._sleep_fn(delay)
+                    continue
             _raise_http_error(self.config.provider, status, raw)
-        return self._parse_json_object(raw, self.config.provider)
+        raise LLMError(f"LLM retry budget exhausted for {self.config.provider}")
 
     def _build_anthropic(self, req: LLMRequest, api_key: str) -> tuple[str, dict[str, str], dict[str, Any]]:
         b = (self.config.base_url or "https://api.anthropic.com").rstrip("/")

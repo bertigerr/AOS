@@ -178,7 +178,9 @@ def diagnose(home: str | None) -> dict[str, Any]:
             elif not harness or not harness.enabled:
                 profiles[name] = "disabled or missing"
             else:
-                profiles[name] = "installed on host" if shutil.which(harness.cmd[0]) else "not found on host"
+                from entity.sandbox import diagnose_harness_binary
+
+                profiles[name] = diagnose_harness_binary(harness.cmd[0])
         report["profiles"] = profiles
         route = cfg.recipient()
     except (OSError, ValueError, TypeError, OverflowError):

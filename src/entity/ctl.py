@@ -140,7 +140,12 @@ def run_sandboxed_skill(
     env = build_sanitized_env(scratch_home)
     with tempfile.TemporaryDirectory(dir=agentos_home / "runtime") as directory:
         work = Path(directory) / "work"
-        copy_workspace(workbench.root, work, {*hidden_secret_dirs, agentos_home})
+        copy_workspace(
+            workbench.root,
+            work,
+            {*hidden_secret_dirs, agentos_home},
+            include_git_ro=workbench.expose_git_ro,
+        )
         if staged_override is not None:
             slug, staged_dir = staged_override
             dest_skill = work / "skills" / slug

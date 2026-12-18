@@ -255,7 +255,12 @@ class ProcessManager:
             if run.harness_cfg is None and not run.verifier_cmd:
                 run.work_dir.mkdir(mode=0o700, exist_ok=True)
             elif not run.work_dir.exists():
-                copy_workspace(run.wb.root, run.work_dir, {run.wb.root / run.wb.secrets_dir})
+                copy_workspace(
+                    run.wb.root,
+                    run.work_dir,
+                    {run.wb.root / run.wb.secrets_dir},
+                    include_git_ro=run.wb.expose_git_ro,
+                )
             if run.killed_event.is_set():
                 return
             scratch.mkdir(mode=0o700, exist_ok=True)

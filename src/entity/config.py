@@ -53,6 +53,7 @@ class RootConfig:
     rotate_hard_oom_pct: int = 90
     ui_tail_messages: int = 8
     chatgpt_session: Path | None = None
+    rotate_soft_tokens: int = 120_000
 
 @dataclass(frozen=True, slots=True)
 class SupervisorConfig:
@@ -88,10 +89,12 @@ class WorkbenchManifest:
     root: Path
     default_profile: str = "surgical_code"
     toolbox_allow: tuple[str, ...] = ()
+    declared_broker_skills: tuple[str, ...] = ()
     verifier_cmd: str = ""
     sandbox: str = "bwrap"
     secrets_dir: str = ".creds"
     egress_allowlist: tuple[str, ...] = ()
+    expose_git_ro: bool = False
 
     @classmethod
     def load(cls, workbench_root: Path | str) -> WorkbenchManifest:
@@ -131,11 +134,17 @@ class WorkbenchManifest:
         sec_path = (wb_dir / secrets_rel).resolve()
         if sec_path != wb_dir / secrets_rel or sec_path == wb_dir or not sec_path.is_relative_to(wb_dir):
             raise ValueError(f"Invalid workbench security.secrets_dir={secrets_rel!r} (must stay inside workbench)")
+        expose_git_ro = sec_tb.get("expose_git_ro", False)
+        if type(expose_git_ro) is not bool:
+            raise ValueError("Expected a boolean security.expose_git_ro")
         return cls(
             id=wb_id, name=str(wb_tb.get("name", wb_id)).strip() or wb_id, root=wb_dir,
             default_profile=str(wb_tb.get("default_profile", "surgical_code")).strip() or "surgical_code",
-            toolbox_allow=_str_tuple(tb_tb.get("allow")), verifier_cmd=str(ver_tb.get("verifier_cmd", "")).strip(),
+            toolbox_allow=_str_tuple(tb_tb.get("allow")),
+            declared_broker_skills=_str_tuple(tb_tb.get("broker_skills")),
+            verifier_cmd=str(ver_tb.get("verifier_cmd", "")).strip(),
             sandbox=sandbox, secrets_dir=secrets_rel, egress_allowlist=_str_tuple(sec_tb.get("egress_allowlist")),
+            expose_git_ro=expose_git_ro,
         )
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +196,9 @@ class KernelConfig:
         soft_pct, hard_pct = int(root_tb.get("rotate_soft_pct", 65)), int(root_tb.get("rotate_hard_oom_pct", 90))
         if not (1 <= soft_pct < hard_pct <= 100):
             raise ValueError(f"Invalid rotation thresholds: soft={soft_pct}, hard={hard_pct}")
+        soft_tokens = int(root_tb.get("rotate_soft_tokens", 120_000))
+        if soft_tokens < 0:
+            raise ValueError(f"Invalid rotate_soft_tokens={soft_tokens}; expected >= 0")
         ctx_win, ui_tail = int(root_tb.get("context_window_tokens", 200_000)), int(root_tb.get("ui_tail_messages", 8))
         if any(int(sup_tb.get(name, 1)) < 1 for name in ("max_concurrent_workers", "max_spawn_depth")):
             raise ValueError("Worker limits must be positive")
@@ -245,7 +257,7 @@ class KernelConfig:
                 provider, str(root_tb.get("base_url", "")).rstrip("/"), str(root_tb.get("model", "claude-sonnet-4-5")),
                 "" if session else str(root_tb.get("api_key_ref", "env://AGENTOS_ROOT_API_KEY")), ctx_win,
                 int(root_tb.get("max_output_tokens", 4096)), int(root_tb.get("cache_ttl_minutes", 60)),
-                soft_pct, hard_pct, ui_tail, session,
+                soft_pct, hard_pct, ui_tail, session, soft_tokens,
             ),
             supervisor=SupervisorConfig(int(sup_tb.get("max_concurrent_workers", 5)),
                                         int(sup_tb.get("max_spawn_depth", 1))),
@@ -307,7 +319,7 @@ def atomic_write_text(target: Path, content: str, *, mode: int = 0o600) -> None:
         tmp_path.unlink(missing_ok=True)
         raise
 
-def edit_root_settings(home: Path, original: str, values: dict[str, str]) -> str:
+def edit_root_settings(home: Path, original: str, values: Mapping[str, str | int]) -> str:
     """Change simple ROOT fields only. Refuse to rewrite unrelated TOML policy."""
     updated = []
     inside = False

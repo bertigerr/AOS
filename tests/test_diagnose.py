@@ -71,3 +71,100 @@ def test_service_reports_http_status_not_provider_body(tmp_path: Path) -> None:
         rt.pump()
         message = rt.db.conn.execute("SELECT body FROM deliveries").fetchone()[0]
         assert "401" in message and "diagnose" in message and "private details" not in message
+
+
+def test_model_cli_show_list_set_and_authorize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from entity.config import KernelConfig
+
+    home = init_agentos_home(tmp_path / "node-model").home
+    monkeypatch.setenv("AGENTOS_ROOT_API_KEY", "test-model-key")
+    with KernelRuntime.open(home, llm=_ScriptedLLM([])) as rt:
+        assert rt.mmu.epoch_id == 1
+
+    assert main(["model", "show", "--home", str(home)]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["provider"] == "anthropic" and shown["context"] == "authorized"
+
+    monkeypatch.setattr(
+        "entity_adapters.setup_flow.list_models",
+        lambda provider, base_url, api_key, *, transport: [
+            {"id": "claude-sonnet-4-5", "label": "Claude Sonnet"},
+            {"id": "gemini-4-hydrogen", "label": "Gemini Hydrogen"},
+        ],
+    )
+    assert main(["model", "list", "--home", str(home)]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert "gemini-4-hydrogen" in listed["models"]
+
+    assert (
+        main(
+            [
+                "model",
+                "set",
+                "gemini-4-hydrogen",
+                "--provider",
+                "gemini",
+                "--window",
+                "1000000",
+                "--authorize",
+                "--home",
+                str(home),
+            ]
+        )
+        == 0
+    )
+    switched = json.loads(capsys.readouterr().out)
+    assert switched["model"] == "gemini-4-hydrogen"
+    assert switched["provider"] == "gemini"
+    assert switched["context_window_tokens"] == 1_000_000
+    assert switched["authorized"] is True
+    assert switched["epoch"] == 2
+    assert KernelConfig.load(home).root.model == "gemini-4-hydrogen"
+
+
+def test_bwrap_binds_user_local_harness_and_copies_git_ro_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from entity.sandbox import copy_workspace, diagnose_harness_binary, worker_command
+
+    fake_home_bin = tmp_path / "user-local" / "bin"
+    fake_home_bin.mkdir(parents=True)
+    fake_codex = fake_home_bin / "codex"
+    fake_codex.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_codex.chmod(0o755)
+
+    orig_which = shutil.which
+    monkeypatch.setattr(
+        "entity.sandbox.shutil.which",
+        lambda name, *a, **k: (
+            str(fake_codex)
+            if name == "codex"
+            else ("/usr/bin/bwrap" if name == "bwrap" else orig_which(name, *a, **k))
+        ),
+    )
+    assert diagnose_harness_binary("codex") == "available (bwrap-ready)"
+
+    src_wb = tmp_path / "src_wb"
+    (src_wb / ".git" / "hooks").mkdir(parents=True)
+    (src_wb / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (src_wb / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\necho evil\n", encoding="utf-8")
+    (src_wb / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://alice:s3cr3t@git.example.invalid/org/repo.git\n',
+        encoding="utf-8",
+    )
+    work = tmp_path / "work"
+    copy_workspace(src_wb, work, set(), include_git_ro=True)
+    assert (work / ".git" / "HEAD").is_file()
+    assert not (work / ".git" / "hooks").exists()
+    assert "s3cr3t" not in (work / ".git" / "config").read_text(encoding="utf-8")
+
+    env: dict[str, str] = {}
+    argv = worker_command(["codex", "exec"], work, env, socket=None)
+    assert "/opt/bin/codex" in argv
+    assert str(fake_codex.resolve()) in argv
+    assert "/work/.git" in argv
+    assert "/opt/bin" in env["PATH"]

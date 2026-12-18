@@ -20,6 +20,9 @@ from entity.sandbox import SecretScrubber
 
 MAX_GLOBAL_STATE_LINES = 120
 DEFAULT_IDLE_TAIL_TOKENS = 30_000
+DEFAULT_IDLE_DAY_SECONDS = 12 * 3600
+_IDLE_DIGEST_START = "<!-- idle-rollover-start -->"
+_IDLE_DIGEST_END = "<!-- idle-rollover-end -->"
 KERNEL_SYSTEM_CONSTITUTION = """# AgentOS Kernel Constitution (Zone A — Immutable Prefix)
 You are ROOT, the supervisor process of an AgentOS node. Operate under these system laws:
 1. Prefix Immutability: Zone A (constitution, SOUL, PILOT, index) and Zone B (epoch-start global/state.md +
@@ -103,7 +106,10 @@ class EpochMMU:
 
     @property
     def soft_rotate_due(self) -> bool:
-        return self.last_ctx_pct >= float(self.config.root.rotate_soft_pct)
+        if self.last_ctx_pct >= float(self.config.root.rotate_soft_pct):
+            return True
+        cap = self.config.root.rotate_soft_tokens
+        return cap > 0 and self.zone_c_token_count() >= cap
 
     @property
     def hard_oom_active(self) -> bool:
@@ -199,17 +205,75 @@ class EpochMMU:
             parts.append("notice=soft_rotate_due")
         return f"[kernel: {' | '.join(parts)}]"
 
+    def _strip_kernel_footer(self, text: str) -> str:
+        cleaned = text.strip()
+        marker = "\n\n[kernel:"
+        if marker in cleaned:
+            cleaned = cleaned.rsplit(marker, 1)[0].strip()
+        elif cleaned.startswith("[kernel:"):
+            cleaned = ""
+        return cleaned
+
+    def _merge_idle_rollover_digest(self, current_state: str, closed_epoch_id: int) -> str:
+        """Deterministically preserve concise highlights from an idle epoch in global/state.md."""
+        bullets: list[str] = []
+        for msg in self._zone_c:
+            if msg.role not in {"user", "assistant"}:
+                continue
+            body = self._strip_kernel_footer(msg.content)
+            if not body:
+                continue
+            if self._scrubber is not None:
+                body = self._scrubber.scrub(body)
+            one_line = " ".join(body.split())
+            if len(one_line) > 140:
+                one_line = one_line[:137] + "..."
+            label = "Pilot" if msg.role == "user" else "ROOT"
+            bullets.append(f"- [{label}] {one_line}")
+        if not bullets:
+            return current_state
+        selected = bullets[-6:]
+        base = current_state.strip()
+        if _IDLE_DIGEST_START in base and _IDLE_DIGEST_END in base:
+            before, _, rest = base.partition(_IDLE_DIGEST_START)
+            _, _, after = rest.partition(_IDLE_DIGEST_END)
+            base = "\n\n".join(p.strip() for p in (before, after) if p.strip())
+        if base in {
+            "",
+            "# Global State\n- Node initialized.",
+            "- Node initialized.",
+            "# Global Node State\n\n## Focus\n- Node initialized.",
+        }:
+            base = "# Global Node State"
+        else:
+            cleaned_lines = [ln for ln in base.splitlines() if ln.strip() != "- Node initialized."]
+            base = "\n".join(cleaned_lines).strip()
+        digest_block = "\n".join([
+            _IDLE_DIGEST_START,
+            f"## Auto-Captured (Epoch {closed_epoch_id} idle rollover — fold into main state on next rotation)",
+            *selected,
+            _IDLE_DIGEST_END,
+        ])
+        return f"{base}\n\n{digest_block}\n" if base else f"{digest_block}\n"
+
     def check_idle_ttl_rollover(self, *, now_ts: float | None = None) -> RotationRecord | None:
         if not self._zone_c:
             return None
         cur_ts = float(self._now_fn()) if now_ts is None else now_ts
         ttl_sec = max(1, self.config.root.cache_ttl_minutes) * 60.0
         idle_sec = cur_ts - self.last_activity_ts
-        if idle_sec <= ttl_sec or self.zone_c_token_count() <= self.idle_tail_token_threshold:
+        daily_sec = max(ttl_sec, float(DEFAULT_IDLE_DAY_SECONDS))
+        if idle_sec > ttl_sec and self.zone_c_token_count() > self.idle_tail_token_threshold:
+            reason = "idle_cache_ttl_expired"
+            note = f"Idle {int(idle_sec)}s > TTL {int(ttl_sec)}s with >{self.idle_tail_token_threshold} tail"
+        elif idle_sec >= daily_sec and any(m.role == "assistant" for m in self._zone_c):
+            reason = "idle_day_rollover"
+            note = f"Idle {int(idle_sec)}s >= {int(daily_sec)}s with active turns"
+        else:
             return None
+        updated_state = self._merge_idle_rollover_digest(self._read_opt("global/state.md"), self.epoch_id)
         return self.rotate_epoch(
-            self._read_opt("global/state.md"), note=f"Idle {int(idle_sec)}s > TTL {int(ttl_sec)}s with >30k tail",
-            reason="idle_cache_ttl_expired", allow_emergency_clamp=True, now_ts=cur_ts,
+            updated_state, note=note, reason=reason, allow_emergency_clamp=True, now_ts=cur_ts,
         )
 
     def append_user_turn(

@@ -260,7 +260,39 @@ def _check_command_excludes_secrets_dirs(cmd: str, forbidden_names: Iterable[str
         if re.search(rf"{boundary}{re.escape(stem)}{tail}", cmd) or name in cmd:
             raise SandboxViolationError(f"Direct access to secrets directory '{name}' is forbidden in bash syscall.")
 
-def copy_workspace(source: Path, work: Path, hidden: set[Path]) -> None:
+_GIT_URL_CREDS_RE = re.compile(r"(https?://)([^/\s@:]+(?::[^/\s@]+)?@)", re.IGNORECASE)
+
+
+def _copy_git_ro_metadata(git_src: Path, git_dst: Path) -> None:
+    """Copy minimal .git metadata for read-only git probes without hooks or embedded URL credentials."""
+    if not git_src.is_dir() or git_src.is_symlink():
+        return
+
+    def ignore_git(parent: str, names: list[str]) -> set[str]:
+        skipped: set[str] = set()
+        parent_p = Path(parent)
+        for name in names:
+            path = parent_p / name
+            if (
+                name == "hooks"
+                or path.is_symlink()
+                or name.startswith(".env")
+                or name.lower().endswith((".key", ".pem", ".p12", ".agekey", ".cms"))
+                or not (path.is_dir() or (path.is_file() and path.stat().st_nlink == 1))
+            ):
+                skipped.add(name)
+        return skipped
+
+    shutil.copytree(git_src, git_dst, ignore=ignore_git)
+    cfg_file = git_dst / "config"
+    if cfg_file.is_file() and not cfg_file.is_symlink():
+        raw_cfg = cfg_file.read_text(encoding="utf-8", errors="replace")
+        sanitized = _GIT_URL_CREDS_RE.sub(r"\1", raw_cfg)
+        if sanitized != raw_cfg:
+            cfg_file.write_text(sanitized, encoding="utf-8")
+
+
+def copy_workspace(source: Path, work: Path, hidden: set[Path], *, include_git_ro: bool = False) -> None:
     def ignore(parent: str, names: list[str]) -> set[str]:
         skipped = set()
         for name in names:
@@ -270,6 +302,8 @@ def copy_workspace(source: Path, work: Path, hidden: set[Path]) -> None:
                 skipped.add(name)
         return skipped
     shutil.copytree(source, work, ignore=ignore)
+    if include_git_ro:
+        _copy_git_ro_metadata(source / ".git", work / ".git")
     for name in ("AGENTS.md", "state.md"):
         if (work / name).is_file():
             os.chmod(work / name, 0o444)
@@ -311,6 +345,58 @@ def run_configured_bash(
         combined = combined[:MAX_OUTPUT_CHARS] + "\n...[truncated by kernel]"
     return BashResult(rc, combined)
 
+_BWRAP_SYSTEM_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/usr/local")
+
+
+def _in_bwrap_system_roots(path: Path) -> bool:
+    return any(path.is_relative_to(Path(root)) for root in _BWRAP_SYSTEM_ROOTS if Path(root).exists())
+
+
+def resolve_bwrap_executable(cmd0: str) -> tuple[str | None, tuple[tuple[Path, str], ...]]:
+    """Resolve a host binary for read-only binding inside bwrap without exposing host $HOME."""
+    if not cmd0:
+        return None, ()
+    if cmd0 == "entity-ctl":
+        return cmd0, ()
+    found = cmd0 if ("/" in cmd0 and Path(cmd0).exists()) else shutil.which(cmd0)
+    if not found:
+        return None, ()
+    resolved = Path(found).resolve()
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        return None, ()
+    if _in_bwrap_system_roots(resolved):
+        return cmd0, ()
+    target_name = Path(cmd0).name
+    if not target_name or target_name in {".", ".."}:
+        return None, ()
+    dest = f"/opt/bin/{target_name}"
+    binds: list[tuple[Path, str]] = [(resolved, dest)]
+    try:
+        first_line = resolved.read_bytes()[:128]
+    except OSError:
+        first_line = b""
+    if first_line.startswith(b"#!"):
+        shebang = first_line.decode("utf-8", errors="ignore").splitlines()[0]
+        for interp in ("node", "python3", "python"):
+            if interp in shebang:
+                interp_found = shutil.which(interp)
+                if interp_found:
+                    interp_res = Path(interp_found).resolve()
+                    if interp_res.is_file() and not _in_bwrap_system_roots(interp_res):
+                        binds.append((interp_res, f"/opt/bin/{interp}"))
+    return dest, tuple(binds)
+
+
+def diagnose_harness_binary(cmd0: str) -> str:
+    """Report whether a harness binary is both installed on host and runnable inside bwrap."""
+    if cmd0 == "entity-ctl":
+        return "built-in (bwrap-ready)"
+    if not (shutil.which(cmd0) or ("/" in cmd0 and Path(cmd0).exists())):
+        return "not found on host"
+    resolved, _ = resolve_bwrap_executable(cmd0)
+    return "available (bwrap-ready)" if resolved else "installed on host (unusable in bwrap)"
+
+
 def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: Path | None) -> list[str]:
     """Minimal Linux root. No host home, host /tmp, network or parent processes."""
     binary = shutil.which("bwrap")
@@ -318,11 +404,22 @@ def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: 
         raise SandboxViolationError("bwrap unavailable, refusing to fall back to the host.")
     args = [binary, "--die-with-parent", "--unshare-all", "--new-session", "--dev", "/dev", "--proc", "/proc",
             "--tmpfs", "/scratch", "--dir", "/worker"]
-    for path in ("/usr", "/bin", "/lib", "/lib64"):
+    for path in _BWRAP_SYSTEM_ROOTS:
         if Path(path).exists():
             args.extend(["--ro-bind", path, path])
     args.extend(["--bind" if socket else "--ro-bind", str(work), "/work", "--chdir", "/work"])
-    env.update(HOME="/worker", TMPDIR="/scratch", PATH="/usr/bin:/bin", WORKBENCH_RUNTIME="/scratch")
+    env.update(HOME="/worker", TMPDIR="/scratch", PATH="/usr/local/bin:/usr/bin:/bin", WORKBENCH_RUNTIME="/scratch")
+    effective_argv = list(argv)
+    if effective_argv:
+        mapped_cmd, extra_binds = resolve_bwrap_executable(effective_argv[0])
+        if extra_binds:
+            for src, dst in extra_binds:
+                args.extend(["--ro-bind", str(src), dst])
+            env["PATH"] = f"/opt/bin:{env['PATH']}"
+        if mapped_cmd:
+            effective_argv[0] = mapped_cmd
+    if (work / ".git").is_dir() and not (work / ".git").is_symlink():
+        args.extend(["--ro-bind", str(work / ".git"), "/work/.git"])
     if socket:
         args.extend(["--ro-bind", str(socket), "/broker.sock", "--ro-bind", str(Path(__file__).parent), "/opt/entity"])
         launcher = work.parent / "entity-ctl"
@@ -331,10 +428,10 @@ def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: 
                                 "from entity.ctl import main; sys.exit(main())' \"$@\"\n")
             launcher.chmod(0o500)
         args.extend(["--ro-bind", str(launcher), "/opt/bin/entity-ctl"])
-        env.update(AGENTOS_SOCKET="/broker.sock", PATH="/opt/bin:/usr/bin:/bin")
+        env.update(AGENTOS_SOCKET="/broker.sock", PATH="/opt/bin:/usr/local/bin:/usr/bin:/bin")
         for name in ("AGENTS.md", "state.md", "verifiers", "skills"):
             if (work / name).is_symlink():
                 raise SandboxViolationError(f"Refusing a symlink as a read-only mount: {name}")
             if (work / name).exists():
                 args.extend(["--ro-bind", str(work / name), f"/work/{name}"])
-    return [*args, "--", *argv]
+    return [*args, "--", *effective_argv]

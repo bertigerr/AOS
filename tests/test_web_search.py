@@ -66,3 +66,23 @@ def test_search_provider_errors(status: int, body: bytes) -> None:
         with pytest.raises(ValueError, match="Bing"):
             web_search.search("example")
         conn.return_value.close.assert_called_once()
+
+
+def test_searxng_opt_in_json_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(web_search.SEARXNG_ENV, "http://127.0.0.1:8888")
+    payload = json.dumps(
+        {
+            "results": [
+                {"title": "Doc A", "url": "https://docs.example.org/a", "content": "Clean summary"},
+                {"title": "Bad", "url": "file:///etc/passwd", "content": "Skip"},
+            ]
+        }
+    ).encode("utf-8")
+    with patch.object(web_search, "HTTPConnection") as conn:
+        resp = conn.return_value.getresponse.return_value
+        resp.status = 200
+        resp.read.return_value = payload
+        out = json.loads(web_search.search("searxng json api"))
+        assert len(out["untrusted_web_results"]) == 1
+        assert out["untrusted_web_results"][0]["url"] == "https://docs.example.org/a"
+        assert conn.return_value.request.call_args.args == ("GET", "/search?format=json&q=searxng+json+api")

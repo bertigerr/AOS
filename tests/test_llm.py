@@ -366,3 +366,80 @@ def test_real_stdlib_http_transport_over_loopback_and_error_handling() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_http_client_retries_transient_errors_for_complete_and_stream() -> None:
+    attempts = 0
+    sleeps: list[float] = []
+
+    def flaky_transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_sec: float
+    ) -> tuple[int, bytes]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return 429, b'{"error":"rate limit"}'
+        if attempts == 2:
+            raise LLMError("LLM transport error contacting gateway: TimeoutError")
+        return 200, json.dumps(
+            {"choices": [{"finish_reason": "stop", "message": {"content": "recovered"}}], "usage": {"prompt_tokens": 5}}
+        ).encode("utf-8")
+
+    client = HttpLLMClient(
+        RootConfig(provider="openai_compat", base_url="https://litellm.example.invalid/v1", model="claude-sonnet-4"),
+        api_key="test-key",
+        transport=flaky_transport,
+        sleep_fn=sleeps.append,
+    )
+    res = client.complete(LLMRequest(zone_a="A", zone_b="B", messages=(ChatMessage(role="user", content="hi"),)))
+    assert res.text == "recovered"
+    assert attempts == 3
+    assert len(sleeps) == 2
+
+    stream_attempts = 0
+
+    def flaky_stream(
+        method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_sec: float
+    ) -> tuple[int, bytes]:
+        nonlocal stream_attempts
+        stream_attempts += 1
+        if stream_attempts == 1:
+            return 503, b'{"error":"overloaded"}'
+        return 200, (
+            b'data: {"choices":[{"delta":{"content":"hi stream"},"finish_reason":null}]}\n\n'
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+
+    stream_client = HttpLLMClient(
+        RootConfig(provider="openai_compat", base_url="https://litellm.example.invalid/v1", model="claude-sonnet-4"),
+        api_key="test-key",
+        transport=flaky_stream,
+        sleep_fn=sleeps.append,
+    )
+    deltas: list[str] = []
+    sres = stream_client.complete_stream(
+        LLMRequest(zone_a="A", zone_b="B", messages=(ChatMessage(role="user", content="hi"),)),
+        on_text=deltas.append,
+    )
+    assert sres.text == "hi stream" and deltas == ["hi stream"] and stream_attempts == 2
+
+    bad_attempts = 0
+
+    def bad_request_transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes, timeout_sec: float
+    ) -> tuple[int, bytes]:
+        nonlocal bad_attempts
+        bad_attempts += 1
+        return 401, b'{"error":"unauthorized"}'
+
+    bad_client = HttpLLMClient(
+        RootConfig(provider="openai_compat", model="m"),
+        api_key="bad",
+        transport=bad_request_transport,
+        sleep_fn=sleeps.append,
+    )
+    with pytest.raises(LLMError, match="HTTP 401"):
+        bad_client.complete(LLMRequest(zone_a="A", zone_b="B", messages=(ChatMessage(role="user", content="hi"),)))
+    assert bad_attempts == 1

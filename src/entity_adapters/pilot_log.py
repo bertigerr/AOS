@@ -445,6 +445,7 @@ def list_entries(
     date_from: str = "",
     date_to: str = "",
     limit: int = 50,
+    offset: int = 0,
 ) -> list[PilotLogEntry]:
     clean_kind = _normalize_kind(kind) if kind.strip() else ""
     clean_scope = scope.strip()
@@ -452,6 +453,7 @@ def list_entries(
     clean_from = _validate_day(date_from.strip()) if date_from.strip() else ""
     clean_to = _validate_day(date_to.strip()) if date_to.strip() else ""
     bounded_limit = max(1, min(int(limit), 200))
+    bounded_offset = max(0, int(offset))
     conn = _open_index(home)
     try:
         _ensure_index_fresh(home, conn)
@@ -459,7 +461,7 @@ def list_entries(
             "SELECT * FROM entries "
             "WHERE (? = '' OR kind = ?) AND (? = '' OR scope = ?) "
             "AND (? = '' OR day = ?) AND (? = '' OR day >= ?) AND (? = '' OR day <= ?) "
-            "ORDER BY ts DESC, id DESC LIMIT ?",
+            "ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
             (
                 clean_kind, clean_kind,
                 clean_scope, clean_scope,
@@ -467,6 +469,7 @@ def list_entries(
                 clean_from, clean_from,
                 clean_to, clean_to,
                 bounded_limit,
+                bounded_offset,
             ),
         ).fetchall()
         return [_row_to_entry(r) for r in rows]
@@ -490,12 +493,23 @@ def search_entries(
     date_from: str = "",
     date_to: str = "",
     limit: int = 20,
+    offset: int = 0,
 ) -> list[PilotLogEntry]:
     """Search PILOT LOG via FTS5 with Unicode casefold substring fallback."""
     clean_q = query.strip()
     bounded_limit = max(1, min(int(limit), 50))
+    bounded_offset = max(0, int(offset))
+    fetch_cap = min(bounded_offset + bounded_limit, 500)
     if not clean_q:
-        return list_entries(home, kind=kind, scope=scope, date_from=date_from, date_to=date_to, limit=bounded_limit)
+        return list_entries(
+            home,
+            kind=kind,
+            scope=scope,
+            date_from=date_from,
+            date_to=date_to,
+            limit=bounded_limit,
+            offset=bounded_offset,
+        )
 
     clean_kind = _normalize_kind(kind) if kind.strip() else ""
     clean_scope = scope.strip()
@@ -521,13 +535,13 @@ def search_entries(
                 "AND (? = '' OR e.kind = ?) AND (? = '' OR e.scope = ?) "
                 "AND (? = '' OR e.day >= ?) AND (? = '' OR e.day <= ?) "
                 "ORDER BY bm25(entries_fts), e.ts DESC LIMIT ?",
-                (fts_expr, *filter_params, bounded_limit),
+                (fts_expr, *filter_params, fetch_cap),
             ).fetchall()
             for row in rows:
                 entry = _row_to_entry(row)
                 found.append(entry)
                 seen_ids.add(entry.id)
-        if len(found) < bounded_limit:
+        if len(found) < fetch_cap:
             # Unicode casefold fallback catches Cyrillic substrings and punctuation queries.
             needle = clean_q.casefold()
             rows = conn.execute(
@@ -545,9 +559,9 @@ def search_entries(
                 if needle in haystack:
                     found.append(entry)
                     seen_ids.add(entry.id)
-                    if len(found) >= bounded_limit:
+                    if len(found) >= fetch_cap:
                         break
-        return found
+        return found[bounded_offset : bounded_offset + bounded_limit]
     finally:
         conn.close()
 
@@ -654,17 +668,50 @@ def tool_append(
     )
 
 
+_TOOL_SEARCH_MAX_CHARS = 10_500
+
+
 def tool_search(home: Path, args: dict[str, Any]) -> str:
-    """Thin ROOT tool handler for pilot_log_search."""
+    """Thin ROOT tool handler for pilot_log_search with explicit pagination and byte budget."""
     raw_limit = args.get("limit", 15)
     limit = int(raw_limit) if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 15
-    items = search_entries(
+    bounded_limit = min(max(limit, 1), 20)
+    raw_offset = args.get("offset", 0)
+    offset = max(0, int(raw_offset)) if isinstance(raw_offset, int) and not isinstance(raw_offset, bool) else 0
+    fetched = search_entries(
         home,
         str(args.get("query") or ""),
         kind=str(args.get("kind") or ""),
         scope=str(args.get("scope") or ""),
         date_from=str(args.get("from") or ""),
         date_to=str(args.get("to") or ""),
-        limit=min(max(limit, 1), 20),
+        limit=bounded_limit + 1,
+        offset=offset,
     )
-    return json.dumps({"pilot_log_entries": [e.to_dict() for e in items]}, ensure_ascii=False)
+    has_more_rows = len(fetched) > bounded_limit
+    page = fetched[:bounded_limit]
+    packed: list[dict[str, Any]] = []
+    truncated = False
+    budget_used = 256
+    for entry in page:
+        item = entry.to_dict()
+        item_len = len(json.dumps(item, ensure_ascii=False)) + 2
+        if packed and budget_used + item_len > _TOOL_SEARCH_MAX_CHARS:
+            truncated = True
+            break
+        packed.append(item)
+        budget_used += item_len
+    has_more = truncated or has_more_rows
+    payload: dict[str, Any] = {
+        "pilot_log_entries": packed,
+        "offset": offset,
+        "returned": len(packed),
+        "truncated": truncated,
+        "has_more": has_more,
+        "next_offset": (offset + len(packed)) if has_more else None,
+    }
+    if has_more:
+        payload["hint"] = (
+            "More entries available; call pilot_log_search again with offset=next_offset or narrower filters."
+        )
+    return json.dumps(payload, ensure_ascii=False)

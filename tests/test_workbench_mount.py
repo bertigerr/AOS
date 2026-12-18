@@ -97,3 +97,24 @@ def test_agentos_workbench_mount_updates_kernel_toml_and_index_without_mutating_
     (home / "workbench.toml").write_text('[workbench]\nid = "illegal"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="overlap AGENTOS_HOME"):
         mount_workbench(home, home)
+
+
+def test_workbench_mount_approve_brokers_is_opt_in(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    home = init_agentos_home(tmp_path / "node-brokers").home
+    wb = tmp_path / "ops-wb"
+    (wb / "skills" / "read-api" / "scripts").mkdir(parents=True)
+    (wb / "skills" / "read-api" / "scripts" / "run.py").write_text("print('ok')\n", encoding="utf-8")
+    (wb / "workbench.toml").write_text(
+        '[workbench]\nid = "ops-wb"\nname = "Ops"\n[toolbox]\nbroker_skills = ["read-api"]\n',
+        encoding="utf-8",
+    )
+
+    assert cli_main(["workbench", "mount", str(wb), "--home", str(home)]) == 0
+    out1 = capsys.readouterr().out
+    assert "not yet granted" in out1
+    assert "ops-wb/read-api" not in KernelConfig.load(home).security.broker_skills
+
+    assert cli_main(["workbench", "mount", str(wb), "--approve-brokers", "--home", str(home)]) == 0
+    out2 = capsys.readouterr().out
+    assert "Approved broker skills: ops-wb/read-api" in out2
+    assert "ops-wb/read-api" in KernelConfig.load(home).security.broker_skills

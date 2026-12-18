@@ -407,3 +407,62 @@ def test_approve_staged_skill_supersedes_legacy_named_entrypoint(
     skills.approve_staged_skill(cfg, "proj/word-stats")
     assert resolve_skill_entrypoint(skill_dir, "word-stats") == skill_dir / "scripts" / "run.py"
     assert not legacy.exists()
+
+
+def test_distill_rejects_help_only_smoke_cases_and_repairs_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _ = _setup_project(tmp_path, monkeypatch)
+    with KernelRuntime.open(home, llm=_ScriptedLLM([LLMResponse("ok", (), USAGE)])) as rt:
+        rt.handle_user_message("init")
+    cfg = KernelConfig.load(home)
+    help_only = {
+        "skill_md": "---\nname: h-only\ndescription: Help only test.\n---\n",
+        "script_py": "print('ok')\n",
+        "smoke_cases": [{"name": "help", "args": ["--help"], "expected_exit_code": 0}],
+    }
+    with pytest.raises(ValueError, match="non-help functional"):
+        skills.distill_skill(
+            cfg,
+            workbench="proj",
+            name="h-only",
+            goal="help test",
+            llm=_ScriptedLLM([LLMResponse(json.dumps(help_only), (), USAGE)]),
+        )
+
+    valid = {
+        "skill_md": "---\nname: ok-skill\ndescription: Real functional check.\n---\n",
+        "script_py": "print('ready')\n",
+        "smoke_cases": [
+            {"name": "default-run", "args": [], "expected_exit_code": 0, "expect_stdout_contains": ["ready"]}
+        ],
+    }
+    model = _ScriptedLLM([LLMResponse("not valid json {", (), USAGE), LLMResponse(json.dumps(valid), (), USAGE)])
+    staged = skills.distill_skill(cfg, workbench="proj", name="ok-skill", goal="functional check", llm=model)
+    assert staged["staged"] is True
+    assert len(model.requests) == 2
+
+
+def test_skill_run_respects_declared_signal_exit_code_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, wb = _setup_project(tmp_path, monkeypatch)
+    sdir = wb / "skills" / "egress-gate"
+    (sdir / "scripts").mkdir(parents=True, exist_ok=True)
+    (sdir / "SKILL.md").write_text(
+        "---\nname: egress-gate\ndescription: Fail-closed policy gate.\nsignal_exit_codes: [2]\n---\n",
+        encoding="utf-8",
+    )
+    (sdir / "scripts" / "run.py").write_text(
+        "import sys\nprint('DENY: secret pattern detected')\nraise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    add_broker_skill(home, "proj/egress-gate")
+
+    call = ToolCall("sig-1", "skill_run", {"workbench": "proj", "skill": "egress-gate", "args": []})
+    model = _ScriptedLLM([LLMResponse("", (call,), USAGE), LLMResponse("Blocked by egress gate.", (), USAGE)])
+    with KernelRuntime.open(home, llm=model) as rt:
+        turn = rt.handle_user_message("Check egress")
+        assert turn.status == "completed"
+        tr = model.requests[1].messages[-1].tool_results[0]
+        assert tr.is_error is False
+        assert "[skill_signal exit_code=2 skill=proj/egress-gate]" in tr.output
+        assert "DENY: secret pattern detected" in tr.output

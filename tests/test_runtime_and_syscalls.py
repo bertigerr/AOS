@@ -235,3 +235,40 @@ def test_p0_interrupts_preempt_queue_and_session_rotate_leaves_clean_next_epoch(
         assert "Tests passed" in db.conn.execute("SELECT body FROM deliveries").fetchone()[0]
     finally:
         rt.close()
+
+
+def test_empty_model_response_retries_once_and_session_rotate_keeps_substantive_reply(tmp_path: Path) -> None:
+    home, _ = _setup_node_with_workbench(tmp_path)
+    cfg = KernelConfig.load(home)
+    db = KernelDB(home / "runtime" / "kernel.sqlite", ui_log_jsonl_path=home / "logs" / "ui_log.jsonl")
+    usage = UsageStats.compute(input_tokens=1_000, cached_tokens=500, output_tokens=40, context_window_tokens=200_000)
+
+    llm = ScriptedLLM(
+        [
+            LLMResponse(text="", tool_calls=(), usage=usage),
+            LLMResponse(
+                text="Checked workspace and prepared final summary.",
+                tool_calls=(ToolCall("ls_1", "fs_list", {"workbench": "acme-corp"}),),
+                usage=usage,
+            ),
+            LLMResponse(
+                text="",
+                tool_calls=(
+                    ToolCall(
+                        "rot_2",
+                        "session_rotate",
+                        {"new_global_state_md": "# Global State\n- Summary captured.\n", "note": "clean handoff"},
+                    ),
+                ),
+                usage=usage,
+            ),
+        ]
+    )
+    rt = KernelRuntime(cfg, db, llm)
+    try:
+        turn = rt.handle_user_message("Check workspace and rotate")
+        assert turn.rotated_to_epoch == 2
+        assert turn.reply_text == "Checked workspace and prepared final summary."
+        assert len(llm.requests) == 3
+    finally:
+        rt.close()

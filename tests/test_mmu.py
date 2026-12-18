@@ -201,3 +201,46 @@ def test_soft_65pct_notice_global_state_line_limit_and_90pct_hard_oom_guard(tmp_
         assert meta["epoch_id"] == 1
     finally:
         db.close()
+
+
+def test_adaptive_token_cap_on_large_window_and_daily_idle_state_refresh(tmp_path: Path) -> None:
+    clock = [10_000.0]
+    home = tmp_path / "large-window-home"
+    init_agentos_home(home)
+    kpath = home / "kernel.toml"
+    kpath.write_text(
+        kpath.read_text(encoding="utf-8").replace(
+            "context_window_tokens = 200000",
+            "context_window_tokens = 1000000\nrotate_soft_tokens = 80000",
+        ),
+        encoding="utf-8",
+    )
+    cfg = KernelConfig.load(home)
+    db = KernelDB(home / "runtime" / "kernel.sqlite", ui_log_jsonl_path=home / "logs" / "ui_log.jsonl")
+    mmu = EpochMMU(cfg, db, now_fn=lambda: clock[0])
+    try:
+        mmu.append_user_turn("Draft candle shop inventory plan")
+        mmu.append_assistant_turn(
+            "Saved soy wax inventory and supplier schedule.",
+            (),
+            UsageStats.compute(
+                input_tokens=90_000,
+                cached_tokens=80_000,
+                output_tokens=1_000,
+                context_window_tokens=1_000_000,
+            ),
+        )
+        assert mmu.last_ctx_pct < 15.0
+        assert mmu.soft_rotate_due
+        assert "notice=soft_rotate_due" in mmu.format_telemetry_footer()
+
+        mmu.measured_tail_tokens = 1_000
+        clock[0] += 13 * 3600
+        rollover = mmu.append_user_turn("Good morning, what is on today?")
+        assert rollover is not None
+        assert rollover.reason == "idle_day_rollover"
+        state_md = (home / "global" / "state.md").read_text(encoding="utf-8")
+        assert "- Node initialized." not in state_md
+        assert "soy wax inventory" in state_md
+    finally:
+        db.close()

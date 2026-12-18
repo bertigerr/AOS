@@ -216,3 +216,23 @@ def test_approve_rejects_secret_in_staged_diff(tmp_path: Path, monkeypatch: pyte
     )
     with pytest.raises(ValueError, match="secret"):
         reflect.approve_diff(cfg, "diff-manual", scrubber=scrubber)
+
+
+def test_reflection_repairs_malformed_json_with_single_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _ = _setup_node_with_wb(tmp_path, monkeypatch)
+    rotate = ToolCall("r1", "session_rotate", {"new_global_state_md": "# Global State\n- Init.\n", "note": "e1"})
+    with open_runtime(home, llm=_ScriptedLLM([LLMResponse("done", (rotate,), USAGE)]), verbose=True) as rt:
+        rt.handle_user_message("Log milestone beta")
+
+    cfg = KernelConfig.load(home)
+    repaired = {
+        "summary": "Recovered after malformed JSON.",
+        "proposals": [],
+        "skill_candidates": [],
+    }
+    model = _ScriptedLLM([LLMResponse("{broken json", (), USAGE), LLMResponse(json.dumps(repaired), (), USAGE)])
+    report = reflect.run_reflection(cfg, epochs=1, llm=model)
+    assert report["summary"] == "Recovered after malformed JSON."
+    assert len(model.requests) == 2

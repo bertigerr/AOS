@@ -286,7 +286,14 @@ def _read_verbose_summaries(
     return [grouped[eid] for eid in selected_ids]
 
 
-def _read_closed_epochs(home: Path, scrubber: SecretScrubber, *, limit: int = 3) -> list[dict[str, Any]]:
+def _read_closed_epochs(
+    home: Path,
+    scrubber: SecretScrubber,
+    *,
+    limit: int = 3,
+    max_turns: int = 40,
+    max_text_chars: int = 600,
+) -> list[dict[str, Any]]:
     epochs_dir = home / "logs/epochs"
     if limit <= 0 or not epochs_dir.is_dir() or epochs_dir.is_symlink():
         return []
@@ -324,7 +331,7 @@ def _read_closed_epochs(home: Path, scrubber: SecretScrubber, *, limit: int = 3)
                 role = str(msg.get("role") or "")
                 content = scrubber.scrub(str(msg.get("content") or "").strip())
                 if role in ("user", "assistant") and content:
-                    turns.append({"role": role, "text": content[:600]})
+                    turns.append({"role": role, "text": content[:max_text_chars]})
                 elif role == "tool":
                     for tr in msg.get("tool_results") or ():
                         if isinstance(tr, dict):
@@ -333,10 +340,10 @@ def _read_closed_epochs(home: Path, scrubber: SecretScrubber, *, limit: int = 3)
                                     "role": "tool",
                                     "name": str(tr.get("name") or ""),
                                     "is_error": bool(tr.get("is_error")),
-                                    "output": scrubber.scrub(str(tr.get("output") or ""))[:300],
+                                    "output": scrubber.scrub(str(tr.get("output") or ""))[: min(300, max_text_chars)],
                                 }
                             )
-        results.append({**header, "turns": turns[-40:]})
+        results.append({**header, "turns": turns[-max_turns:]})
     return results
 
 
@@ -361,22 +368,70 @@ def _collect_baselines(cfg: KernelConfig, scrubber: SecretScrubber) -> dict[str,
     return baselines
 
 
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_MAX_REFLECT_PAYLOAD_CHARS = 48_000
+
+
 def _parse_json_response(raw: str) -> dict[str, Any]:
     text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
-            text = "\n".join(lines[1:-1]).strip()
+    candidates: list[str] = [text]
+    for match in _JSON_FENCE_RE.finditer(text):
+        fenced = match.group(1).strip()
+        if fenced:
+            candidates.append(fenced)
+    decoder = json.JSONDecoder()
+    last_error: ValueError | None = None
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError as exc:
+            last_error = exc
+        pos = 0
+        while (idx := candidate.find("{", pos)) >= 0:
+            try:
+                obj, _ = decoder.raw_decode(candidate, idx)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError as exc:
+                last_error = exc
+            pos = idx + 1
+    if last_error is not None:
+        raise ValueError(f"Model did not return valid JSON object: {last_error}") from None
+    raise ValueError("Reflection response root must be a JSON object")
+
+
+def complete_json_with_retry(
+    cfg: KernelConfig,
+    request: LLMRequest,
+    *,
+    task: str,
+    scrubber: SecretScrubber,
+    llm: LLMClient | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Run cold_complete expecting a JSON object, with one bounded JSON-repair retry on parse failure."""
+    response = cold_complete(cfg, request, task=task, scrubber=scrubber, llm=llm, timeout=timeout)
+    cleaned = scrubber.scrub(response.text)
     try:
-        parsed = json.loads(text)
-    except ValueError:
-        start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end <= start:
-            raise ValueError("Reflection model did not return a JSON object") from None
-        parsed = json.loads(text[start : end + 1])
-    if not isinstance(parsed, dict):
-        raise ValueError("Reflection response root must be a JSON object")
-    return parsed
+        return _parse_json_response(cleaned)
+    except ValueError as first_err:
+        repair_prompt = (
+            "Your previous response could not be parsed as a valid JSON object.\n"
+            f"Parse error: {first_err}\n"
+            "Return ONLY one valid, complete, minified JSON object matching the exact schema "
+            "(no markdown fences, no commentary, keep content concise so it is not truncated).\n\n"
+            f"Invalid output excerpt:\n{cleaned[:1500]}"
+        )
+        repair_req = LLMRequest(
+            zone_a=request.zone_a,
+            zone_b=request.zone_b,
+            messages=(*request.messages, ChatMessage(role="user", content=repair_prompt)),
+            tools=(),
+        )
+        retry_resp = cold_complete(cfg, repair_req, task=f"{task}:repair", scrubber=scrubber, llm=llm, timeout=timeout)
+        return _parse_json_response(scrubber.scrub(retry_resp.text))
 
 
 def run_reflection(
@@ -407,14 +462,19 @@ def run_reflection(
         "current_files": baselines,
     }
     user_body = active_scrubber.scrub(json.dumps(payload, ensure_ascii=False, indent=2))
+    if len(user_body) > _MAX_REFLECT_PAYLOAD_CHARS and closed_epochs:
+        closed_epochs = _read_closed_epochs(
+            cfg.home, active_scrubber, limit=0 if events else max(0, epochs), max_turns=18, max_text_chars=260
+        )
+        payload["closed_epochs"] = closed_epochs
+        user_body = active_scrubber.scrub(json.dumps(payload, ensure_ascii=False))
     request = LLMRequest(
         zone_a=_REFLECT_SYSTEM_PROMPT,
         zone_b="",
         messages=(ChatMessage(role="user", content=user_body),),
         tools=(),
     )
-    response = cold_complete(cfg, request, task="reflect", scrubber=active_scrubber, llm=llm)
-    parsed = _parse_json_response(active_scrubber.scrub(response.text))
+    parsed = complete_json_with_retry(cfg, request, task="reflect", scrubber=active_scrubber, llm=llm)
 
     staged_diffs: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []

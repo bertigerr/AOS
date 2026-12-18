@@ -70,8 +70,13 @@ HOST_BASH_TOOL = _spec("bash", "Execute command in UNSANDBOXED host bash with op
                        {"cmd": "string", "workbench": "string", "timeout": "integer"}, ("cmd",))
 STATE_UPDATE_TOOL = _spec("state_update", "Atomically update local <workbench>/state.md without touching Zone A/B.",
                           {"workbench": "string", "new_state_md": "string"}, ("workbench", "new_state_md"))
-SESSION_ROTATE_TOOL = _spec("session_rotate", "Atomically write global/state.md (<120 lines), archive & reboot epoch.",
-                            {"new_global_state_md": "string", "note": "string"}, ("new_global_state_md",))
+SESSION_ROTATE_TOOL = _spec(
+    "session_rotate",
+    "Atomically write global/state.md (<120 lines), archive & reboot epoch. "
+    "Always include your full visible reply to the Pilot in assistant text or the optional 'reply' field.",
+    {"new_global_state_md": "string", "note": "string", "reply": "string"},
+    ("new_global_state_md",),
+)
 PROC_SPAWN_TOOL = _spec("proc_spawn", "Asynchronously spawn an isolated CLI worker and return pid.",
                         {"workbench": "string", "brief": "string", "brief_path": "string", "profile": "string"},
                         ("workbench",))
@@ -672,7 +677,8 @@ class KernelRuntime:
                 combined_prompt = f"<inbox_events>\n{self.scrubber.scrub(ev.payload)}\n</inbox_events>"
             self.mmu.append_user_turn(combined_prompt, event_id=ev.id)
             oom_triggered = self.mmu.hard_oom_active
-            total_tools, rotated_to, final_reply, last_clean, reply_logged = 0, None, "", "", False
+            total_tools, rotated_to, reply_logged = 0, None, False
+            final_reply = last_clean = last_substantive = ""
             failures: dict[tuple[str, str, object], tuple[str, int]] = {}
             confirmed, stopped, status = "none", "", "completed"
             for _step in range(self.max_tool_steps):
@@ -691,10 +697,25 @@ class KernelRuntime:
                     tc.call_id, tc.name, json.loads(self.scrubber.scrub(json.dumps(tc.arguments, ensure_ascii=False))),
                     tc.thought_signature,
                 ) for tc in resp.tool_calls)
+                if not calls and not last_clean and not cancel_ev.is_set():
+                    trace.record("empty_response_retry", step=_step)
+                    self._release_wal_before_io()
+                    retry_resp = self._answer(trace)
+                    if retry_resp is not None:
+                        resp = retry_resp
+                        trace.record("response", response=resp)
+                        last_clean = self.scrubber.scrub(resp.text).strip()
+                        calls = tuple(ToolCall(
+                            tc.call_id, tc.name,
+                            json.loads(self.scrubber.scrub(json.dumps(tc.arguments, ensure_ascii=False))),
+                            tc.thought_signature,
+                        ) for tc in resp.tool_calls)
                 if self.owner == "cli:chat" and any(tc.name == "proc_spawn" for tc in calls):
                     raise LLMError("Start entity up before delegating work")
                 if not calls and not last_clean:
                     raise LLMError("Empty model response")
+                if last_clean:
+                    last_substantive = last_clean
                 self.mmu.append_assistant_turn(last_clean, calls, resp.usage)
                 oom_triggered = oom_triggered or self.mmu.hard_oom_active
                 if not resp.tool_calls:
@@ -771,7 +792,8 @@ class KernelRuntime:
                                 )
                                 meter.dispatch(self.db, op)
                             self._emit("tool_start", event_id=ev.id, call_id=tc.call_id, name=name)
-                            tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=last_clean)
+                            closing = last_clean or last_substantive
+                            tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=closing)
                             self._emit(
                                 "tool_end",
                                 event_id=ev.id,
@@ -799,7 +821,13 @@ class KernelRuntime:
                     if rot is not None:
                         rotated_to, reply_logged = rot.new_epoch_id, True
                         self._emit("epoch_rotated", closed_epoch_id=rot.closed_epoch_id, new_epoch_id=rotated_to)
-                        final_reply = last_clean or f"[Session rotated: epoch {rot.closed_epoch_id}->{rotated_to}]"
+                        explicit_reply = self.scrubber.scrub(str(tc.arguments.get("reply") or "")).strip()
+                        fallback = (
+                            f"[Session rotated: epoch {rot.closed_epoch_id}->{rotated_to}: {rot.note}]"
+                            if rot.note
+                            else f"[Session rotated: epoch {rot.closed_epoch_id}->{rotated_to}]"
+                        )
+                        final_reply = last_clean or explicit_reply or last_substantive or fallback
                         break
                     step_results.append(tr)
                 if rotated_to is not None:
@@ -1026,6 +1054,10 @@ class KernelRuntime:
                 hidden_secret_dirs=hidden_secrets,
             )
         output = self.scrubber.scrub(output)
+        signal_codes = _skill_signal_exit_codes(skill_dir / "SKILL.md")
+        if rc != 0 and rc in signal_codes:
+            sig = f"[skill_signal exit_code={rc} skill={wb_id}/{skill_name}]"
+            return (f"{sig}\n{output}" if output else sig), False
         if rc != 0:
             rel_entry = (
                 entrypoint.resolve().relative_to(wb_root).as_posix()
@@ -1074,13 +1106,49 @@ class KernelRuntime:
         raw_global = self.scrubber.scrub(str(args["new_global_state_md"]))
         _ = self.mmu.normalize_global_state(raw_global)
         ce = self.mmu.epoch_id
+        note = self.scrubber.scrub(str(args.get("note", ""))).strip()
+        explicit_reply = self.scrubber.scrub(str(args.get("reply") or "")).strip()
+        fallback = (
+            f"[Session rotated: epoch {ce} -> {ce + 1}: {note}]"
+            if note
+            else f"[Session rotated: epoch {ce} -> {ce + 1}]"
+        )
+        visible = closing_text or explicit_reply or fallback
         self.db.append_ui_log(
             sender="assistant", channel=reply_channel, epoch_id=ce,
-            content=closing_text or f"[Session rotated: epoch {ce} -> {ce + 1}]",
+            content=visible,
             event_id=self.mmu.input_event,
         )
         reason = "hard_oom_rotate" if self.mmu.hard_oom_active else "session_rotate"
-        return self.mmu.rotate_epoch(raw_global, note=self.scrubber.scrub(str(args.get("note", ""))), reason=reason)
+        return self.mmu.rotate_epoch(raw_global, note=note, reason=reason)
+
+
+def _skill_signal_exit_codes(skill_md: Path) -> frozenset[int]:
+    """Read optional `signal_exit_codes: [2, ...]` from SKILL.md YAML frontmatter."""
+    if not skill_md.is_file() or skill_md.is_symlink():
+        return frozenset()
+    try:
+        raw = skill_md.read_bytes()[:4096].decode("utf-8", errors="replace")
+    except OSError:
+        return frozenset()
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return frozenset()
+    for line in lines[1:40]:
+        stripped = line.strip()
+        if stripped == "---":
+            break
+        if stripped.startswith("signal_exit_codes:"):
+            val = stripped.partition(":")[2].strip().strip("[]")
+            codes: set[int] = set()
+            for part in val.replace(",", " ").split():
+                if part.isdigit():
+                    num = int(part)
+                    if 1 <= num <= 125:
+                        codes.add(num)
+            return frozenset(codes)
+    return frozenset()
+
 
 def _parse_json_dict(raw: str) -> dict[str, Any]:
     try:

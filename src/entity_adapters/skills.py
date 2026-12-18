@@ -61,7 +61,9 @@ Hard rules:
 3. Keep output concise, deterministic, and secret-free. Exit 0 on success and non-zero with clear stderr on error.
 4. SKILL.md MUST start with YAML frontmatter containing `name:` and a concise single-line `description:`,
    followed by argument contract and expected output.
-5. smoke_cases MUST contain at least one deterministic offline test case grounded in the supplied inputs/traces.
+5. smoke_cases MUST contain at least one real functional offline test case (for example default invocation over
+   `/work` or representative non-help arguments). A smoke suite with only `--help`/`-h` is rejected.
+6. Keep script_py concise and focused so the JSON output stays compact and valid.
 """
 
 
@@ -183,6 +185,11 @@ def _validate_smoke_cases(raw_cases: Any, scrubber: SecretScrubber) -> list[dict
                 "expect_stdout_not_contains": [scrubber.scrub(str(s)) for s in raw_exc[:16] if str(s)],
             }
         )
+    if not any(
+        not case["args"] or any(arg.strip().lower() not in {"-h", "--help", "help"} for arg in case["args"])
+        for case in validated
+    ):
+        raise ValueError("Compiled skill must include at least one non-help functional smoke test case")
     return validated
 
 
@@ -256,10 +263,9 @@ def distill_skill(
         messages=(ChatMessage(role="user", content=user_payload),),
         tools=(),
     )
-    response = reflect.cold_complete(
+    parsed = reflect.complete_json_with_retry(
         cfg, request, task=f"skill_distill:{wb_id}/{slug}", scrubber=active_scrubber, llm=llm
     )
-    parsed = reflect._parse_json_response(active_scrubber.scrub(response.text))
 
     skill_md = _validate_skill_md(str(parsed.get("skill_md") or ""), active_scrubber)
     script_py = _validate_script_py(str(parsed.get("script_py") or ""), active_scrubber)

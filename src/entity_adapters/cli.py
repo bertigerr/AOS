@@ -86,6 +86,24 @@ def build_parser() -> argparse.ArgumentParser:
     context = sub.add_parser("context", help="Inspect or authorize a fresh recipient with no prior history")
     context.add_argument("--authorize", metavar="EPOCH:DIGEST")
     context.add_argument("--home")
+    p_model = sub.add_parser("model", help="Show, list, or switch the active ROOT model")
+    p_model.add_argument("--home", default=None)
+    mod_sub = p_model.add_subparsers(dest="model_action", required=True)
+    mod_show = mod_sub.add_parser("show", help="Show current ROOT provider, model, endpoint, and authorization status")
+    mod_show.add_argument("--home", default=argparse.SUPPRESS)
+    mod_list = mod_sub.add_parser("list", help="Query available models from the configured provider or gateway")
+    mod_list.add_argument("--home", default=argparse.SUPPRESS)
+    mod_set = mod_sub.add_parser("set", help="Switch ROOT model in kernel.toml (and optionally authorize fresh epoch)")
+    mod_set.add_argument("model", help="Target model ID (e.g. gemini-4-hydrogen, claude-sonnet-4-5)")
+    mod_set.add_argument("--provider", choices=("anthropic", "openai_compat", "gemini"), default="")
+    mod_set.add_argument("--base-url", default=None, help="Optional provider/gateway base URL")
+    mod_set.add_argument("--window", type=int, default=0, help="Optional context_window_tokens override")
+    mod_set.add_argument(
+        "--authorize",
+        action="store_true",
+        help="Immediately authorize fresh context for the new model (requires stopped owner)",
+    )
+    mod_set.add_argument("--home", default=argparse.SUPPRESS)
     p_chat = sub.add_parser("chat", help="Interactive console REPL or single-turn pipe chat with ROOT")
     p_chat.add_argument("prompt", nargs="*", help="Optional single-turn prompt (combines with piped stdin)")
     p_chat.add_argument("--home", default=None)
@@ -98,6 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
     wb_sub = p_wb.add_subparsers(dest="wb_command", required=True)
     p_wb_mount = wb_sub.add_parser("mount", help="Mount an external workbench by its workbench.toml")
     p_wb_mount.add_argument("path", help="Path to external workbench directory")
+    p_wb_mount.add_argument(
+        "--approve-brokers",
+        action="store_true",
+        help="Approve broker_skills declared in [toolbox].broker_skills of workbench.toml",
+    )
     p_wb_mount.add_argument("--home", default=None)
     p_wb_list = wb_sub.add_parser("list", help="List mounted workbenches")
     p_wb_list.add_argument("--home", default=None)
@@ -358,7 +381,9 @@ def run_chat_cli(
                 return 0
         if rt.config.root.chatgpt_session:
             stdout.write("Using ChatGPT plan · Manage usage: https://chatgpt.com/settings/usage\n")
-        stdout.write(f"AgentOS ROOT REPL · model={rt.config.root.model} — /settings, /status, /bug, /rotate, /quit\n")
+        stdout.write(
+            f"AgentOS ROOT REPL · model={rt.config.root.model} — /settings, /model, /status, /bug, /rotate, /quit\n"
+        )
         while True:
             try:
                 if greeting:
@@ -387,6 +412,16 @@ def run_chat_cli(
             if command == "/status":
                 stdout.write(f"{rt.mmu.format_telemetry_footer()}\n")
                 continue
+            if command == "/model" or command.startswith("/model "):
+                root_cfg = rt.config.root
+                base = root_cfg.base_url or "(provider default)"
+                stdout.write(
+                    f"ROOT model: {root_cfg.provider}/{root_cfg.model} "
+                    f"(base_url={base}, window={root_cfg.context_window_tokens}, "
+                    f"soft_tokens={root_cfg.rotate_soft_tokens})\n"
+                    "Use `entity model list` or `entity model set <model> --authorize` when stopped to switch.\n"
+                )
+                continue
             if command == "/rotate" or command.startswith("/rotate "):
                 note = rt.scrubber.scrub(line.removeprefix("/rotate").strip() or "manual CLI hot-rotate")
                 rt.db.enqueue_inbox(
@@ -409,8 +444,27 @@ def run_chat_cli(
 def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) -> int:
     try:
         if args.wb_command == "mount":
+            from entity.config import add_broker_skill
+            from entity.ctl import resolve_skill_dir, resolve_skill_entrypoint
+
             mf = mount_workbench(args.home, args.path)
             stdout.write(f"Mounted workbench '{mf.id}' ({mf.name}) -> {mf.root}\n")
+            if mf.declared_broker_skills:
+                if getattr(args, "approve_brokers", False):
+                    approved: list[str] = []
+                    for slug in mf.declared_broker_skills:
+                        skill_dir, _ = resolve_skill_dir(mf, slug)
+                        resolve_skill_entrypoint(skill_dir, slug)
+                        ref = f"{mf.id}/{slug}"
+                        add_broker_skill(args.home, ref)
+                        approved.append(ref)
+                    stdout.write(f"Approved broker skills: {', '.join(approved)}\n")
+                else:
+                    pending = ", ".join(f"{mf.id}/{s}" for s in mf.declared_broker_skills)
+                    stdout.write(
+                        f"Declared broker skills (not yet granted): {pending}\n"
+                        "Inspect skills/ and re-run with --approve-brokers to authorize them.\n"
+                    )
             return 0
         if args.wb_command == "list":
             cfg = KernelConfig.load(args.home)
@@ -785,6 +839,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                               "model": rt.config.root.model, "recipient": rt.route,
                               "authorized": rt.route == rt.mmu.recipient == rt.db.get_meta("recipient")}))
         return 0
+    if args.command == "model":
+        return _cmd_model(args, stdout=sys.stdout)
     if args.command == "init":
         return _cmd_init(args.home, stdout=sys.stdout)
     if args.command == "chat":
@@ -901,6 +957,111 @@ def _cmd_diff(args: argparse.Namespace, *, stdout: TextIO) -> int:
         stdout.write(json.dumps(reflect.reject_diff(cfg, args.diff_id), ensure_ascii=False, indent=2) + "\n")
         return 0
     raise ValueError(f"Unknown diff action: {action}")
+
+
+def _cmd_model(args: argparse.Namespace, *, stdout: TextIO) -> int:
+    from entity_adapters import setup_flow
+
+    cfg = KernelConfig.load(args.home)
+    action = args.model_action
+    if action == "show":
+        report = diagnose(str(cfg.home))
+        stdout.write(
+            json.dumps(
+                {
+                    "provider": cfg.root.provider,
+                    "model": cfg.root.model,
+                    "base_url": cfg.root.base_url,
+                    "context_window_tokens": cfg.root.context_window_tokens,
+                    "rotate_soft_tokens": cfg.root.rotate_soft_tokens,
+                    "context": report.get("context", ""),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
+        return 0
+    if action == "list":
+        if cfg.root.provider == "chatgpt":
+            models = [cfg.root.model]
+        else:
+            api_key = resolve_secret_ref(cfg.root.api_key_ref)
+            rows = setup_flow.list_models(
+                cfg.root.provider,
+                cfg.root.base_url,
+                api_key,
+                transport=http.stdlib_http_transport,
+            )
+            models = [row["id"] for row in rows]
+        stdout.write(
+            json.dumps(
+                {
+                    "provider": cfg.root.provider,
+                    "base_url": cfg.root.base_url,
+                    "active": cfg.root.model,
+                    "models": models,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
+        return 0
+    if action == "set":
+        target_model = str(args.model).strip()
+        if not target_model or len(target_model) > 255 or not target_model.isprintable():
+            raise ValueError("Invalid target model name")
+        if cfg.root.provider == "chatgpt" and not args.provider:
+            raise ValueError("Use `entity chatgpt model --model SLUG` for ChatGPT plan accounts")
+        lock = HomeRuntimeLock.acquire(cfg.home, owner="cli:model")
+        try:
+            cfg_path = cfg.home / "kernel.toml"
+            original = cfg_path.read_text(encoding="utf-8")
+            updates: dict[str, str | int] = {"model": target_model}
+            if args.provider:
+                updates["provider"] = args.provider
+            if args.base_url is not None:
+                updates["base_url"] = str(args.base_url).strip().rstrip("/")
+            if args.window > 0:
+                updates["context_window_tokens"] = int(args.window)
+            updated_toml = edit_root_settings(cfg.home, original, updates)
+            atomic_write_text(cfg_path, updated_toml, mode=0o600)
+        finally:
+            lock.release()
+        new_cfg = KernelConfig.load(cfg.home)
+        authorized = False
+        epoch = 1
+        recipient = new_cfg.recipient()
+        if args.authorize:
+            with open_runtime(cfg.home) as rt:
+                epoch = rt.mmu.epoch_id
+                if rt.route != rt.mmu.recipient or rt.route != rt.db.get_meta("recipient"):
+                    rt.mmu.authorize(f"{rt.mmu.epoch_id}:{rt.route}")
+                epoch = rt.mmu.epoch_id
+                authorized = rt.route == rt.mmu.recipient == rt.db.get_meta("recipient")
+        else:
+            report = diagnose(str(cfg.home))
+            authorized = report.get("context") in ("authorized", "first start")
+        hint = "" if authorized else f"entity context --home {cfg.home} --authorize {epoch}:{recipient}"
+        stdout.write(
+            json.dumps(
+                {
+                    "provider": new_cfg.root.provider,
+                    "model": new_cfg.root.model,
+                    "base_url": new_cfg.root.base_url,
+                    "context_window_tokens": new_cfg.root.context_window_tokens,
+                    "epoch": epoch,
+                    "authorized": authorized,
+                    "authorize_hint": hint,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
+        return 0
+    raise ValueError(f"Unknown model action: {action}")
 
 
 def _cmd_skill(args: argparse.Namespace, *, stdout: TextIO) -> int:

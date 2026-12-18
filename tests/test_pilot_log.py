@@ -190,3 +190,29 @@ def test_pilot_log_cli_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     out.truncate(0)
     assert cli.main(["log", "--home", str(home), "delete", created["id"]]) == 0
     assert json.loads(out.getvalue())["deleted"] is True
+
+
+def test_pilot_log_tool_search_paginates_and_reports_truncation(tmp_path: Path) -> None:
+    home = tmp_path / "pl-page-home"
+    init_agentos_home(home)
+    for idx in range(6):
+        pilot_log.append_entry(
+            home,
+            kind="note",
+            title=f"Entry {idx}",
+            body=("x" * 2400) + f" marker-{idx}",
+            scope="studio",
+        )
+    page1 = json.loads(pilot_log.tool_search(home, {"scope": "studio", "limit": 10}))
+    assert page1["truncated"] is True
+    assert page1["has_more"] is True
+    assert page1["next_offset"] == page1["returned"]
+    assert 1 <= page1["returned"] < 6
+    assert "hint" in page1
+
+    page2 = json.loads(pilot_log.tool_search(home, {"scope": "studio", "limit": 10, "offset": page1["next_offset"]}))
+    assert page2["offset"] == page1["next_offset"]
+    assert page2["returned"] >= 1
+    ids1 = {e["id"] for e in page1["pilot_log_entries"]}
+    ids2 = {e["id"] for e in page2["pilot_log_entries"]}
+    assert ids1.isdisjoint(ids2)

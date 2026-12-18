@@ -204,6 +204,12 @@ def build_parser() -> argparse.ArgumentParser:
         client.add_argument("--home")
         if command == "up":
             client.add_argument("--verbose", action="store_true", help=trace_help)
+            client.add_argument("--ui", action="store_true", help="Expose local 127.0.0.1 HTTP+SSE UI API")
+            client.add_argument("--ui-port", type=int, default=7700, help="Port for --ui on 127.0.0.1 (default: 7700)")
+            client.add_argument(
+                "--ui-origin", action="append", default=[],
+                help="Additional allowed Origin for --ui CORS (repeatable)",
+            )
         if command in {"result", "kill", "review", "approve", "resume"}:
             client.add_argument("pid")
         if command == "resume":

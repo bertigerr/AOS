@@ -10,8 +10,8 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack, closing
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -249,7 +249,21 @@ def inspect_node(cfg: KernelConfig, command: str, pid: str) -> int:
 def operator_command(args: argparse.Namespace) -> int:
     cmd = args.command
     if cmd in {"up", "telegram"}:
-        return run_service(args.home, require_telegram=cmd == "telegram", verbose=args.verbose)
+        console: Console | None = None
+        if cmd == "up" and getattr(args, "ui", False):
+            from entity_adapters.ui_http import serve_ui
+
+            port = int(getattr(args, "ui_port", 7700))
+            origins = tuple(getattr(args, "ui_origin", ()))
+
+            @contextmanager
+            def _ui_console(rt: KernelRuntime) -> Iterator[Callable[[], None]]:
+                with serve_ui(rt, port=port, allowed_origins=origins) as (bound_port, token_path, tick):
+                    print(f"UI API http://127.0.0.1:{bound_port}/api/v1 (token: {token_path})", flush=True)
+                    yield tick
+
+            console = _ui_console
+        return run_service(args.home, require_telegram=cmd == "telegram", console=console, verbose=args.verbose)
     cfg = KernelConfig.load(args.home)
     if cmd == "watch":
         with KernelDB(cfg.home / "runtime/kernel.sqlite", initialize=False) as db:

@@ -37,11 +37,11 @@ continuity.id
 triggers.toml
 aos-target
 
-# Beads / Dolt files (added by bd init)
+# Beads / Dolt files (local operator tracking)
+.beads/
 .dolt/
 *.db
 .beads-credential-key
-.beads/proxieddb/
 *.gate.lock*
 
 # Local provider invocation example

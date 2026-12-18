@@ -1,6 +1,6 @@
-# AgentOS (`entity`) — 1.1.0
+# AgentOS (`entity`) — 1.1.1
 
-[Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [Desktop App](desktop/README.md) · [UI API](docs/UI_API.md) · [Tools & Skills](toolbox/TOOLS.md) · [Operations](docs/OPERATIONS.md) · [Workers](docs/WORKERS.md)
+[Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [Desktop App](desktop/README.md) · [UI API](docs/UI_API.md) · [Tools & Skills](toolbox/TOOLS.md) · [Operations](docs/OPERATIONS.md) · [Workers](docs/WORKERS.md) · [Releasing](docs/RELEASING.md)
 
 **A self-contained, zero-dependency local runtime for a long-lived AI assistant (`entity`) — built on SQLite WAL, immutable KV-cache epochs, Linux `bwrap` sandboxing, and mountable workbenches.**
 
@@ -102,6 +102,7 @@ AgentOS is designed for **one trusted user**. It requires SQLite 3.35+ with FTS5
 - **[Local HTTP+SSE UI API](docs/UI_API.md)** — `entity up --ui` streaming API on `127.0.0.1` for custom UIs and clients.
 - **[Tools, Skills & MCP](toolbox/TOOLS.md)** — custom tools, Agent Skills, broker permissions and local MCP stdio examples.
 - **[Desktop App](desktop/README.md)** — minimalist Tauri 2 native desktop client for Linux and Windows/WSL2.
+- **[Updating & Releasing](docs/RELEASING.md)** — trunk-based workflow on `main`, 3-layer versioning rules, stable release checklist, and 3-contour update boundaries.
 
 ## Versioning
 

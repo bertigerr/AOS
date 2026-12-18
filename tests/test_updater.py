@@ -56,6 +56,7 @@ def managed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             assert Path(argv[-1]).read_bytes() == b"new"
         (tool / "bin/entity").write_text("new")
 
+    monkeypatch.setattr(u, "__version__", "0.9.0")
     monkeypatch.setattr(u, "_get", download)
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: str(tmp_path / "bin"))
     monkeypatch.setattr(subprocess, "run", install)

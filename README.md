@@ -1,4 +1,4 @@
-# AgentOS (`entity`) — 1.1.1
+# AgentOS (`entity`) — 1.1.2
 
 [Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [Desktop App](desktop/README.md) · [UI API](docs/UI_API.md) · [Tools & Skills](toolbox/TOOLS.md) · [Operations](docs/OPERATIONS.md) · [Workers](docs/WORKERS.md) · [Releasing](docs/RELEASING.md)
 
@@ -75,7 +75,7 @@ For `install.sh` installations, interactive chat/setup checks GitHub for a new s
 ```bash
 entity update --check           # check only, no installation
 entity update                   # latest stable GitHub Release, never downgrade automatically
-entity update --version 1.1.1   # example: a specific published release
+entity update --version 1.1.2   # example: a specific published release
 entity update --channel dev     # explicitly install the current main commit
 entity update --rollback        # previous installation, keep current history
 ```

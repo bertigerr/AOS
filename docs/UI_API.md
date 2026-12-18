@@ -93,3 +93,43 @@ Error responses use a uniform schema without stack traces or SQL internals:
 ```json
 {"error": "unauthorized", "message": "Valid Bearer token required"}
 ```
+
+---
+
+## Structured Tool Cards (`aos.workstation.v1`)
+
+External workbenches (such as [AOS-workstation](https://github.com/bertigerr/AOS-workstation)) may return a canonical JSON envelope in `skill_run` / `tool_end` outputs:
+
+```json
+{
+  "schema": "aos.workstation.v1",
+  "ok": true,
+  "domain": "tracker | wiki | chat | mail | code | workstation",
+  "action": "search | get | history | unread | draft | status | ping",
+  "account": "corp_jira | all",
+  "count": 1,
+  "truncated": false,
+  "items": [
+    {
+      "id": "ENG-42",
+      "domain": "tracker",
+      "account": "corp_jira",
+      "provider": "jira_dc",
+      "title": "Add corp CA bundle",
+      "subtitle": "ENG-42 · In Progress",
+      "author": "Alice",
+      "ts": "2026-12-18T00:00:00Z",
+      "url": "https://jira.corp.internal/browse/ENG-42",
+      "snippet": "...",
+      "badges": ["In Progress", "High"],
+      "extra": {"draft": false, "sent": false}
+    }
+  ]
+}
+```
+
+Recommended UI rendering rules (provider-agnostic):
+
+- **Card list:** render `title` as a link to `url` (when non-empty and `https://`), `subtitle` / `author` / `ts` as metadata, and `snippet` as a collapsible preview.
+- **Status & health badges:** style `ok` / `ready` as positive, `draft` / `needs_approval` as warning/attention, and `missing_creds` / `tls_error` / `auth_error` / `network_error` as error pills.
+- **Draft preview cards:** when `extra.draft === true` and `extra.sent === false`, render a dedicated **Draft Preview** card with Copy / Open Link controls (never treat it as sent).

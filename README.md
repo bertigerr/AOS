@@ -101,6 +101,7 @@ AgentOS is designed for **one trusted user**. It requires SQLite 3.35+ with FTS5
 - **[Workers, Sandboxing & Contracts](docs/WORKERS.md)** — first workbench task, worker profiles, `bwrap` isolation & operating boundaries, approval table, and local task/output contracts.
 - **[Local HTTP+SSE UI API](docs/UI_API.md)** — `entity up --ui` streaming API on `127.0.0.1` for custom UIs and clients.
 - **[Tools, Skills & MCP](toolbox/TOOLS.md)** — custom tools, Agent Skills, broker permissions and local MCP stdio examples.
+- **[Corporate Workstation Workbench (`AOS-workstation`)](https://github.com/bertigerr/AOS-workstation)** — official open-source, multi-account, self-hosted-ready workbench for email, messengers, issue trackers, wikis, and source code hosting.
 - **[Desktop App](desktop/README.md)** — minimalist Tauri 2 native desktop client for Linux and Windows/WSL2.
 - **[Updating & Releasing](docs/RELEASING.md)** — trunk-based workflow on `main`, 3-layer versioning rules, stable release checklist, and 3-contour update boundaries.
 

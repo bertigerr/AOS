@@ -1,28 +1,36 @@
 # AgentOS (`entity`) — 0.2.0rc1
 
-[Quick start](#quick-start) · [Desktop Studio (frozen chat UI)](desktop/README.md) · [Tools & Skills](toolbox/TOOLS.md) · [Telegram (optional)](#telegram)
+[Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [Desktop App](desktop/README.md) · [Tools & Skills](toolbox/TOOLS.md) · [Telegram](#telegram)
 
-**Your personal AI partner (`1 Pilot ↔ 1 Entity`), running locally on your computer — CLI + frozen Desktop Studio, continuous local cross-epoch memory, and deterministic skill compilation.**
+**A self-contained, zero-dependency local runtime for a long-lived AI assistant (`entity`) — built on SQLite WAL, immutable KV-cache epochs, Linux `bwrap` sandboxing, and mountable workbenches.**
 
-Keep your conversation, memory, identity, workbenches and compiled skills on your own machine (`~/.agentos`) while connecting to your **ChatGPT plan** (no API key required) or OpenAI, Anthropic and Gemini APIs.
+Install once and use immediately via Terminal, native Desktop app, or Telegram — connected to your **ChatGPT plan** (no API key required) or OpenAI, Anthropic, and Gemini APIs. Conversation history, memory, identity, and credentials stay local (`~/.agentos`), while personal or private company folders attach cleanly as isolated **workbenches**.
 
-### Why Esquadra (AgentOS) instead of a browser chat?
+### Why AgentOS instead of a browser chat or framework stack?
 
-- **1 Pilot ↔ 1 long-lived Entity (CLI + frozen Desktop Studio):** chat in the terminal (`entity` / `entity up --verbose`) or open the frozen **[Esquadra Desktop Studio](desktop/README.md)** chat window on the same local runtime. Optional [Telegram](#telegram) bridge included for mobile access.
-- **Continuous local cross-epoch memory & cold reflection:** rotating epochs (`/rotate`) automatically indexes closed conversations, state, workbench docs and your personal **`PILOT LOG`** (`entity log`) for local FTS5 recall (`mem_search` / `entity memory search`). Run `entity reflect` over `--verbose` traces and closed epochs to review proposed improvements as explicit diffs (`entity diff approve`).
-- **Compile recurring tasks into deterministic skills (~0 tokens):** explore a new workflow with read-only inspection or isolated Linux `bwrap` workers, distill recurring patterns into local Python skills (`entity skill distill` → `test` → `approve`), and let Entity execute them directly via `skill_run` with ~0 LLM tokens and isolated credentials.
-- **Fast KV-cache epochs & zero lock-in:** Python 3.12 stdlib-only kernel (`dependencies = []`), immutable prompt-cache-first epochs (`/rotate`), local SQLite WAL history, file watchers and provider-independent local identity (`SOUL.md` / `USER.md`).
+- **Self-contained kernel, zero runtime dependencies (`dependencies = []`):** Python 3.12+ stdlib-only deterministic kernel (`src/entity/`, strictly isolated from `src/entity_adapters/` and enforced by CI AST checks), SQLite WAL + FTS5 + `flock`, and single-owner crash safety — no Docker, Redis, or vector-DB stack.
+- **Prompt-cache-first epochs & local cross-epoch memory:** active prefix (`Zone A/B`) stays frozen byte-for-byte until explicit `/rotate` to preserve provider KV cache. Closed epochs, state, workbench docs, and your personal journal (`PILOT LOG`) are auto-indexed locally in FTS5 (`mem_search`), with automatic egress blocking (`web_search` disabled after private recall until rotation) and cold trace reflection (`entity reflect` → `entity diff approve`).
+- **Mountable workbenches & deterministic skills (~0 tokens):** mount personal or private organization directories via `workbench.toml`. Distill recurring routines into local Python skills (`entity skill distill` → `test` → `approve`) that run directly via `skill_run` at ~0 LLM tokens, or delegate longer jobs to Linux `bwrap` workers with out-of-process `.creds/` brokering (`entity-ctl`) and independent verifiers.
+- **Terminal, native Desktop & Telegram on one local runtime:** chat in the terminal (`entity`), attach the minimalist Tauri 2 [Desktop App](desktop/README.md) (communicates with WSL2/Linux over a private `stdio` pipe — no open network ports), or enable the optional [Telegram](#telegram) bridge on the same `entity up` service.
+
+### Architecture
 
 ```text
   Terminal (entity) ───┐
-  Desktop Studio    ───┼──▶  Local Entity Runtime (~/.agentos, SQLite WAL)  ──▶  ChatGPT / Claude / OpenAI / Gemini
-  (optional Telegram) ─┘        ├── Cross-Epoch Memory (auto-indexed FTS5 + PILOT LOG)
-                                ├── Cold Reflection (--verbose traces → entity reflect → entity diff)
-                                ├── Deterministic Skills (skill_run in bwrap/broker, ~0 tokens)
-                                └── Local Workbenches (read-only fs, bwrap workers, watchers)
+  Desktop App (Tauri) ─┼──▶  Adapters (src/entity_adapters/)     ──▶  ChatGPT / Anthropic / OpenAI / Gemini
+  Telegram (optional) ─┘        │  CLI, stdio bridge, HTTP/OAuth,
+                                │  skills, cold reflection, PILOT LOG
+                                ▼
+                             Deterministic Kernel (src/entity/, stdlib-only, 0 adapter imports)
+                                ├── SQLite WAL + FTS5 + flock (single-owner crash safety)
+                                ├── Immutable KV-Cache Epochs (Zone A/B frozen until /rotate)
+                                └── Process Manager + bwrap Sandbox + entity-ctl Secret Broker
+                                          │
+                                          ▼  mounted at runtime via workbench.toml
+                             External Workbenches (personal or private org folders, .creds/, skills/)
 ```
 
-> **Note:** Your data lives locally on your computer, while messages and assistant context are sent to your chosen AI provider (this is not an offline model). Experimental pre-MVP — start with non-sensitive data. Do not run `pip install agentos` or `pip install entity` (unrelated PyPI packages).
+> **Note:** Storage and execution stay local on your machine, while prompts and active context are sent to your chosen AI provider (this is not an offline local-model runtime). Experimental pre-MVP — start with non-sensitive data. Do not run `pip install agentos` or `pip install entity` (unrelated PyPI packages).
 
 ## Quick start (2 minutes)
 
@@ -50,7 +58,7 @@ entity
 
 1. **Continuous memory across epochs:** ask Entity to record decisions in your **`PILOT LOG`** (`entity log list`), rotate epochs with `/rotate`, and search prior epochs and state locally via `entity memory search <query>` (or let Entity call `mem_search` while keeping local tools active).
 2. **Cold reflection over `--verbose` traces:** run your session with `entity up --verbose`, then execute `entity reflect` to inspect forgotten state updates, recurring patterns and proposed profile/rule diffs via `entity diff list` / `show` / `approve`.
-3. **Compile recurring routines into deterministic skills:** mount a folder with `entity workbench mount <dir>`, distill a repeated workflow via `entity skill distill`, verify it offline with `entity skill test`, approve it with `entity skill approve`, and let Entity invoke it directly via `skill_run` (~0 tokens). Launch the frozen **[Esquadra Desktop Studio](desktop/README.md)** chat window anytime alongside the CLI.
+3. **Compile recurring routines into deterministic skills:** mount a folder with `entity workbench mount <dir>`, distill a repeated workflow via `entity skill distill`, verify it offline with `entity skill test`, approve it with `entity skill approve`, and let Entity invoke it directly via `skill_run` (~0 tokens). Launch the **[Desktop App](desktop/README.md)** anytime alongside the CLI.
 
 Type `/quit` to exit. Run `entity setup` to switch providers or `entity diagnose` to troubleshoot.
 
@@ -304,7 +312,7 @@ Approval resumes the currently blocked worker, not a frozen revision of its file
 - **Default isolation.** ROOT shell access is disabled. Read-only inspection excludes private paths. `bash_mode = "bwrap"` uses a filtered read-only copy. CLI workers default to a writable filtered copy inside a Linux namespace without host networking. The runtime exposes system binaries, the task copy and a task-specific broker socket. Missing bubblewrap, Docker requests and nonempty network allowlists do not fall back to host execution.
 - **Trusted exceptions.** `bash_mode = "host_unsandboxed"` grants the host user's permissions. A worker with `sandbox = "local"` also requires the workbench ID in `[security].trusted_local_workers` on the node. It can access host files and the network. A filtered copy and sanitized environment alone cannot contain an untrusted program.
 - **Broker.** `[security].broker_skills = ["reports/read-report"]` explicitly allows that workbench skill. Shared tools also require the workbench's `[toolbox].allow`. Broker scripts run on the host with workbench credentials. Only authorize reviewed, narrowly scoped code. Untrusted skill arguments, transformed secrets and arbitrary side effects require controls in the skill itself.
-- **Data.** Keep secrets in the configured credential directory. Review data before mounting it. Model prompts, tool results and approved notification text may leave the machine. Logs, task copies, SQLite and snapshots are local plaintext. Restrict service output and backups, monitor disk usage and archive old tasks deliberately.
+- **Data.** Keep secrets in the configured credential directory. Review data before mounting it. Model prompts, tool results and approved notification text may leave the machine. Logs, task copies and SQLite files are local plaintext. Restrict service output and backups, monitor disk usage and archive old tasks deliberately.
 - **Availability.** Run `entity up` under a foreground process manager with restart on failure and a private log destination. Allow time for outstanding HTTP calls on shutdown. The single owner processes model turns serially. A slow provider can delay notifications and cancellation. The CLI may time out while a request is still queued.
 - **Recovery.** Stop all writers and back up the entire node home and workbenches before upgrading. Run `entity init` with the new version to create missing schema and templates. Existing config files retain their old values. Compare worker and skill permissions against the new defaults. On rollback restore the matching data backup and package together. Never run old and new owners against the same live home.
 

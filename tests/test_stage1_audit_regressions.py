@@ -12,8 +12,8 @@ from typing import Any
 from entity.config import KernelConfig, RootConfig, TelegramConfig, atomic_write_text, init_agentos_home
 from entity.daemon import KernelRuntime
 from entity.db import KernelDB
-from entity.llm import ChatMessage, HttpLLMClient, LLMError, LLMRequest, LLMResponse, ToolCall, ToolResult, UsageStats
 from entity.mmu import EpochMMU
+from entity.model import ChatMessage, LLMError, LLMRequest, LLMResponse, ToolCall, ToolResult, UsageStats
 from entity.sandbox import (
     REDACTED,
     SandboxViolationError,
@@ -21,7 +21,8 @@ from entity.sandbox import (
     resolve_workbench_secrets_dir,
     run_configured_bash,
 )
-from entity.telegram import TelegramError, TelegramPoller
+from entity_adapters.http import HttpLLMClient
+from entity_adapters.telegram import TelegramError, TelegramPoller
 
 
 class ScriptedLLM:

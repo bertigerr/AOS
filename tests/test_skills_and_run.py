@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_forge_runner import isolated as isolated
 from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 
@@ -18,10 +17,23 @@ from entity.config import KernelConfig, add_broker_skill, init_agentos_home, mou
 from entity.ctl import run_sandboxed_skill
 from entity.daemon import KernelRuntime
 from entity.db import KernelDB
-from entity.llm import LLMResponse, ToolCall
+from entity.model import LLMResponse, ToolCall
 from entity.sandbox import REDACTED, SandboxViolationError, SecretScrubber
 from entity_adapters import cli, skills
-from toolbox import control
+
+
+@pytest.fixture
+def isolated() -> None:
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        pytest.skip("bubblewrap not installed")
+    probe = subprocess.run(
+        [bwrap, "--unshare-all", "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin",
+         "--ro-bind", "/lib", "/lib", "--proc", "/proc", "--dev", "/dev", "--", "/bin/true"],
+        capture_output=True, check=False,
+    )
+    if probe.returncode != 0:
+        pytest.skip("bubblewrap user namespaces unavailable on this host")
 
 
 def _setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
@@ -288,11 +300,9 @@ def test_skill_distill_show_test_approve_reject_and_quarantine_cycle(
     assert distilled["ref"] == "proj/word-stats"
     assert not (wb / "skills/word-stats").exists()
 
-    # Compatible with both entity skill list/show AND toolbox/control.py:quarantine!
+    # Compatible with entity skill list/show
     listed = skills.list_staged_skills(cfg)
     assert len(listed) == 1 and listed[0]["ref"] == "proj/word-stats" and listed[0]["has_smoke"] is True
-    q_diffs = control.quarantine(cfg, SecretScrubber([]))
-    assert "proj/word-stats/SKILL.md" in q_diffs
 
     shown = skills.show_staged_skill(cfg, "proj/word-stats")
     assert "words=3" in shown["files"]["smoke.json"]
@@ -373,3 +383,27 @@ def test_skill_distill_show_test_approve_reject_and_quarantine_cycle(
         bad_dir.parent.mkdir(parents=True, exist_ok=True)
         bad_dir.symlink_to(wb)
         skills.show_staged_skill(cfg, "proj/sym")
+
+
+def test_approve_staged_skill_supersedes_legacy_named_entrypoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from entity.ctl import resolve_skill_entrypoint
+
+    home, wb = _setup_project(tmp_path, monkeypatch)
+    skill_dir = wb / "skills" / "word-stats"
+    (skill_dir / "scripts").mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# Old\n")
+    legacy = skill_dir / "scripts" / "word_stats.py"
+    legacy.write_text("print('legacy')\n")
+    assert resolve_skill_entrypoint(skill_dir, "word-stats") == legacy
+
+    staged = skills.staging_skills_dir(home) / "proj" / "word-stats"
+    (staged / "scripts").mkdir(parents=True)
+    (staged / "SKILL.md").write_text("# New\n")
+    (staged / "scripts" / "run.py").write_text("print('updated')\n")
+
+    cfg = KernelConfig.load(home)
+    skills.approve_staged_skill(cfg, "proj/word-stats")
+    assert resolve_skill_entrypoint(skill_dir, "word-stats") == skill_dir / "scripts" / "run.py"
+    assert not legacy.exists()

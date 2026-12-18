@@ -13,10 +13,10 @@ from typing import Any
 
 from entity.config import KernelConfig, atomic_write_text, render_index_md
 from entity.db import KernelDB, utc_now_iso
-from entity.llm import ChatMessage, LLMRequest, ToolCall, ToolResult, ToolSpec, UsageStats
+from entity.memory import reindex as reindex_memory
+from entity.memory import seen
+from entity.model import ChatMessage, LLMRequest, ToolCall, ToolResult, ToolSpec, UsageStats
 from entity.sandbox import SecretScrubber
-from entity_adapters.memory import reindex as reindex_memory
-from entity_adapters.memory import seen
 
 MAX_GLOBAL_STATE_LINES = 120
 DEFAULT_IDLE_TAIL_TOKENS = 30_000

@@ -7,7 +7,7 @@ from test_procmgr import _ScriptedLLM
 
 from entity.config import init_agentos_home
 from entity.daemon import KernelRuntime
-from entity.llm import ToolCall
+from entity.model import ToolCall
 from entity.sandbox import MAX_OUTPUT_CHARS, MAX_READ_FILE_BYTES, SecretScrubber, safe_read_file
 
 

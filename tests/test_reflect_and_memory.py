@@ -10,10 +10,10 @@ from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 
 from entity.config import KernelConfig, init_agentos_home, mount_workbench
-from entity.daemon import KernelRuntime
-from entity.llm import LLMResponse, ToolCall
+from entity.model import LLMResponse, ToolCall
 from entity.sandbox import SecretScrubber
 from entity_adapters import cli, pilot_log, reflect
+from entity_adapters.runtime import open_runtime
 
 
 def _setup_node_with_wb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
@@ -47,7 +47,7 @@ def test_auto_reindex_on_rotate_and_cross_epoch_mem_search(
         {"new_global_state_md": "# Global Node State\n- Decided to ship Contour 2 first.\n", "note": "day-1"},
     )
     model1 = _ScriptedLLM([LLMResponse("Rotating after day-1.", (rotate_call,), USAGE)])
-    with KernelRuntime.open(home, llm=model1) as rt:
+    with open_runtime(home, llm=model1) as rt:
         res = rt.handle_user_message("Remember: we chose mercury-protocol for sync.")
         assert res.rotated_to_epoch == 2
         assert rt.db.get_meta("memory_build") is not None
@@ -61,7 +61,7 @@ def test_auto_reindex_on_rotate_and_cross_epoch_mem_search(
         LLMResponse("", (recall_call, read_call, web_call), USAGE),
         LLMResponse("Found mercury-protocol and read proj/state.md.", (), USAGE),
     ])
-    with KernelRuntime.open(home, llm=model2) as rt:
+    with open_runtime(home, llm=model2) as rt:
         assert "mem_search" in {t.name for t in rt.active_tools()}
         assert "web_search" in {t.name for t in rt.active_tools()}
         frozen = rt.mmu.zone_a, rt.mmu.zone_b
@@ -101,7 +101,7 @@ def test_cold_reflection_stages_diffs_and_approve_enforces_sha_and_scrubbing(
     home, wb = _setup_node_with_wb(tmp_path, monkeypatch)
     # Run one traced turn so recipient is granted and verbose.jsonl + epoch_0001.jsonl exist.
     rotate = ToolCall("r1", "session_rotate", {"new_global_state_md": "# Global State\n- Old item.\n", "note": "e1"})
-    with KernelRuntime.open(home, llm=_ScriptedLLM([LLMResponse("done", (rotate,), USAGE)]), verbose=True) as rt:
+    with open_runtime(home, llm=_ScriptedLLM([LLMResponse("done", (rotate,), USAGE)]), verbose=True) as rt:
         rt.handle_user_message("Finish rollout milestone alpha")
 
     (home / "eval-inbox.md").write_text("1 | expected: update proj/state.md -> actual: forgot milestone alpha\n")

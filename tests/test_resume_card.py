@@ -17,7 +17,6 @@ from entity.config import KernelConfig
 from entity.daemon import ContextDenied, KernelRuntime
 from entity.db import KernelDB
 from entity_adapters import tasks
-from scripts import continuity
 
 DRAFT = """import hashlib
 from pathlib import Path
@@ -122,19 +121,15 @@ def test_resume_local_review(tmp_path: Path) -> None:
         shutil.rmtree(path / "work")
         original = (home / result["artifacts"][0]["path"]).read_bytes()
         assert len(result["artifacts"]) == 2 and all(r["verification"] == "verified" for r in result["artifacts"])
-    saved, recovered = tmp_path / "snapshot", tmp_path / "copy"
-    continuity.snapshot(home, saved, [])
-    assert not list(saved.rglob("neighbor.txt")) and not list(saved.rglob("notes.txt"))
-    continuity.restore(saved, recovered)
-    new = recovered / "home"
-    with KernelDB(new / continuity.DB, initialize=False) as db:
-        result = tasks.view(db, KernelConfig.load(new), task)
+    with KernelDB(home / "runtime/kernel.sqlite", initialize=False) as db:
+        result = tasks.view(db, KernelConfig.load(home), task)
         assert result["card"]["accepted_hash"] is None and result["card"]["question"] == "who reviews?"
         assert result["card"]["goal"] == goal and result["delivery"] == []
         assert result["confirmed_micros"] == 9 and result["unknown"] >= 1
         files = {f["name"]: f for f in result["artifacts"]}
-        assert files["notes.txt"]["path"] is None and "Source only" in files["notes.txt"]["restore"]
-        restored = new / files["draft.md"]["path"]
+        assert files["notes.txt"]["path"] is not None
+        assert files["draft.md"]["path"] is not None
+        restored = home / files["draft.md"]["path"]
         assert restored.read_bytes() == original
         assert files["draft.md"]["sha"] == hashlib.sha256(original).hexdigest()
         for row, ground in zip(original.decode().splitlines(), result["current"][1:], strict=True):
@@ -143,9 +138,6 @@ def test_resume_local_review(tmp_path: Path) -> None:
                 ground["source"], ground["version"], ground["first_line"], ground["last_line"], ground["body"])
             assert (wb / source).read_text().splitlines()[int(start)-1:int(end)] == [fact]
         print("local-review", json.dumps(result, sort_keys=True))
-    next(saved.rglob("draft.md")).write_text("corrupted")
-    with pytest.raises(ValueError):
-        continuity.restore(saved, tmp_path / "bad")
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "binary", "executable", "oversize"])

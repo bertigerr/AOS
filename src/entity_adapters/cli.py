@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from entity import __version__, meter
+from entity import __version__, memory, meter
 from entity.config import (
     KernelConfig,
     WorkbenchManifest,
@@ -32,12 +32,13 @@ from entity.config import (
     resolve_agentos_home,
     resolve_secret_ref,
 )
-from entity.daemon import HomeRuntimeLock, KernelRuntime, RuntimeBusyError
+from entity.daemon import HomeRuntimeLock, RuntimeBusyError
 from entity.db import KernelDB
-from entity.llm import LLMClient, LLMError
-from entity_adapters import http, onboarding, pilot_log, telegram, workspace_bridge, workspace_tasks
+from entity.model import LLMClient, LLMError
+from entity_adapters import http, onboarding, pilot_log, telegram
 from entity_adapters.bug_report import report_crash, save_report
-from entity_adapters.operator import COMMANDS, diagnose, operator_command, request, service_owner
+from entity_adapters.operator import COMMANDS, diagnose, node_scrubber, operator_command, request, service_owner
+from entity_adapters.runtime import open_runtime
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -136,64 +137,6 @@ def build_parser() -> argparse.ArgumentParser:
     log_del = log_sub.add_parser("delete", help="Delete a PILOT LOG entry by ID")
     log_del.add_argument("entry_id")
 
-    p_tasks = sub.add_parser("tasks", help="Manage Solo and shared-repo co-working tasks (aos/tasks)")
-    p_tasks.add_argument("--home")
-    ts_sub = p_tasks.add_subparsers(dest="tasks_action", required=True)
-    ts_conn = ts_sub.add_parser("connect-repo", help="Connect a shared Git repository (aos/tasks sync branch)")
-    ts_conn.add_argument("repo_path")
-    ts_conn.add_argument("--id", dest="repo_id", default="")
-    ts_conn.add_argument("--branch", default=workspace_tasks.DEFAULT_SYNC_BRANCH)
-    ts_conn.add_argument("--remote", default="origin")
-    ts_ls = ts_sub.add_parser("list", help="List Solo and/or shared team tasks")
-    ts_ls.add_argument("--space", default="")
-    ts_ls.add_argument("--status", default="")
-    ts_ls.add_argument("--owner", default="")
-    ts_ls.add_argument("--all", dest="include_closed", action="store_true")
-    ts_show = ts_sub.add_parser("show", help="Show a task with its slices, decisions and handoffs")
-    ts_show.add_argument("task_id")
-    ts_new = ts_sub.add_parser("create", help="Create a Solo or team task")
-    ts_new.add_argument("--title", required=True)
-    ts_new.add_argument("--description", default="")
-    ts_new.add_argument("--space", default="solo")
-    ts_new.add_argument("--priority", choices=workspace_tasks.PRIORITIES, default="P2")
-    ts_new.add_argument("--due", default="")
-    ts_new.add_argument("--tags", default="")
-    ts_new.add_argument("--actor", default="")
-    ts_split = ts_sub.add_parser("split", help="Add a subtask slice to a task")
-    ts_split.add_argument("task_id")
-    ts_split.add_argument("--title", required=True)
-    ts_split.add_argument("--owner", default="")
-    ts_split.add_argument("--blocked-by", default="")
-    ts_split.add_argument("--actor", default="")
-    ts_claim = ts_sub.add_parser("claim", help="Claim or reassign a subtask slice")
-    ts_claim.add_argument("task_id")
-    ts_claim.add_argument("subtask_id")
-    ts_claim.add_argument("--owner", default=None)
-    ts_claim.add_argument("--actor", default="")
-    ts_st = ts_sub.add_parser("subtask-status", help="Set status on a subtask slice")
-    ts_st.add_argument("task_id")
-    ts_st.add_argument("subtask_id")
-    ts_st.add_argument("status", choices=workspace_tasks.SUBTASK_STATUSES)
-    ts_st.add_argument("--actor", default="")
-    ts_handoff = ts_sub.add_parser("handoff", help="Post a scrubbed Handoff update to a task")
-    ts_handoff.add_argument("task_id")
-    ts_handoff.add_argument("--summary", required=True)
-    ts_handoff.add_argument("--changed", default="")
-    ts_handoff.add_argument("--unblocked", default="")
-    ts_handoff.add_argument("--question", default="")
-    ts_handoff.add_argument("--actor", default="")
-    ts_share = ts_sub.add_parser("share", help="Move a Solo task into a connected team repo")
-    ts_share.add_argument("task_id")
-    ts_share.add_argument("repo_id")
-    ts_from = ts_sub.add_parser("from-log", help="Create a task from a PILOT LOG entry")
-    ts_from.add_argument("entry_id")
-    ts_from.add_argument("--space", default="solo")
-    ts_from.add_argument("--priority", choices=workspace_tasks.PRIORITIES, default="P2")
-    ts_sync = ts_sub.add_parser("sync", help="Sync a connected shared repo's aos/tasks branch")
-    ts_sync.add_argument("repo_id")
-    ts_sync.add_argument("--no-push", action="store_true")
-    ts_sync.add_argument("--actor", default="")
-
     p_mem = sub.add_parser("memory", help="Rebuild or search the local cross-epoch memory index")
     p_mem.add_argument("--home", default=None)
     mem_sub = p_mem.add_subparsers(dest="memory_action", required=True)
@@ -261,12 +204,6 @@ def build_parser() -> argparse.ArgumentParser:
         client.add_argument("--home")
         if command == "up":
             client.add_argument("--verbose", action="store_true", help=trace_help)
-            client.add_argument("--mission", action="store_true", help="Enable Mission Control (source install)")
-            client.add_argument("--memory", action="store_true", help="Reflect and reindex local memory on idle")
-            client.add_argument("--schedule", action="store_true", help="Run due backups and monthly recovery drills")
-            client.add_argument("--vec", help="Absolute path of a trusted sqlite-vec library")
-        if command == "trigger":
-            client.add_argument("name")
         if command in {"result", "kill", "review", "approve", "resume"}:
             client.add_argument("pid")
         if command == "resume":
@@ -370,7 +307,7 @@ def run_chat_cli(
 
     trace = report_event if verbose else None
     try:
-        rt_ctx = KernelRuntime.open(home, llm=llm, owner="cli:chat", verbose=verbose)
+        rt_ctx = open_runtime(home, llm=llm, owner="cli:chat", verbose=verbose)
     except (RuntimeBusyError, FileNotFoundError, ValueError) as exc:
         if isinstance(exc, RuntimeBusyError) and service_owner(cfg := KernelConfig.load(home)):
             if combined:
@@ -571,7 +508,7 @@ def _chatgpt_catalog(path: Path) -> dict[str, str]:
     status, raw = http.stdlib_http_transport("GET", http.RESOURCE + "/models", headers, b"", 20)
     if status != 200:
         raise ValueError(f"ChatGPT model list unavailable (HTTP {status}). Check plan and workspace access.")
-    return {m["slug"]: m.get("display_name", m["slug"]) for m in http.json_object(raw).get("models", [])
+    return {m["slug"]: str(m.get("display_name") or m["slug"]) for m in http.json_object(raw).get("models", [])
             if isinstance(m, dict) and m.get("visibility") == "list" and isinstance(m.get("slug"), str)}
 
 
@@ -835,7 +772,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 lock.release()
         return 0
     if args.command == "context":
-        with KernelRuntime.open(args.home) as rt:
+        with open_runtime(args.home) as rt:
             if args.authorize:
                 rt.mmu.authorize(args.authorize)
             print(json.dumps({"epoch": rt.mmu.epoch_id, "provider": rt.config.root.provider,
@@ -854,8 +791,6 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return _cmd_workbench(args, stdout=sys.stdout, stderr=sys.stderr)
     if args.command == "log":
         return _cmd_log(args, stdout=sys.stdout)
-    if args.command == "tasks":
-        return _cmd_tasks(args, stdout=sys.stdout)
     if args.command == "memory":
         return _cmd_memory(args, stdout=sys.stdout)
     if args.command == "reflect":
@@ -870,113 +805,38 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 def _cmd_log(args: argparse.Namespace, *, stdout: TextIO) -> int:
     home = resolve_agentos_home(args.home)
     action = args.log_action
-    req: dict[str, Any]
+    cfg_path = home / "kernel.toml"
+    scrubber = node_scrubber(KernelConfig.load(home)) if cfg_path.is_file() else None
+    result: dict[str, Any]
     if action == "add":
-        req = {
-            "op": "log_append",
-            "kind": args.kind,
-            "title": args.title,
-            "body": args.body,
-            "scope": args.scope,
-            "tags": args.tags,
-            "task_id": args.task_id,
-        }
+        tags = [t.strip() for t in str(args.tags).split(",") if t.strip()]
+        entry = pilot_log.append_entry(
+            home,
+            kind=args.kind,
+            title=args.title,
+            body=args.body,
+            scope=args.scope,
+            tags=tags,
+            by="pilot",
+            task_id=args.task_id,
+            scrubber=scrubber,
+        )
+        result = {"entry": entry.to_dict()}
     elif action == "list":
-        req = {"op": "log_list", "kind": args.kind, "scope": args.scope, "day": args.day, "limit": args.limit}
+        items = pilot_log.list_entries(home, kind=args.kind, scope=args.scope, day=args.day, limit=args.limit)
+        result = {"entries": [e.to_dict() for e in items]}
     elif action == "search":
-        req = {"op": "log_search", "query": args.query, "kind": args.kind, "scope": args.scope, "limit": args.limit}
+        items = pilot_log.search_entries(home, args.query, kind=args.kind, scope=args.scope, limit=args.limit)
+        result = {"entries": [e.to_dict() for e in items]}
     elif action == "delete":
-        req = {"op": "log_delete", "id": args.entry_id}
+        result = {"deleted": pilot_log.delete_entry(home, args.entry_id)}
     else:
         raise ValueError(f"Unknown log action: {action}")
-    stdout.write(json.dumps(workspace_bridge.dispatch(home, req), ensure_ascii=False, indent=2) + "\n")
-    return 0
-
-
-def _cmd_tasks(args: argparse.Namespace, *, stdout: TextIO) -> int:
-    home = resolve_agentos_home(args.home)
-    action = args.tasks_action
-    req: dict[str, Any]
-    if action == "connect-repo":
-        req = {
-            "op": "repo_connect",
-            "repo_path": args.repo_path,
-            "repo_id": args.repo_id,
-            "branch": args.branch,
-            "remote": args.remote,
-        }
-    elif action == "list":
-        req = {
-            "op": "tasks_list",
-            "space": args.space,
-            "status": args.status,
-            "owner": args.owner,
-            "include_closed": args.include_closed,
-        }
-    elif action == "show":
-        req = {"op": "tasks_get", "id": args.task_id}
-    elif action == "create":
-        req = {
-            "op": "tasks_create",
-            "title": args.title,
-            "description": args.description,
-            "space": args.space,
-            "priority": args.priority,
-            "due": args.due,
-            "tags": args.tags,
-            "actor": args.actor,
-        }
-    elif action == "split":
-        req = {
-            "op": "subtask_add",
-            "id": args.task_id,
-            "title": args.title,
-            "owner": args.owner,
-            "blocked_by": args.blocked_by,
-            "actor": args.actor,
-        }
-    elif action == "claim":
-        req = {
-            "op": "subtask_claim",
-            "id": args.task_id,
-            "subtask_id": args.subtask_id,
-            "owner": args.owner,
-            "actor": args.actor,
-        }
-    elif action == "subtask-status":
-        req = {
-            "op": "subtask_status",
-            "id": args.task_id,
-            "subtask_id": args.subtask_id,
-            "status": args.status,
-            "actor": args.actor,
-        }
-    elif action == "handoff":
-        req = {
-            "op": "handoff_post",
-            "id": args.task_id,
-            "summary": args.summary,
-            "changed": args.changed,
-            "unblocked": args.unblocked,
-            "question": args.question,
-            "actor": args.actor,
-        }
-    elif action == "share":
-        req = {"op": "task_share", "id": args.task_id, "repo_id": args.repo_id}
-    elif action == "from-log":
-        req = {"op": "task_from_log", "entry_id": args.entry_id, "space": args.space, "priority": args.priority}
-    elif action == "sync":
-        req = {"op": "tasks_sync", "repo_id": args.repo_id, "push": not args.no_push, "actor": args.actor}
-    else:
-        raise ValueError(f"Unknown tasks action: {action}")
-    stdout.write(json.dumps(workspace_bridge.dispatch(home, req), ensure_ascii=False, indent=2) + "\n")
+    stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     return 0
 
 
 def _cmd_memory(args: argparse.Namespace, *, stdout: TextIO) -> int:
-    from entity_adapters import memory
-    from entity_adapters.operator import node_scrubber
-
     cfg = KernelConfig.load(args.home)
     scrubber = node_scrubber(cfg)
     with KernelDB(cfg.home / "runtime/kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:

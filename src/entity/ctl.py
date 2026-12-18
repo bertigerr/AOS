@@ -69,7 +69,7 @@ def resolve_skill_dir(
 def resolve_skill_entrypoint(skill_dir: Path, skill_name: str) -> Path:
     alt = skill_name.replace("-", "_")
     for rel in (
-        f"scripts/{skill_name}.py", f"scripts/{alt}.py", "scripts/run.py", "run.py", "scripts/run.sh", "run.sh"
+        "scripts/run.py", f"scripts/{skill_name}.py", f"scripts/{alt}.py", "run.py", "scripts/run.sh", "run.sh"
     ):
         if (cand := skill_dir / rel).is_file() and not cand.is_symlink():
             return ensure_within_directory(cand, skill_dir)

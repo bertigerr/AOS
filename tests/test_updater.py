@@ -13,9 +13,9 @@ from typing import Any
 
 import pytest
 
-from entity.cli import main
 from entity.daemon import HomeRuntimeLock
 from entity_adapters import updater as u
+from entity_adapters.cli import main
 
 
 @pytest.fixture

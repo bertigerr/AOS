@@ -16,8 +16,8 @@ from test_release import USAGE, Offline
 
 from entity.config import TelegramConfig, init_agentos_home, mount_workbench
 from entity.daemon import KernelRuntime
-from entity.llm import LLMRequest, LLMResponse, ToolCall
-from entity.telegram import TelegramError, TelegramPoller
+from entity.model import LLMRequest, LLMResponse, ToolCall
+from entity_adapters.telegram import TelegramError, TelegramPoller
 
 
 def service_home(tmp_path: Path) -> Path:
@@ -46,7 +46,7 @@ def service_home(tmp_path: Path) -> Path:
 def test_cli_service_survives_disconnect_kill_and_crash(tmp_path: Path) -> None:
     home = service_home(tmp_path)
     env = {**os.environ, "AGENTOS_HOME": str(home)}
-    args = [sys.executable, "-m", "entity"]
+    args = [sys.executable, "-m", "entity_adapters"]
     calls = tmp_path / "harness.calls"
 
     def cli(*command: str, ok: bool = True) -> str:
@@ -184,7 +184,7 @@ def test_attached_chat_uses_existing_owner_and_cli_request_id(tmp_path: Path) ->
     model = _ScriptedLLM([LLMResponse("local answer", (), USAGE)])
     with KernelRuntime.open(home, llm=model, owner="service") as rt:
         with subprocess.Popen(
-            [sys.executable, "-m", "entity", "chat", "--home", str(home), "connected"],
+            [sys.executable, "-m", "entity_adapters", "chat", "--home", str(home), "connected"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
         ) as client:
             for _ in range(100):

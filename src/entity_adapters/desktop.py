@@ -25,6 +25,7 @@ from entity_adapters.http import HttpLLMClient
 from entity_adapters.onboarding import SOUL, preferences
 from entity_adapters.operator import node_scrubber, service_owner
 from entity_adapters.operator import request as service_request
+from entity_adapters.runtime import open_runtime
 from entity_adapters.setup_flow import dispatch_setup
 from entity_adapters.telegram import TelegramError, TelegramPoller
 
@@ -242,7 +243,7 @@ def _start_background_service(cfg: KernelConfig, *, timeout_sec: float = 6.0) ->
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-u", "-m", "entity", "up", "--home", str(cfg.home)],
+            [sys.executable, "-I", "-u", "-m", "entity_adapters", "up", "--home", str(cfg.home)],
             stdin=subprocess.DEVNULL,
             stdout=fd,
             stderr=fd,
@@ -513,7 +514,7 @@ def serve(source: TextIO, output: TextIO) -> None:
                                     attached = cfg
                                 else:
                                     try:
-                                        rt = stack.enter_context(KernelRuntime.open(home, owner="cli:chat"))
+                                        rt = stack.enter_context(open_runtime(home, owner="cli:chat"))
                                     except RuntimeBusyError:
                                         if not _service_live(cfg):
                                             raise

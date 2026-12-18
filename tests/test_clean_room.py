@@ -1,6 +1,7 @@
 """Clean-room checks for the Git index, tracked edits and release artifacts."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import os
 import shutil
@@ -18,6 +19,24 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_zero_runtime_dependencies() -> None:
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert data["project"]["dependencies"] == []
+
+
+def test_kernel_boundary_has_zero_adapter_imports() -> None:
+    forbidden = ("entity_adapters", "toolbox", "scripts")
+    prefixes = tuple(f"{p}." for p in forbidden)
+    violations: list[str] = []
+    for path in sorted((ROOT / "src" / "entity").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in forbidden or alias.name.startswith(prefixes):
+                        violations.append(f"{path.relative_to(ROOT)}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module and (
+                node.module in forbidden or node.module.startswith(prefixes)
+            ):
+                violations.append(f"{path.relative_to(ROOT)}:{node.lineno}: from {node.module}")
+    assert not violations, "Kernel src/entity/ must not import adapters/toolbox/scripts:\n" + "\n".join(violations)
 
 
 def check_checkout(root: Path, git: str) -> None:

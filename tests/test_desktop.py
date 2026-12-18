@@ -9,8 +9,9 @@ from test_release import USAGE
 
 from entity.config import KernelConfig, init_agentos_home
 from entity.daemon import KernelRuntime
-from entity.llm import LLMResponse
+from entity.model import LLMResponse
 from entity_adapters.desktop import _mirror_to_telegram, dispatch, serve
+from entity_adapters.runtime import open_runtime
 from entity_adapters.telegram import TelegramError, TelegramPoller
 
 
@@ -72,7 +73,7 @@ def test_desktop_pipe_single_owner_and_service_attach(tmp_path: Path, monkeypatc
 
     # Non-service owner still blocks with 'busy'
     output = StringIO()
-    with KernelRuntime.open(home, owner='cli:chat'):
+    with open_runtime(home, owner='cli:chat'):
         serve(StringIO('{"op":"history"}\n'), output)
     assert json.loads(output.getvalue()) == {'error': 'busy'}
 

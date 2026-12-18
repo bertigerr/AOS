@@ -10,11 +10,11 @@ from urllib.parse import quote
 
 import pytest
 
-from entity.cli import run_chat_cli
 from entity.config import KernelConfig, atomic_write_text, init_agentos_home
 from entity.daemon import KernelRuntime, RuntimeBusyError
-from entity.llm import LLMRequest, LLMResponse, ToolCall, UsageStats
+from entity.model import LLMRequest, LLMResponse, ToolCall, UsageStats
 from entity.sandbox import SandboxViolationError, SecretScrubber, run_configured_bash, worker_command
+from entity_adapters.cli import run_chat_cli
 
 
 class _ScriptedLLM:

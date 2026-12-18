@@ -5,10 +5,10 @@ from pathlib import Path
 import pytest
 from test_release import Offline
 
-from entity.cli import main
 from entity.config import init_agentos_home, mount_workbench
 from entity.daemon import KernelRuntime
-from entity.llm import ToolCall
+from entity.model import ToolCall
+from entity_adapters.cli import main
 
 
 def test_five_cases_survive_rotation_and_return_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

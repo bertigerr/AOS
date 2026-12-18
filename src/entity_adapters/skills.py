@@ -21,7 +21,7 @@ from entity.config import (
 )
 from entity.ctl import SKILL_NAME_RE, resolve_skill_entrypoint, run_sandboxed_skill
 from entity.db import utc_now_iso
-from entity.llm import ChatMessage, LLMClient, LLMRequest
+from entity.model import ChatMessage, LLMClient, LLMRequest
 from entity.sandbox import (
     REDACTED,
     SandboxViolationError,
@@ -465,6 +465,11 @@ def approve_staged_skill(
     (dest_dir / "scripts").mkdir(parents=True, exist_ok=True, mode=0o700)
     atomic_write_text(dest_dir / "SKILL.md", skill_md, mode=0o600)
     atomic_write_text(dest_dir / "scripts/run.py", script_py, mode=0o700)
+    # Remove legacy shadowing entrypoints (e.g. scripts/<slug>.py) when promoting scripts/run.py.
+    for legacy_name in {f"{slug}.py", f"{slug.replace('-', '_')}.py"}:
+        legacy = dest_dir / "scripts" / legacy_name
+        if legacy.is_file() and not legacy.is_symlink() and legacy.name != "run.py":
+            legacy.unlink()
     if smoke_text:
         atomic_write_text(dest_dir / "smoke.json", smoke_text, mode=0o600)
 

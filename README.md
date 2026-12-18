@@ -1,6 +1,6 @@
 # AgentOS (`entity`) — 0.2.0rc1
 
-[Quick start](#quick-start) · [Desktop Studio (frozen chat UI)](desktop/README.md) · [Tools & Skills](toolbox/TOOLS.md) · [Mission Control](toolbox/README.md) · [Telegram (optional)](#telegram)
+[Quick start](#quick-start) · [Desktop Studio (frozen chat UI)](desktop/README.md) · [Tools & Skills](toolbox/TOOLS.md) · [Telegram (optional)](#telegram)
 
 **Your personal AI partner (`1 Pilot ↔ 1 Entity`), running locally on your computer — CLI + frozen Desktop Studio, continuous local cross-epoch memory, and deterministic skill compilation.**
 
@@ -89,35 +89,11 @@ Repeat this in each new terminal that needs the key. AgentOS does not load doten
 
 The rest of this guide is optional for basic chat. AgentOS is designed for **one trusted user**. It requires SQLite 3.35+ with FTS5 and a local filesystem with flock and WAL. Isolated CLI workers require Linux bubblewrap.
 
-### Web dashboard and developer tools (source checkout)
-
-For Mission Control, use a checkout instead of the standalone CLI:
-
-```bash
-git clone https://github.com/bertigerr/AOS.git
-cd AOS
-uv sync --frozen
-.venv/bin/entity
-```
-
-Once connected, exit chat with `/quit`, then
-start **`.venv/bin/entity up --mission`** instead of a separate service. Open
-`http://127.0.0.1:7700` with the session token in the home's `runtime/mission.token`.
-See [Mission Control, Continuity, memory and P3 setup](toolbox/README.md) for
-enrollment, first recovery, opt-in schedules and scope grants. No upload or
-model call is needed to open the dashboard. The compact wheel alone does not
-include operator Userland.
-
-[Forge](scripts/forge/README.md) is development tooling, not a kernel task
-or a release dependency. Exercise its two-round offline recovery pilot with
-`.venv/bin/python -m scripts.forge demo "$(mktemp -d)/repo" --continuity`.
-Synthetic review results are not live-model approval or permission to merge.
-
 ## Install
 
 **Alternative: install from a built wheel.** Skip this if you followed the quick start.
 
-The `agentos` distribution provides the `entity` Python module (`python -m entity`), the `entity` CLI and the `entity-ctl` worker bridge. When upgrading, update service commands and workbench scripts that use `agentos` or `agentos-ctl`. The home directory and `AGENTOS_HOME` are unchanged.
+The `agentos` distribution provides the `entity` kernel (`src/entity/`), the `entity_adapters` operator layer (`python -m entity_adapters`), the `entity` CLI and the `entity-ctl` worker bridge. When upgrading, update service commands and workbench scripts that use `agentos` or `agentos-ctl`. The home directory and `AGENTOS_HOME` are unchanged.
 
 From the directory containing the release files, verify the checksums, then install into a dedicated environment.
 
@@ -365,56 +341,18 @@ Only listed, non-executable single-link text files directly under the working di
 `runtime/tasks/<pid>/artifacts/<run>/` for the lifetime of the task. Local-only content stays behind; the restored
 card shows a recovery instruction. A digest proves byte identity, not correctness or permission to run code.
 
-## Offline recovery drill (source checkout)
-
-Use the matching checkout and Python environment. Stop **all writers**, including `entity up`, clients and workbench editors. This cold-only utility requires a node that has started at least once (`runtime/kernel.lock` and `active_epoch.json`). For a legacy node without a lock, or a lost JSONL suffix, first independently stop all writers and duplicate the complete home including SQLite sidecars. Run `scripts/continuity.py prepare-copy --stopped-copy DUPLICATE` via the matching Python environment **only on that disposable duplicate**. This creates a lock there, migrates schema and repairs only an exact prefix against SQLite, retaining the old mirror. It produces no restore receipt. Never infer quiescence from a missing lock. The snapshot command takes the owner lock without editing the node. A live owner, changing inputs, a partial rotation or a mismatch between SQLite and the JSONL history aborts the snapshot.
-
-```bash
-# Choose a private directory on a trusted local filesystem outside nodes, mounts and Git.
-private_dir="$(mktemp -d)"
-.venv/bin/python scripts/continuity.py snapshot "$AGENTOS_HOME" "$private_dir/copy" --workbench demo
-.venv/bin/python scripts/continuity.py verify "$private_dir/copy"
-.venv/bin/python scripts/continuity.py restore "$private_dir/copy" "$private_dir/drill"
-```
-
-Set `AGENTOS_HOME` explicitly for this example. Repeat `--workbench ID` for each reviewed mount, or omit it to include no external trees. Both destinations must be new or empty. `written` means a snapshot was published; `verified` checks its exact file set, SHA-256 hashes, engine version, SQLite integrity and history. Only `restored` means the MMU also rebuilt the frozen context in `drill/home/` without starting a service. Compare the `snapshot_id` on each receipt. `drill/recovery.json` records that drill, not a result for future snapshots.
-
-This is **private plaintext**, not an authenticated export or a full machine backup. Use only your own trusted snapshots. Keep credentials and recovery keys separately; never embed them in documents, source or logs. The copy retains identity and its revisions, state, history, epoch archives, memory files, task briefs, inboxes, results, traces and staged skills. It omits Git internals, task work and scratch directories, credential directories, dotenv files, referenced key files, prior capsules and runtime caches. Review other files before opting in a workbench.
-
-For legacy, operator-curated attachments only (not verified worker results), inspect for sensitive data and explicitly copy only that file into the node's `runtime/staging/artifacts/<task_id>/` before capture. The folder is included in backups but is neither executed nor mounted into workers. Do not copy entire working directories. Preserve separate Git history independently.
-
-Recovery uses an inert configuration without channel credentials, endpoints, harnesses, mounts or grants. Selected workbenches stay detached under `drill/workbenches/`. Worker tokens and resumable sessions are removed. Unfinished tasks are interrupted; pending events, deliveries and watches are held, not replayed. Inspect uncertain operations before configuring a new owner. Never point a running service at the snapshot or replace the live home with a drill.
-
-### Portable encrypted capsule
-
-The optional operator script `scripts/capsule.py` uses **OpenSSL 3** (CMS, AES-256-GCM and RSA-OAEP with SHA-256); it adds no Python dependencies. Use a separate RSA recovery key per node and a verified public X.509 certificate in PEM format. Keep two protected copies of the private key off the node and out of the backup store. Only the certificate is needed to pack. No upload is performed.
-
-```bash
-# Use the snapshot_id printed by the trusted snapshot or verify command, not one supplied by storage.
-python3 scripts/capsule.py pack "$private_dir/copy" "$private_dir/node.cms" \
-  --cert "$RECOVERY_CERT" --snapshot-id "$SNAPSHOT_ID"
-
-# On an offline recovery machine, use a trusted copy of this one script and an owner-only PEM key.
-python3 -I -S scripts/capsule.py unpack node.cms recovered \
-  --key "$RECOVERY_KEY" --sha256 "$TRUSTED_SHA256"
-```
-
-Keep the `sha256` printed by `pack` **independently** of the encrypted file. The certificate is public: encryption does not prove who created the capsule. The reader requires the trusted digest and a successful OpenSSL authentication check before extraction. It refuses to overwrite an existing destination. No installed AOS, provider or original checkout is needed to read the documents. Opening a capsule is not a successful context drill.
-
-Inside are `RECOVERY.md`, `manifest.json`, `checksums.sha256`, the detached `snapshot/` and matching `engine/` sources. Snapshot format 2 pins the actual Python modules; a changed checkout fails packaging. Original format 1 snapshots still support verification and drills but require a new capture for packaging. Capsule format 1 is a gzip-compressed tar archive inside binary CMS. If the reader is unavailable, compare the encrypted file with the trusted digest, then run `openssl cms -decrypt -binary -inform DER -in node.cms -inkey "$RECOVERY_KEY" -out private.tar.gz` in a private directory. **Discard any output on failure.** Only on success extract to an empty directory and run `sha256sum -c checksums.sha256` there. Review the enclosed source before using it for a drill.
-
 ## Development and release verification
 
 Documentation-only changes need no tests. Otherwise run only the affected checks locally, for example `.venv/bin/pytest tests/test_init_and_db.py` for initialization changes. Pushes and pull requests with non-documentation changes run the repository clean-room check.
 
 The full verification below is **only for an explicit request from the project owner**. It can also be started manually in GitHub Actions → Test and package → Run workflow.
 
-Keep the kernel small and stdlib-only. Clean-room checks cover the Git index, tracked edits and the release wheel.
+Keep the kernel (`src/entity/`) small, stdlib-only, and strictly isolated from `entity_adapters`. Clean-room checks cover the Git index, kernel boundary, tracked edits and the release wheel.
 
 ```bash
 uv sync --frozen --python 3.12
 .venv/bin/ruff check .
-.venv/bin/mypy --strict src tests scripts toolbox
+.venv/bin/mypy --strict src tests scripts
 .venv/bin/pytest -v -rs
 uv build --out-dir dist
 .venv/bin/python scripts/verify_release.py dist

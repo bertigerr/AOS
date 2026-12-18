@@ -22,7 +22,8 @@ from entity.config import HarnessConfig, KernelConfig, ProfileConfig, WorkbenchM
 from entity.ctl import WorkerSocketBroker
 from entity.db import KernelDB, utc_now_iso
 from entity.guard import capture, guarded, stop_group, suspend
-from entity.llm import ChatMessage, LLMRequest, LLMResponse
+from entity.memory import worker_search
+from entity.model import ChatMessage, LLMRequest, LLMResponse
 from entity.sandbox import (
     SandboxViolationError,
     SecretScrubber,
@@ -32,7 +33,6 @@ from entity.sandbox import (
     resolve_workbench_secrets_dir,
     worker_command,
 )
-from entity_adapters.memory import worker_search
 
 DEFAULT_MAX_TOKENS = 200_000
 MAX_VERIFY_RETRIES = 2

@@ -8,10 +8,10 @@ import pytest
 from test_procmgr import _ScriptedLLM
 
 from entity.config import init_agentos_home, mount_workbench
-from entity.daemon import KernelRuntime
-from entity.llm import ToolCall
+from entity.model import ToolCall
 from entity.sandbox import SecretScrubber
 from entity_adapters import web_search
+from entity_adapters.runtime import open_runtime
 
 
 def test_search_grants_and_dispatch(tmp_path: Path) -> None:
@@ -22,7 +22,7 @@ def test_search_grants_and_dispatch(tmp_path: Path) -> None:
     base = '[workbench]\nid = "public"\n'
     manifest.write_text(base)
     mount_workbench(home, wb)
-    with KernelRuntime.open(home, llm=_ScriptedLLM([])) as rt, patch.object(web_search, "HTTPSConnection") as conn:
+    with open_runtime(home, llm=_ScriptedLLM([])) as rt, patch.object(web_search, "HTTPSConnection") as conn:
         rt.scrubber = SecretScrubber(["private-value"])
 
         def run(query: str, key: str = "public") -> str:

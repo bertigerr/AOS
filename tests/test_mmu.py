@@ -9,8 +9,8 @@ import pytest
 
 from entity.config import KernelConfig, init_agentos_home
 from entity.db import KernelDB
-from entity.llm import ToolSpec, UsageStats
 from entity.mmu import EpochMMU
+from entity.model import ToolSpec, UsageStats
 
 ROTATE_SPEC = ToolSpec(
     name="session_rotate",

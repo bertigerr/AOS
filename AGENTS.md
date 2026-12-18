@@ -1,7 +1,7 @@
 # AGENTS.md — AOS Kernel Engineering Constitution
 
 ## 1. Architectural Source of Truth
-All architectural direction and core invariants live in [VISION.md](VISION.md). Do not deviate from the 8 core invariants or invent cognitive orchestration inside the kernel.
+This document and [README.md](README.md) define the architectural direction and core invariants. Keep the deterministic kernel (`src/entity/`) self-contained with zero imports from `entity_adapters`, `toolbox`, or `scripts`, and do not invent cognitive orchestration inside the kernel.
 
 ## 2. Non-Negotiable Kernel Guardrails (Enforced in CI / `tests/test_clean_room.py`)
 1. **Zero Runtime Dependencies (`dependencies = []`):**
@@ -21,7 +21,8 @@ All architectural direction and core invariants live in [VISION.md](VISION.md). 
 6. **Current Threat Model & Hardening Scope (`0.2.x`):**
    - **Target:** Single trusted operator on a local Linux/WSL2 node (`127.0.0.1` / Tailscale / private Telegram bot).
    - **Enforce:** The 4 security invariants above (stdlib, parameterized SQL, `shell=False` / `argv`, out-of-process secrets, `bwrap` for CLI workers).
-   - **Out of Scope (Do Not Add Unprompted):** Multi-tenant auth/RBAC, new stateful infra (Redis/Vault/KMS), custom crypto/capsules, compliance/audit pipelines, or expanding frozen post-pilot tooling (`scripts/forge/`, `scripts/capsule.py`, `scripts/continuity.py`, `desktop/` UI extensions, and team `aos/tasks` / `src/entity_adapters/workspace_tasks.py`).
+   - **Strict Kernel Boundary:** `src/entity/` MUST NOT import `entity_adapters`, `toolbox`, or `scripts` (enforced by `tests/test_clean_room.py::test_kernel_boundary_has_zero_adapter_imports`). Adapters wire provider transports, UI bridges, and userland tools into `KernelRuntime` via `KernelExtensions`.
+   - **Out of Scope (Do Not Add Unprompted):** Multi-tenant auth/RBAC, new stateful infra (Redis/Vault/KMS), custom crypto/capsules, compliance/audit pipelines, or re-introducing archived pre-cleanup tooling (see tag `archive/pre-cleanup-0.2.0rc1`).
 
 ## 3. Issue Tracking (`beads` / `bd`)
 This repository uses **bd (`beads` v1.4+)** for dependency-aware issue tracking (`.beads/`).

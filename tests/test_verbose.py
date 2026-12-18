@@ -16,14 +16,12 @@ import pytest
 from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 
-from entity import daemon
-from entity.cli import run_chat_cli
+from entity import daemon, memory
 from entity.config import init_agentos_home
 from entity.daemon import KernelRuntime
-from entity.llm import LLMError, LLMRequest, LLMResponse, ToolCall
+from entity.model import LLMError, LLMRequest, LLMResponse, ToolCall
 from entity.sandbox import REDACTED
-from entity_adapters import memory
-from toolbox.memory import Ledger
+from entity_adapters.cli import run_chat_cli
 
 
 def records(home: Path) -> list[dict[str, Any]]:
@@ -70,9 +68,7 @@ def test_trace_is_opt_in_and_captures_frozen_request_and_tool_failure(
         f.write('{"cold":"never-in-context"}\n')
     with KernelRuntime.open(home, llm=model) as rt:
         rt.mmu.rotate_epoch("", note="refresh", reason="test")
-        ledger = Ledger(rt.config, rt.db)
-        ledger.reindex()
-        ledger.focus("global")
+        memory.reindex(rt.config, rt.db, rt.scrubber)
         assert memory.search(rt.db, rt.config, {"query": "never-in-context"}) == "[]"
         blocked, _ = rt._execute_syscall(ToolCall("r", "fs_read", {"path": str(path)}),
                                          reply_channel="cli", closing_text="")
@@ -161,7 +157,7 @@ def test_service_and_attached_chat_trace_scope(tmp_path: Path, service_verbose: 
     home = init_agentos_home(tmp_path / "node").home
     # Missing key fails before transport. Exercise both sides of the actual local queue.
     env = {**os.environ, "AGENTOS_HOME": str(home), "AGENTOS_ROOT_API_KEY": ""}
-    cli = [sys.executable, "-m", "entity"]
+    cli = [sys.executable, "-m", "entity_adapters"]
     flags = ["--verbose"] if service_verbose else []
     with subprocess.Popen([*cli, "up", *flags], env=env, stdout=subprocess.PIPE, text=True) as proc:
         try:

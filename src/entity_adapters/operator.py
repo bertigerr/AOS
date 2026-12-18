@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
-import os
 import shutil
 import signal
 import sqlite3
@@ -18,17 +17,16 @@ from typing import Any, TextIO
 
 from entity import __version__, meter
 from entity.config import KernelConfig, resolve_agentos_home, resolve_secret_ref
-from entity.ctl import rpc_call
 from entity.daemon import KernelRuntime, RuntimeBusyError
 from entity.db import KernelDB, utc_now_iso
-from entity.llm import LLMError
+from entity.model import LLMError
 from entity.sandbox import SecretScrubber
-from entity.telegram import TelegramError, TelegramPoller
 from entity.watch import add_watch, cancel_watch
+from entity_adapters.runtime import open_runtime
+from entity_adapters.telegram import TelegramError, TelegramPoller
 
 COMMANDS = {
     "up": "Own the node and process queued commands, tasks and optional Telegram updates",
-    "trigger": "Send an operator-configured P3 event to Mission Control",
     "ps": "List processes and delivery state",
     "result": "Read the recorded task result",
     "inbox": "Read recent local replies and task notifications",
@@ -90,7 +88,7 @@ type Console = Callable[[KernelRuntime], AbstractContextManager[Callable[[], Non
 def run_service(home: str | None, *, require_telegram: bool = False, console: Console | None = None,
                 verbose: bool = False) -> int:
     stop = threading.Event()
-    with KernelRuntime.open(home, owner="service", verbose=verbose) as rt, ExitStack() as stack:
+    with open_runtime(home, owner="service", verbose=verbose) as rt, ExitStack() as stack:
         telegram = rt.config.telegram
         if require_telegram and not telegram.enabled:
             raise ValueError("channels.telegram.enabled is false in kernel.toml")
@@ -250,30 +248,9 @@ def inspect_node(cfg: KernelConfig, command: str, pid: str) -> int:
 
 def operator_command(args: argparse.Namespace) -> int:
     cmd = args.command
-    if cmd == "up" and args.mission:
-        # Never discover operator code in the caller's working directory or a private mount.
-        checkout = Path(__file__).resolve().parents[2]
-        if checkout / "src/entity_adapters" != Path(__file__).resolve().parent or not (
-            checkout / "toolbox/mission.py"
-        ).is_file():
-            raise ValueError("Mission Control requires the matching source checkout; run uv sync --frozen there")
-        sys.path.insert(0, str(checkout))
-        try:
-            from toolbox.mission import serve
-        finally:
-            sys.path.pop(0)
-        os.umask(0o077)
-        return run_service(args.home, verbose=args.verbose, console=lambda rt: serve(
-            rt, schedule=args.schedule, remember=args.memory, vec=Path(args.vec) if args.vec else None))
-    if cmd == "up" and (args.memory or args.schedule or args.vec):
-        raise ValueError("Use --mission to enable operator services")
     if cmd in {"up", "telegram"}:
         return run_service(args.home, require_telegram=cmd == "telegram", verbose=args.verbose)
     cfg = KernelConfig.load(args.home)
-    if cmd == "trigger":
-        result = rpc_call(cfg.home / "runtime/cron.sock", {"name": args.name}, timeout_sec=4)
-        print(json.dumps(result))
-        return int(not result.get("ok"))
     if cmd == "watch":
         with KernelDB(cfg.home / "runtime/kernel.sqlite", initialize=False) as db:
             if args.action == "list":
@@ -295,7 +272,7 @@ def operator_command(args: argparse.Namespace) -> int:
         cmd = "spawn"
         payload = {"workbench": args.workbench, "brief": args.brief, "profile": args.profile}
     try:
-        runtime = KernelRuntime.open(args.home, owner="operator")
+        runtime = open_runtime(args.home, owner="operator")
     except RuntimeBusyError:
         return request(cfg, cmd, payload, sys.stdout)
     with runtime:

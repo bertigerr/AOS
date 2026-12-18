@@ -9,10 +9,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from entity.cli import main, run_chat_cli
 from entity.config import init_agentos_home
 from entity.daemon import KernelRuntime
 from entity_adapters import bug_report
+from entity_adapters.cli import main, run_chat_cli
 from scripts.bug_inbox import inbox
 
 

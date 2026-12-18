@@ -131,10 +131,12 @@ with KernelDB(Path(sys.argv[1])) as db:
 
 def _validate(version: str | None, database: Path) -> str:
     python = str(TOOL / "bin/python")
-    output = subprocess.check_output([python, "-I", "-m", "entity", "--version"], text=True, timeout=20).strip()
+    output = subprocess.check_output(
+        [python, "-I", "-m", "entity_adapters", "--version"], text=True, timeout=20
+    ).strip()
     if not output.startswith("entity ") or (version and output != f"entity {version}"):
         raise RuntimeError(f"Unexpected installed version: {output}")
-    subprocess.run([python, "-I", "-m", "entity", "update", "--help"], check=True,
+    subprocess.run([python, "-I", "-m", "entity_adapters", "update", "--help"], check=True,
                    stdout=subprocess.DEVNULL, timeout=20)
     if database.exists():
         subprocess.run([python, "-I", "-c", _MIGRATE, str(database)], check=True, timeout=120)

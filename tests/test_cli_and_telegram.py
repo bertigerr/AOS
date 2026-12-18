@@ -11,11 +11,11 @@ from typing import Any
 
 import pytest
 
-from entity.cli import run_chat_cli
 from entity.config import TelegramConfig, init_agentos_home
 from entity.daemon import KernelRuntime
-from entity.llm import LLMRequest, LLMResponse, UsageStats
-from entity.telegram import TelegramError, TelegramPoller, split_telegram_chunks
+from entity.model import LLMRequest, LLMResponse, UsageStats
+from entity_adapters.cli import run_chat_cli
+from entity_adapters.telegram import TelegramError, TelegramPoller, split_telegram_chunks
 
 
 class EchoLLM:

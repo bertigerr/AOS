@@ -12,7 +12,7 @@ from test_procmgr import _ScriptedLLM, _setup_worker_node
 from entity.config import init_agentos_home, mount_workbench
 from entity.daemon import KernelRuntime
 from entity.db import KernelDB
-from entity.llm import LLMError, LLMRequest, LLMResponse, ToolCall, UsageStats
+from entity.model import LLMError, LLMRequest, LLMResponse, ToolCall, UsageStats
 
 USAGE = UsageStats.compute(input_tokens=10, cached_tokens=0, output_tokens=5, context_window_tokens=10000)
 
@@ -209,7 +209,7 @@ def test_starter_text_worker_uses_only_brief_and_injected_transport(tmp_path: Pa
     from collections.abc import Mapping
 
     from entity.config import KernelConfig
-    from entity.llm import HttpLLMClient
+    from entity_adapters.http import HttpLLMClient
 
     home = init_agentos_home(tmp_path / "home").home
     wb = tmp_path / "demo"
@@ -244,7 +244,7 @@ def test_release_candidate_agrees_with_lock_metadata_and_console() -> None:
     packages = tomllib.loads((root / "uv.lock").read_text())["package"]
     assert __version__ == project["version"]
     assert [p["version"] for p in packages if p["name"] == "agentos"] == [__version__]
-    assert (root / "README.md").read_text().splitlines()[0] == f"# AgentOS {__version__}"
+    assert (root / "README.md").read_text().splitlines()[0] == f"# AgentOS (`entity`) — {__version__}"
 
 
 def test_malformed_escalate_returns_tool_error_to_the_model(tmp_path: Path) -> None:
@@ -260,3 +260,40 @@ def test_malformed_escalate_returns_tool_error_to_the_model(tmp_path: Path) -> N
     assert any('escalate requires kind' in tr.output for trs in tool_results for tr in trs)
     with KernelRuntime.open(home, llm=Offline()) as rt:
         assert all('escalate requires' not in m.content for m in rt.db.recent_ui_log(10))
+
+
+def test_unauthorized_and_hard_oom_tool_calls_are_blocked_fail_closed(tmp_path: Path) -> None:
+    home = init_agentos_home(tmp_path / "home").home
+    wb = tmp_path / "proj"
+    wb.mkdir()
+    (wb / "workbench.toml").write_text('[workbench]\nid = "proj"\n')
+    (wb / "state.md").write_text("original state\n")
+    mount_workbench(home, wb)
+
+    # 1. Disabled tool (`bash` with bash_mode="off") must be rejected before _execute_syscall
+    unauth = ToolCall("u1", "bash", {"cmd": "echo pwned"})
+    model1 = _ScriptedLLM([LLMResponse("", (unauth,), USAGE), LLMResponse("ok", (), USAGE)])
+    with KernelRuntime.open(home, llm=model1) as rt:
+        turn = rt.handle_user_message("run bash")
+        assert turn.status == "completed"
+        tr = model1.requests[1].messages[-1].tool_results[0]
+        assert tr.is_error and tr.error_kind == "UnauthorizedTool"
+        assert "not authorized" in tr.output
+        ops = rt.db.conn.execute("SELECT kind, status FROM operations WHERE kind='unauthorized'").fetchall()
+        assert [(r["kind"], r["status"]) for r in ops] == [("unauthorized", "failed")]
+
+    # 2. During hard_oom_active, only session_rotate is offered; calling state_update must NOT mutate state.md
+    bad_update = ToolCall("o1", "state_update", {"workbench": "proj", "new_state_md": "mutated\n"})
+    rotate = ToolCall("r1", "session_rotate", {"new_global_state_md": "# State\n- rotated\n"})
+    model2 = _ScriptedLLM([
+        LLMResponse("", (bad_update,), USAGE),
+        LLMResponse("rotated", (rotate,), USAGE),
+    ])
+    with KernelRuntime.open(home, llm=model2) as rt:
+        rt.mmu.last_ctx_pct = 99.0
+        assert rt.mmu.hard_oom_active
+        turn2 = rt.handle_user_message("force rotate")
+        assert turn2.rotated_to_epoch == 2
+        assert (wb / "state.md").read_text() == "original state\n"
+        oom_tr = model2.requests[1].messages[-1].tool_results[0]
+        assert oom_tr.is_error and oom_tr.error_kind == "UnauthorizedTool"

@@ -12,7 +12,8 @@ from urllib.parse import quote
 
 from entity.config import TelegramConfig, resolve_secret_ref
 from entity.db import KernelDB, digest, utc_now_iso
-from entity.llm import LLMError, TransportFn, stdlib_http_transport
+from entity.model import LLMError, TransportFn
+from entity_adapters.http import stdlib_http_transport
 
 if TYPE_CHECKING:
     from entity.daemon import KernelRuntime

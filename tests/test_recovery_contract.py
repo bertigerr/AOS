@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
@@ -11,11 +10,11 @@ import pytest
 from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 
-from entity.config import KernelConfig, TelegramConfig, init_agentos_home
+from entity.config import TelegramConfig, init_agentos_home
 from entity.daemon import ContextDenied, KernelRuntime
-from entity.llm import LLMError, LLMRequest, LLMResponse, ToolCall
+from entity.db import KernelDB
+from entity.model import LLMError, LLMRequest, LLMResponse, ToolCall
 from entity_adapters.telegram import TelegramError, TelegramPoller, decide, held
-from scripts import continuity
 
 OK = LLMResponse("ok", (), USAGE)
 
@@ -124,25 +123,18 @@ def test_generic_400_is_not_overflow(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("cut", [0, 7, 45])
-def test_prefix_recovery_on_stopped_copy(tmp_path: Path, cut: int) -> None:
+def test_prefix_recovery_repairs_truncated_mirror(tmp_path: Path, cut: int) -> None:
     home = init_agentos_home(tmp_path / "original").home
     with KernelRuntime.open(home, llm=_ScriptedLLM([OK])) as rt:
         rt.handle_user_message("document")
-    mirror = home / continuity.MIRROR
+    mirror = home / "logs/ui_log.jsonl"
     expected = mirror.read_bytes()
     prefix = expected.splitlines(keepends=True)[0] + expected.splitlines(keepends=True)[1][:cut]
     mirror.write_bytes(prefix)
-    (home / "runtime/kernel.lock").unlink()
-    cold = tmp_path / "cold"
-    shutil.copytree(home, cold)
-    continuity.prepare_copy(cold)
-    continuity.prepare_copy(cold)
-    saved, restored = tmp_path / "saved", tmp_path / "restored"
-    continuity.snapshot(cold, saved, [])
-    continuity.restore(saved, restored)
-    assert (restored / "home" / continuity.MIRROR).read_bytes() == expected
-    assert mirror.read_bytes() == prefix and not (home / "runtime/kernel.lock").exists()
-    assert [p.read_bytes() for p in (cold / "logs").glob("ui_log.original-*")] == [prefix]
+    with KernelRuntime.open(home, llm=_ScriptedLLM([])):
+        pass
+    assert mirror.read_bytes() == expected
+    assert [p.read_bytes() for p in (home / "logs").glob("ui_log.original-*")] == [prefix]
 
 
 @pytest.mark.parametrize("problem", ["extra", "gap", "partial", "divergent"])
@@ -150,13 +142,16 @@ def test_history_conflict_stops_without_content(tmp_path: Path, problem: str) ->
     home = init_agentos_home(tmp_path / "home").home
     with KernelRuntime.open(home, llm=_ScriptedLLM([OK])) as rt:
         rt.handle_user_message("private-orchid")
-    path = home / continuity.MIRROR
+    path = home / "logs/ui_log.jsonl"
     first, last = path.read_bytes().splitlines(keepends=True)
     data = {"extra": first + last + last, "gap": last, "partial": first + b"oops",
             "divergent": first.replace(b"private", b"changed") + last}[problem]
     path.write_bytes(data)
-    with pytest.raises(ValueError, match="position") as failure:
-        continuity.prepare_copy(home)
+    with (
+        pytest.raises(ValueError, match="position") as failure,
+        KernelDB(home / "runtime/kernel.sqlite", ui_log_jsonl_path=path) as db,
+    ):
+        db.repair_mirror()
     assert "orchid" not in str(failure.value) and path.read_bytes() == data
 
 
@@ -233,19 +228,14 @@ def test_restore_telegram_held_then_next_once(tmp_path: Path, interrupt: bool) -
         with pytest.raises(TelegramError, match="503"):
             poller.poll_once(rt)
         before = held(rt.db)[0]
-    snapshot, copy = tmp_path / "bundle", tmp_path / "copy"
-    continuity.snapshot(home, snapshot, [])
-    continuity.restore(snapshot, copy)
-    assert not KernelConfig.load(copy / "home").telegram.enabled
-    with KernelRuntime.open(copy / "home", llm=llm) as rt:
-        authorize(rt)
+    with KernelRuntime.open(home, llm=llm) as rt:
         item = held(rt.db)[0]
         assert item["update"] == "41" and item["status"] == "unknown"
-        assert before["proof"] != item["proof"]
+        assert item["proof"] == before["proof"]
         assert poller.poll_once(rt) == 1
         assert sent == ["41", "42"] and len(polls) == 2
         assert held(rt.db) == [item]
-        for owner, proof, decision in [(56, item["proof"], "cancel"), (55, before["proof"], "confirm"),
+        for owner, proof, decision in [(56, item["proof"], "cancel"), (55, "wrong-proof", "confirm"),
                                        (55, item["proof"], "retry")]:
             with pytest.raises(ValueError):
                 decide(rt.db, owner, item["event"], proof, decision)

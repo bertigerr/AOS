@@ -19,8 +19,8 @@ from entity import meter
 from entity.config import KernelConfig, WorkbenchManifest, atomic_write_text
 from entity.daemon import ContextDenied
 from entity.db import KernelDB, utc_now_iso
-from entity.llm import ChatMessage, HttpLLMClient, LLMClient, LLMRequest, LLMResponse
 from entity.mmu import MAX_GLOBAL_STATE_LINES
+from entity.model import ChatMessage, LLMClient, LLMRequest, LLMResponse
 from entity.sandbox import (
     REDACTED,
     SandboxViolationError,
@@ -29,6 +29,7 @@ from entity.sandbox import (
     resolve_workbench_secrets_dir,
     safe_read_file,
 )
+from entity_adapters.http import HttpLLMClient
 from entity_adapters.operator import node_scrubber
 
 DIFF_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")

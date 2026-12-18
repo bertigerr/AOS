@@ -24,7 +24,7 @@ from entity.config import (
     init_agentos_home,
     resolve_secret_ref,
 )
-from entity.daemon import ContextDenied, HomeRuntimeLock, KernelRuntime, RuntimeBusyError
+from entity.daemon import ContextDenied, HomeRuntimeLock, RuntimeBusyError
 from entity.db import KernelDB
 from entity.model import LLMError
 from entity_adapters import http
@@ -39,8 +39,11 @@ from entity_adapters.onboarding import (
     USER,
     WORK,
     preferences,
+)
+from entity_adapters.onboarding import (
     save as save_preferences,
 )
+from entity_adapters.runtime import open_runtime
 
 Transport = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
 
@@ -54,6 +57,7 @@ MAX_MODEL_ID = 200
 MAX_MODELS = 400
 ANTHROPIC_API_VERSION = "2023-06-01"
 
+_CHATGPT_LOCK = threading.Lock()
 _CHATGPT: dict[str, Any] = {"thread": None, "url": "", "models": None, "session": None, "error": ""}
 
 
@@ -299,7 +303,7 @@ def _op_authorize(home: Path, payload: dict[str, Any]) -> dict[str, object]:
     proof = str(payload.get("proof") or "").strip()
     if not proof:
         raise SetupError("invalid")
-    with KernelRuntime.open(home, owner="cli:chat") as rt:
+    with open_runtime(home, owner="cli:chat") as rt:
         try:
             rt.mmu.authorize(proof)
         except ValueError:
@@ -310,9 +314,10 @@ def _op_authorize(home: Path, payload: dict[str, Any]) -> dict[str, object]:
 def _op_chatgpt_start(home: Path, payload: dict[str, Any]) -> dict[str, object]:
     from entity_adapters.cli import _authorize  # local: the CLI module pulls in the adapters package
 
-    running = _CHATGPT.get("thread")
-    if isinstance(running, threading.Thread) and running.is_alive():
-        return {"url": str(_CHATGPT.get("url") or "")}
+    with _CHATGPT_LOCK:
+        running = _CHATGPT.get("thread")
+        if isinstance(running, threading.Thread) and running.is_alive():
+            return {"url": str(_CHATGPT.get("url") or "")}
     if not (home / "kernel.toml").is_file():
         init_agentos_home(home)
     http.openssl()
@@ -322,35 +327,43 @@ def _op_chatgpt_start(home: Path, payload: dict[str, Any]) -> dict[str, object]:
     if not host_file.exists():
         atomic_write_text(host_file, uuid.uuid4().urn)
     host = host_file.read_text(encoding="utf-8")
-    _CHATGPT.update(thread=None, url="", models=None, session=None, error="")
+    with _CHATGPT_LOCK:
+        _CHATGPT.update(thread=None, url="", models=None, session=None, error="")
     announced = threading.Event()
 
     def on_url(url: str) -> None:
-        _CHATGPT["url"] = url
+        with _CHATGPT_LOCK:
+            _CHATGPT["url"] = url
         announced.set()
 
     def run() -> None:
         try:
             client, nonce, grant = _authorize(host, {}, on_url=on_url)
             path = http.exchange(directory, {}, client, nonce, grant, http.stdlib_http_transport)
-            _CHATGPT["models"] = _chatgpt_rows(path)
-            _CHATGPT["session"] = path
+            rows = _chatgpt_rows(path)
+            with _CHATGPT_LOCK:
+                _CHATGPT["models"] = rows
+                _CHATGPT["session"] = path
         except (ValueError, LLMError, OSError):
-            _CHATGPT["error"] = "auth"
+            with _CHATGPT_LOCK:
+                _CHATGPT["error"] = "auth"
         finally:
             announced.set()
 
     thread = threading.Thread(target=run, name="chatgpt-signin", daemon=True)
-    _CHATGPT["thread"] = thread
+    with _CHATGPT_LOCK:
+        _CHATGPT["thread"] = thread
     thread.start()
     announced.wait(timeout=10)
-    if error := str(_CHATGPT.get("error") or ""):
-        _CHATGPT["thread"] = None
-        raise SetupError(error)
-    if not _CHATGPT.get("url"):
-        _CHATGPT["thread"] = None
-        raise SetupError("network")
-    return {"url": str(_CHATGPT["url"])}
+    with _CHATGPT_LOCK:
+        if error := str(_CHATGPT.get("error") or ""):
+            _CHATGPT["thread"] = None
+            raise SetupError(error)
+        url_out = str(_CHATGPT.get("url") or "")
+        if not url_out:
+            _CHATGPT["thread"] = None
+            raise SetupError("network")
+        return {"url": url_out}
 
 
 def _chatgpt_rows(session: Path) -> list[dict[str, str]]:
@@ -361,22 +374,24 @@ def _chatgpt_rows(session: Path) -> list[dict[str, str]]:
 
 
 def _op_chatgpt_poll(home: Path, payload: dict[str, Any]) -> dict[str, object]:
-    if error := str(_CHATGPT.get("error") or ""):
-        _CHATGPT["thread"] = None
-        return {"status": "failed", "error": error}
-    running = _CHATGPT.get("thread")
-    if isinstance(running, threading.Thread) and running.is_alive():
-        return {"status": "pending", "url": str(_CHATGPT.get("url") or "")}
-    rows = _CHATGPT.get("models")
-    if isinstance(rows, list) and rows:
-        return {"status": "models", "models": rows}
-    return {"status": "idle"}
+    with _CHATGPT_LOCK:
+        if error := str(_CHATGPT.get("error") or ""):
+            _CHATGPT["thread"] = None
+            return {"status": "failed", "error": error}
+        running = _CHATGPT.get("thread")
+        if isinstance(running, threading.Thread) and running.is_alive():
+            return {"status": "pending", "url": str(_CHATGPT.get("url") or "")}
+        rows = _CHATGPT.get("models")
+        if isinstance(rows, list) and rows:
+            return {"status": "models", "models": rows}
+        return {"status": "idle"}
 
 
 def _op_chatgpt_finish(home: Path, payload: dict[str, Any]) -> dict[str, object]:
     model = str(payload.get("model") or "").strip()
-    rows = _CHATGPT.get("models")
-    session = _CHATGPT.get("session")
+    with _CHATGPT_LOCK:
+        rows = _CHATGPT.get("models")
+        session = _CHATGPT.get("session")
     if not isinstance(session, Path) or not isinstance(rows, list) or not rows or not model:
         raise SetupError("invalid")
     if model not in {row["id"] for row in rows if isinstance(row, dict)}:
@@ -395,7 +410,8 @@ def _op_chatgpt_finish(home: Path, payload: dict[str, Any]) -> dict[str, object]
         atomic_write_text(config, text)
     finally:
         lock.release()
-    _CHATGPT.update(thread=None, url="", models=None, session=None, error="")
+    with _CHATGPT_LOCK:
+        _CHATGPT.update(thread=None, url="", models=None, session=None, error="")
     return _op_state(home)
 
 
@@ -472,7 +488,7 @@ def _op_intro_save(home: Path, payload: dict[str, Any], *, llm: Any = None) -> d
         raise SetupError("invalid")
     if not (home / "kernel.toml").is_file():
         init_agentos_home(home)
-    with KernelRuntime.open(home, llm=llm, owner="cli:chat") as rt:
+    with open_runtime(home, llm=llm, owner="cli:chat") as rt:
         soul, user = rt.config.home / "identity" / "SOUL.md", rt.config.home / "identity" / "USER.md"
         old_identity, old_profile = preferences(soul, SOUL), preferences(user, USER)
         if profile != old_profile or identity != old_identity:
@@ -501,7 +517,7 @@ def _op_intro_skip(home: Path) -> dict[str, object]:
 
 
 def dispatch_setup(home: Path, payload: dict[str, Any], *,
-                   transport: Transport | None = None, llm: Any = None) -> dict[str, object]:
+                   transport: Transport | None = None, llm: Any = None) -> dict[str, Any]:
     """Handle one `setup_*` bridge op. Unknown ops and bad input map to short error codes."""
     send = transport or http.stdlib_http_transport
     op = payload.get("op")

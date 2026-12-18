@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 Role = Literal["user", "assistant", "tool"]
 TransportFn = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
@@ -83,4 +83,13 @@ class LLMResponse:
     stop_reason: str = ""
 
 class LLMClient(Protocol):
+    def complete(self, request: LLMRequest) -> LLMResponse: ...
+
+
+@runtime_checkable
+class ConfiguredLLMClient(Protocol):
+    config: Any
+
+    def check_configured(self) -> None: ...
+    def with_timeout(self, seconds: float) -> LLMClient: ...
     def complete(self, request: LLMRequest) -> LLMResponse: ...

@@ -18,12 +18,13 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
-from entity.cli import main
 from entity.config import KernelConfig, atomic_write_text, init_agentos_home
 from entity.daemon import ContextDenied, KernelRuntime
-from entity.llm import HttpLLMClient, LLMError, LLMRequest
+from entity.model import LLMError, LLMRequest
 from entity_adapters import cli
 from entity_adapters import http as plan
+from entity_adapters.cli import main
+from entity_adapters.http import HttpLLMClient
 from entity_adapters.operator import diagnose
 
 

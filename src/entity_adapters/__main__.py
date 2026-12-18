@@ -1,4 +1,4 @@
-from entity.cli import main
+from entity_adapters.cli import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

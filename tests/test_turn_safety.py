@@ -7,7 +7,7 @@ from test_release import USAGE
 
 from entity.config import init_agentos_home
 from entity.daemon import KernelRuntime
-from entity.llm import LLMRequest, LLMResponse, ToolCall
+from entity.model import LLMRequest, LLMResponse, ToolCall
 
 
 def read(index: int, path: str = "absent") -> ToolCall:

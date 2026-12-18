@@ -13,7 +13,7 @@ import pytest
 from entity.config import KernelConfig, atomic_write_text, init_agentos_home
 from entity.daemon import KernelRuntime
 from entity.db import KernelDB
-from entity.llm import LLMRequest, LLMResponse, ToolCall, UsageStats
+from entity.model import LLMRequest, LLMResponse, ToolCall, UsageStats
 from entity.sandbox import REDACTED, SecretScrubber
 
 

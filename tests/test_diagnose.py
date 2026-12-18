@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 from test_procmgr import _ScriptedLLM
 
-from entity.cli import main
 from entity.config import init_agentos_home
 from entity.daemon import KernelRuntime
-from entity.llm import HttpLLMClient
+from entity_adapters.cli import main
+from entity_adapters.http import HttpLLMClient
 
 
 def test_diagnose_is_local_and_never_takes_ownership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

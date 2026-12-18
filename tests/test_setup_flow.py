@@ -5,16 +5,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 
 from entity.config import KernelConfig, init_agentos_home
 from entity.daemon import HomeRuntimeLock, KernelRuntime
-from entity.llm import LLMResponse
-from entity.model import LLMError
-from entity_adapters import setup_flow
+from entity.model import LLMError, LLMResponse
+from entity_adapters import bug_report, setup_flow
 from entity_adapters.desktop import dispatch, serve
+from entity_adapters.runtime import open_runtime
 
 
 def dispatch_snapshot(rt: KernelRuntime) -> list[dict[str, object]]:
@@ -214,7 +213,7 @@ def test_setup_state_flags_changed_recipient_and_authorize(tmp_path: Path,
     monkeypatch.setenv('AGENTOS_ROOT_API_KEY', 'test-key')
     monkeypatch.setenv('ESQUADRA_SKIP_NET_PROBE', '1')
     home = init_agentos_home(tmp_path / 'home').home
-    with KernelRuntime.open(home) as rt:
+    with open_runtime(home) as rt:
         assert rt.mmu.epoch_id == 1
 
     res = setup_flow.dispatch_setup(home, _save_payload())
@@ -297,7 +296,7 @@ def test_setup_state_flags_intro_and_intro_state_lists_options(tmp_path: Path) -
     assert options['gender'] == ['Female', 'Male']
     assert 'Programming' in options['goals']
     assert isinstance(intro['crash'], dict)
-    assert intro['crash']['available'] == bool(setup_flow.inbox_url())
+    assert intro['crash']['available'] == bool(bug_report.inbox_url())
 
 
 def test_intro_save_saves_preferences_rotates_and_greets(tmp_path: Path,
@@ -324,7 +323,7 @@ def test_intro_save_saves_preferences_rotates_and_greets(tmp_path: Path,
     assert setup_flow.dispatch_setup(home, {'op': 'setup_state'})['intro_needed'] is False
     assert setup_flow.dispatch_setup(home, {'op': 'setup_intro_state'})['needed'] is False
 
-    with KernelRuntime.open(home, owner='cli:chat') as rt:
+    with open_runtime(home, owner='cli:chat') as rt:
         assert rt.mmu.epoch_id == 2
         messages = dispatch_snapshot(rt)
     assert [m['role'] for m in messages] == ['assistant']

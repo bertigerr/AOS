@@ -11,15 +11,8 @@ from typing import Any
 import pytest
 
 from entity.config import RootConfig
-from entity.llm import (
-    ChatMessage,
-    HttpLLMClient,
-    LLMError,
-    LLMRequest,
-    ToolCall,
-    ToolResult,
-    ToolSpec,
-)
+from entity.model import ChatMessage, LLMError, LLMRequest, ToolCall, ToolResult, ToolSpec
+from entity_adapters.http import HttpLLMClient
 
 SAMPLE_TOOL = ToolSpec(
     name="session_rotate",

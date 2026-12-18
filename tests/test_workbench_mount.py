@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from entity.cli import main as cli_main
 from entity.config import KernelConfig, WorkbenchManifest, init_agentos_home, mount_workbench
 from entity.db import KernelDB
 from entity.mmu import EpochMMU
+from entity_adapters.cli import main as cli_main
 
 
 def _repo_root() -> Path:

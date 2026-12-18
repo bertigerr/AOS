@@ -14,8 +14,7 @@ from entity import meter
 from entity.config import init_agentos_home
 from entity.daemon import KernelRuntime
 from entity.db import KernelDB
-from entity.llm import LLMRequest, LLMResponse, UsageStats
-from toolbox.control import processes
+from entity.model import LLMRequest, LLMResponse, UsageStats
 
 TARIFF: dict[str, Any] = dict(strict=True, price="fixed", per_call_micros=80, daily_micros=100,
                               timezone="Europe/Moscow")
@@ -114,12 +113,12 @@ def test_native_worker_distinguishes_fifteen_tokens_and_free(tmp_path: Path, pri
     with KernelRuntime.open(home, llm=_ScriptedLLM([LLMResponse("local", (), stats)])) as rt:
         pid = rt.procmgr.spawn(workbench_id="local", brief_text="read", parent_epoch=1, profile_name="text_only")
         assert rt.procmgr.wait(pid)
-        page = processes(rt.config, rt.db.conn)
-        row = page["rows"][0]
+        row = rt.db.conn.execute("SELECT state,tokens_used,cost_usd FROM proc_table WHERE pid=?", (pid,)).fetchone()
         assert row["state"] == "DONE" and row["tokens_used"] == 15
         assert row["cost_usd"] == (None if price == "unknown" else 0)
-        assert page["totals"]["local"]["unknown"] == int(price == "unknown")
-        assert page["budget"]["by_price"] == {price: 1}
+        summary = meter.summary(rt.db.conn, meter.policy(rt.config.home))
+        assert summary["unknown"] == int(price == "unknown")
+        assert summary["by_price"] == {price: 1}
 
 
 def test_cache_total_only_requires_counters_on_token_receipts(tmp_path: Path) -> None:
@@ -130,7 +129,10 @@ def test_cache_total_only_requires_counters_on_token_receipts(tmp_path: Path) ->
             meter.reserve(rt.db, op, {}, "mock")
             meter.dispatch(rt.db, op)
             meter.settle(rt.db, op, units=20, unit=unit, cached=cached)
-        assert processes(rt.config, rt.db.conn)["totals"]["job"]["cached"] == 12
+        cached_sum = rt.db.conn.execute(
+            "SELECT SUM(cached) FROM charges WHERE task='job' AND unit='tokens'"
+        ).fetchone()[0]
+        assert cached_sum == 12
 
 
 def test_complete_history_not_dashboard_page(tmp_path: Path) -> None:
@@ -142,9 +144,10 @@ def test_complete_history_not_dashboard_page(tmp_path: Path) -> None:
             meter.dispatch(rt.db, op)
             meter.settle(rt.db, op, units=10)
     with KernelRuntime.open(home) as rt:
-        page = processes(rt.config, rt.db.conn)
-        assert page["budget"]["confirmed_micros"] == 303
-        assert sum(r["tokens"] for r in page["totals"].values()) == 1010
+        summary = meter.summary(rt.db.conn, meter.policy(rt.config.home))
+        assert summary["confirmed_micros"] == 303
+        token_sum = rt.db.conn.execute("SELECT SUM(units) FROM charges WHERE unit='tokens'").fetchone()[0]
+        assert token_sum == 1010
 
 
 def test_strict_root_dispatch_no_write_lock_and_uncertain_debit(tmp_path: Path) -> None:
@@ -172,16 +175,15 @@ def test_strict_root_dispatch_no_write_lock_and_uncertain_debit(tmp_path: Path) 
         with pytest.raises(meter.BudgetError):
             rt.handle_user_message("two")
         assert seen == ["sent"]
-        assert processes(rt.config, rt.db.conn)["budget"]["held_micros"] == 80
+        assert meter.summary(rt.db.conn, meter.policy(rt.config.home))["held_micros"] == 80
 
 
 def test_two_probe_receipts_have_distinct_ids_and_no_private_input(tmp_path: Path) -> None:
-    from toolbox.control import probe
-
     home = init_agentos_home(tmp_path / "home").home
     llm = _ScriptedLLM([LLMResponse("ok", (), USAGE)] * 2)
     with KernelRuntime.open(home, llm=llm) as rt:
         rt.mmu.append_user_turn("never in probe")
-        probe(rt)
+        rt.complete(meter.PROBE, task="probe", timeout=15.0)
+        rt.complete(meter.PROBE, task="probe", timeout=15.0)
         assert llm.requests == [meter.PROBE, meter.PROBE]
         assert rt.db.conn.execute("SELECT count(DISTINCT op) FROM charges WHERE task='probe'").fetchone()[0] == 2

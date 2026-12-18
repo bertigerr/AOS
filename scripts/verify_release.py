@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import http.client
 import json
 import re
 import shutil
@@ -53,41 +52,24 @@ def check_public_file(name: str, data: bytes) -> None:
 
 
 def verify_source(source: tarfile.TarFile, version: str) -> None:
-    """Boot the extracted console without site packages, credentials or provider calls."""
+    """Boot the extracted runtime without site packages, credentials or provider calls."""
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         source.extractall(base, filter="data")
         tree, home = base / f"agentos-{version}", base / "node"
-        for name in ("uv.lock", "AGENTS.md", "scripts/forge/__main__.py", "scripts/capsule.py",
-                     "toolbox/web/index.html", "toolbox/web/console.js", "toolbox/web/console.css"):
+        for name in ("uv.lock", "AGENTS.md", "toolbox/TOOLS.md"):
             require((tree / name).is_file(), f"Missing operator source {name}")
         env = {"HOME": str(base), "AGENTOS_HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
                "PYTHONPATH": str(tree / "src")}
-        cli = [sys.executable, "-S", "-P", "-m", "entity"]
+        cli = [sys.executable, "-S", "-P", "-m", "entity_adapters"]
         subprocess.run([*cli, "init"], cwd=base, env=env, check=True, timeout=10, stdout=subprocess.DEVNULL)
-        config = home / "kernel.toml"
-        config.write_text(config.read_text().replace("127.0.0.1:7700", "127.0.0.1:0"))
-        with subprocess.Popen([*cli, "up", "--mission"], cwd=base, env=env, stdout=subprocess.PIPE,
-                              text=True) as owner:
+        with subprocess.Popen([*cli, "up"], cwd=base, env=env, stdout=subprocess.PIPE, text=True) as owner:
             try:
-                line = owner.stdout.readline() if owner.stdout else ""
-                require(line.startswith("Mission Control http://127.0.0.1:"), "Console did not start")
-                token = (home / "runtime/mission.token").read_text()
-                port = int(line.split()[2].rsplit(":", 1)[1])
-                client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                try:
-                    client.request("POST", "/api", json.dumps({"action": "state"}),
-                                   {"Content-Type": "application/json", "Authorization": "Bearer " + token})
-                    with client.getresponse() as response:
-                        state = json.load(response)
-                        require(response.status == 200 and state["epoch"] == 1, "Console state")
-                        require(state["version"] == version, "Source console version mismatch")
-                finally:
-                    client.close()
+                banner = owner.stdout.readline() if owner.stdout else ""
+                require(f"AgentOS up (version={version}," in banner, "Source service did not start")
             finally:
                 owner.terminate()
-                require(owner.wait(timeout=10) == 0, "Console shutdown")
-        require(not (home / "runtime/mission.token").exists(), "Console token left behind")
+                require(owner.wait(timeout=10) == 0, "Service shutdown")
 
 
 def verify(directory: Path) -> None:

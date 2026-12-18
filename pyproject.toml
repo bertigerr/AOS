@@ -11,7 +11,7 @@ authors = [
 dependencies = []
 
 [project.scripts]
-entity = "entity.cli:main"
+entity = "entity_adapters.cli:main"
 entity-ctl = "entity.ctl:main"
 
 [dependency-groups]

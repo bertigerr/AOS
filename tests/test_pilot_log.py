@@ -10,11 +10,12 @@ from pathlib import Path
 import pytest
 from test_procmgr import _ScriptedLLM
 
+from entity import memory
 from entity.config import init_agentos_home
-from entity.daemon import KernelRuntime
-from entity.llm import ToolCall
+from entity.model import ToolCall
 from entity.sandbox import SecretScrubber
-from entity_adapters import cli, memory, pilot_log
+from entity_adapters import cli, pilot_log
+from entity_adapters.runtime import open_runtime
 
 
 def test_pilot_log_markdown_fts_cyrillic_and_external_edit(tmp_path: Path) -> None:
@@ -92,7 +93,7 @@ def test_pilot_log_markdown_fts_cyrillic_and_external_edit(tmp_path: Path) -> No
 
 def test_pilot_log_root_tools_kv_immutability_and_private_recall_lock(tmp_path: Path) -> None:
     home = init_agentos_home(tmp_path / "home").home
-    with KernelRuntime.open(home, llm=_ScriptedLLM([])) as rt:
+    with open_runtime(home, llm=_ScriptedLLM([])) as rt:
         rt.scrubber = SecretScrubber(["secret-api-key"])
         zone_a_before = rt.mmu.zone_a
         zone_b_before = rt.mmu.zone_b
